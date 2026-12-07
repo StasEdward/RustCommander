@@ -1,0 +1,287 @@
+//! Command line of the bottom bar: built-in `cd` and drive switches, everything else
+//! is started as an external program in the active panel's folder.
+
+use crate::path::WPath;
+
+/// Most recent commands kept in the history (and in the INI).
+pub const MAX_CMD_HISTORY: usize = 30;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Nothing to do (empty line, bare `cd`).
+    Nothing,
+    /// Show this folder in the active panel.
+    ChangeDir(WPath),
+    /// `cd` with a target we cannot turn into a path.
+    BadDir(String),
+    /// Start a program; `program` is unquoted, `args` is passed through as typed.
+    Run { program: String, args: String },
+}
+
+/// Interprets one command line typed while `current` is shown in the active panel.
+pub fn parse(line: &str, current: &WPath) -> Command {
+    let line = line.trim();
+    if line.is_empty() {
+        return Command::Nothing;
+    }
+    // "D:" alone switches the drive (to its root).
+    let b = line.as_bytes();
+    if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return match WPath::parse(line) {
+            Some(p) => Command::ChangeDir(p),
+            None => Command::BadDir(line.to_string()),
+        };
+    }
+    if let Some(target) = cd_target(line) {
+        let target = strip_switch(target.trim());
+        if target.is_empty() {
+            return Command::Nothing;
+        }
+        return match resolve_dir(current, target) {
+            Some(p) => Command::ChangeDir(p),
+            None => Command::BadDir(target.to_string()),
+        };
+    }
+    let (program, args) = split_program(line);
+    Command::Run { program, args }
+}
+
+/// The text after `cd`/`chdir` if `line` is one of those commands. Like cmd.exe, the
+/// target may follow without a space when it starts with `\`, `/` or `.` (`cd..`).
+fn cd_target(line: &str) -> Option<&str> {
+    for kw in ["chdir", "cd"] {
+        let Some(head) = line.get(..kw.len()) else {
+            continue;
+        };
+        if !head.eq_ignore_ascii_case(kw) {
+            continue;
+        }
+        let rest = &line[kw.len()..];
+        match rest.chars().next() {
+            None => return Some(""),
+            Some(c) if c.is_whitespace() || matches!(c, '\\' | '/' | '.') => return Some(rest),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Drops cmd.exe's `/d` switch (we always change the drive too).
+fn strip_switch(target: &str) -> &str {
+    match target.get(..2) {
+        Some(s) if s.eq_ignore_ascii_case("/d") => {
+            let rest = &target[2..];
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                rest.trim_start()
+            } else {
+                target
+            }
+        }
+        _ => target,
+    }
+}
+
+fn unquote(s: &str) -> &str {
+    let s = s.trim();
+    s.strip_prefix('"')
+        .map(|r| r.strip_suffix('"').unwrap_or(r))
+        .unwrap_or(s)
+        .trim()
+}
+
+/// Resolves a `cd` target: absolute (`C:\x`, `\\srv\share`), rooted on the current
+/// drive (`\x`), or relative to `current` (`x`, `..`, `..\y`). `..` is resolved
+/// textually; whether the folder exists is checked when it is listed.
+pub fn resolve_dir(current: &WPath, target: &str) -> Option<WPath> {
+    let t = unquote(target).replace('/', "\\");
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(p) = WPath::parse(&t) {
+        return Some(p);
+    }
+    let b = t.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        // "C:dir" (drive-relative): we keep no per-drive folder, so use the root.
+        return WPath::parse(&format!("{}\\{}", &t[..2], &t[2..]));
+    }
+    if t.starts_with("\\\\") {
+        return None; // incomplete UNC path such as "\\server"
+    }
+    let base = if t.starts_with('\\') {
+        current.root().to_string()
+    } else {
+        current.to_string()
+    };
+    WPath::parse(&format!(
+        "{}\\{}",
+        base.trim_end_matches('\\'),
+        t.trim_start_matches('\\')
+    ))
+}
+
+/// Splits off the program: a quoted first token or everything up to the first space.
+/// The program is returned without quotes, the arguments untouched.
+pub fn split_program(line: &str) -> (String, String) {
+    let line = line.trim();
+    if let Some(rest) = line.strip_prefix('"') {
+        return match rest.find('"') {
+            Some(end) => (
+                rest[..end].to_string(),
+                rest[end + 1..].trim_start().to_string(),
+            ),
+            None => (rest.to_string(), String::new()),
+        };
+    }
+    match line.find(char::is_whitespace) {
+        Some(pos) => (
+            line[..pos].to_string(),
+            line[pos..].trim_start().to_string(),
+        ),
+        None => (line.to_string(), String::new()),
+    }
+}
+
+/// Puts `cmd` at the front of the history: most recent first, no duplicates,
+/// at most [`MAX_CMD_HISTORY`] entries.
+pub fn push_history(history: &mut Vec<String>, cmd: &str) {
+    let cmd = cmd.trim();
+    if cmd.is_empty() {
+        return;
+    }
+    history.retain(|h| h != cmd);
+    history.insert(0, cmd.to_string());
+    history.truncate(MAX_CMD_HISTORY);
+}
+
+/// Text to insert for a file name (Ctrl+Enter): quoted if it contains spaces.
+pub fn quote_arg(name: &str) -> String {
+    if name.contains(char::is_whitespace) && !name.starts_with('"') {
+        format!("\"{name}\"")
+    } else {
+        name.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(s: &str) -> WPath {
+        WPath::parse(s).unwrap()
+    }
+
+    fn cd(line: &str, cur: &str) -> Command {
+        parse(line, &p(cur))
+    }
+
+    #[test]
+    fn cd_variants() {
+        let cur = r"C:\Users\me";
+        assert_eq!(cd("cd ..", cur), Command::ChangeDir(p(r"C:\Users")));
+        assert_eq!(cd("cd..", cur), Command::ChangeDir(p(r"C:\Users")));
+        assert_eq!(cd(r"cd\", cur), Command::ChangeDir(p(r"C:\")));
+        assert_eq!(cd("cd /", cur), Command::ChangeDir(p(r"C:\")));
+        assert_eq!(
+            cd(r"cd \Windows", cur),
+            Command::ChangeDir(p(r"C:\Windows"))
+        );
+        assert_eq!(
+            cd("CD Docs", cur),
+            Command::ChangeDir(p(r"C:\Users\me\Docs"))
+        );
+        assert_eq!(
+            cd(r#"cd "My Files\a""#, cur),
+            Command::ChangeDir(p(r"C:\Users\me\My Files\a"))
+        );
+        assert_eq!(
+            cd(r"cd ..\other", cur),
+            Command::ChangeDir(p(r"C:\Users\other"))
+        );
+        assert_eq!(cd(r"cd /d D:\x", cur), Command::ChangeDir(p(r"D:\x")));
+        assert_eq!(cd(r"chdir D:\x", cur), Command::ChangeDir(p(r"D:\x")));
+        assert_eq!(
+            cd(r"cd \\srv\share\d", cur),
+            Command::ChangeDir(p(r"\\srv\share\d"))
+        );
+        assert_eq!(cd("cd", cur), Command::Nothing);
+        assert_eq!(cd("cd   ", cur), Command::Nothing);
+        assert_eq!(cd(r"cd ..\..\..\..", cur), Command::ChangeDir(p(r"C:\")));
+        assert_eq!(cd(r"cd \\srv", cur), Command::BadDir(r"\\srv".into()));
+    }
+
+    #[test]
+    fn cd_from_root_and_unc() {
+        assert_eq!(
+            cd("cd Windows", r"C:\"),
+            Command::ChangeDir(p(r"C:\Windows"))
+        );
+        assert_eq!(
+            cd(r"cd \x", r"\\srv\share\a\b"),
+            Command::ChangeDir(p(r"\\srv\share\x"))
+        );
+        assert_eq!(cd("cd D:sub", r"C:\"), Command::ChangeDir(p(r"D:\sub")));
+    }
+
+    #[test]
+    fn drive_switch() {
+        assert_eq!(cd("d:", r"C:\x"), Command::ChangeDir(p(r"D:\")));
+        assert_eq!(cd(" E: ", r"C:\x"), Command::ChangeDir(p(r"E:\")));
+    }
+
+    #[test]
+    fn not_cd() {
+        // "cdrom.exe" and "cmd" are programs, not cd.
+        assert_eq!(
+            cd("cdrom.exe /x", r"C:\"),
+            Command::Run {
+                program: "cdrom.exe".into(),
+                args: "/x".into()
+            }
+        );
+        assert_eq!(
+            cd(r#""C:\Program Files\App\a.exe" -n  "b c""#, r"C:\"),
+            Command::Run {
+                program: r"C:\Program Files\App\a.exe".into(),
+                args: r#"-n  "b c""#.into()
+            }
+        );
+        assert_eq!(
+            cd("notepad", r"C:\"),
+            Command::Run {
+                program: "notepad".into(),
+                args: String::new()
+            }
+        );
+        assert_eq!(cd("   ", r"C:\"), Command::Nothing);
+    }
+
+    #[test]
+    fn split_unterminated_quote() {
+        assert_eq!(
+            split_program(r#""C:\a b\x.exe"#),
+            (r"C:\a b\x.exe".to_string(), String::new())
+        );
+    }
+
+    #[test]
+    fn history_order_dedup_limit() {
+        let mut h = Vec::new();
+        push_history(&mut h, "a");
+        push_history(&mut h, "b");
+        push_history(&mut h, " a ");
+        push_history(&mut h, "");
+        assert_eq!(h, vec!["a".to_string(), "b".to_string()]);
+        for i in 0..50 {
+            push_history(&mut h, &format!("c{i}"));
+        }
+        assert_eq!(h.len(), MAX_CMD_HISTORY);
+        assert_eq!(h[0], "c49");
+    }
+
+    #[test]
+    fn quoting() {
+        assert_eq!(quote_arg("a.txt"), "a.txt");
+        assert_eq!(quote_arg("my file.txt"), "\"my file.txt\"");
+    }
+}

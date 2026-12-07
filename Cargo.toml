@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = ["crates/sc-core", "crates/sc-shell", "crates/sc-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+windows = "0.101"
+sc-core = { path = "crates/sc-core" }
+sc-shell = { path = "crates/sc-shell" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[profile.release]
+opt-level = 3          # speed first; compare with release-small later
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+debug = false
+
+# Optional comparison profile: cargo build --profile release-small
+[profile.release-small]
+inherits = "release"
+opt-level = "z"

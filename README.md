@@ -1,0 +1,166 @@
+# StasevCommander
+
+A fast dual-panel file manager for Windows, written in Rust on the native Win32 API
+([windows-rs](https://github.com/microsoft/windows-rs)): no UI framework, no runtime, one small
+executable. Its keyboard layout follows the classic two-panel file manager tradition (F3 view,
+F5 copy, F6 move, F7 new folder, F8 delete, and so on).
+
+> Status: early development (version 0.1.0). Usable for daily navigation and file operations,
+> but expect rough edges. See [Status and roadmap](#status-and-roadmap).
+
+<!-- Screenshot: add docs/screenshot.png and uncomment the line below. -->
+<!-- ![StasevCommander](docs/screenshot.png) -->
+
+## Features
+
+- **Two panels with tabs.** Each panel has its own tabs (Ctrl+T, Ctrl+W, Ctrl+Tab), with
+  back/forward history per tab. Tabs are restored on the next start.
+- **Fast listings.** A virtual list view, with folders read on worker threads, so folders with
+  100,000+ entries stay responsive and the UI never waits for the disk. Panels refresh
+  automatically when files change.
+- **File operations through the Windows shell** (`IFileOperation`): copy, move, rename, delete
+  to the Recycle Bin, new folder. Conflict and elevation dialogs work as in Explorer. The
+  Explorer context menu is available too (right click, Shift+F10, Menu key).
+- **Search** (Alt+F7). Searches by name masks (`*.rs;*.toml | target*`) and by content (UTF-8
+  and UTF-16), with size, date and depth filters. It runs on several threads, about as fast as
+  `fd` on a full system drive in our measurements (see [docs/metrics.md](docs/metrics.md)).
+  Results can be opened in a panel as a tab.
+- **Viewer** (F3): text and hex modes. It is memory-mapped, so large files open instantly. It
+  can open files that another program has open for writing. F4 opens the file in an external
+  editor, Notepad by default.
+- **Command line** under the panels. `cd` changes the panel folder; other commands run in it.
+  History is kept between sessions. Typing in a panel goes to the command line.
+- **Drive bar** with drive icons. An info bar shows the drive label and free space and has
+  `\` and `..` buttons. F-key button bar at the bottom.
+- **Marking:**
+  - Insert, Space, Shift+arrows.
+  - Select/unselect by mask (Num+ / Num-), invert, same extension.
+  - Copy names or paths to the clipboard.
+  - Quick filter (Ctrl+S).
+  - Folder sizes (Alt+Shift+Enter).
+- **Dark and light theme.** Follows Windows or can be set by hand. Dark menus, scroll bars and
+  title bar use undocumented uxtheme functions where available, with a light fallback.
+- **Per-monitor DPI aware** (Per-Monitor V2), and long paths (`\\?\`) are supported.
+- **Portable:** settings are stored in `StasevCommander.ini` next to the exe. If that folder is
+  not writable, the app uses `%APPDATA%\StasevCommander`.
+
+## Requirements
+
+- Windows 10 version 1703 or later, or Windows 11, x64.
+- To build:
+  - Rust 1.85 or newer, for edition 2024. Development uses the latest stable release.
+  - The MSVC toolchain: Visual Studio Build Tools with the "Desktop development with C++"
+    workload, which includes the Windows SDK. The resource compiler (`rc.exe`) from the SDK is
+    needed to embed the manifest and icon.
+
+## Building
+
+```powershell
+git clone <repository-url>
+cd StasevCommander
+cargo build --release
+```
+
+The executable is `target\release\StasevCommander.exe`. It is a single file with no installer;
+copy it anywhere and run it.
+
+The repository contains `.cargo/config.toml`, which links the C runtime statically
+(`+crt-static`). The exe then has no dependency on the Visual C++ Redistributable:
+
+```toml
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+```
+
+Other useful commands:
+
+```powershell
+cargo test --workspace                          # unit tests (core logic, no windows needed)
+cargo clippy --workspace --all-targets -- -D warnings
+cargo build --profile release-small             # size-optimized build for comparison
+powershell -File scripts\check.ps1              # clippy + tests
+powershell -File scripts\smoke_all.ps1          # UI smoke tests (see below)
+```
+
+The UI smoke tests in `scripts\` start a build from `target\m4\release`
+(`cargo build --release --target-dir target\m4`) and drive it with window messages. They work
+only in `%TEMP%`, and they back up and restore the INI file.
+
+## Keyboard shortcuts
+
+| Key | Action |
+|---|---|
+| Tab | Switch panel |
+| Enter | Open folder / file (runs the command line if it has text) |
+| Backspace, Ctrl+PgUp | Parent folder |
+| Ctrl+\ | Root of the drive |
+| Alt+Left / Alt+Right | Back / forward |
+| Alt+F1 / Alt+F2 | Drive menu for the left / right panel |
+| F3 | View file (on a folder: calculate its size) |
+| F4 | Edit file in the external editor |
+| F5 | Copy |
+| F6 / Shift+F6 | Move / rename |
+| F7 | New folder |
+| F8, Del / Shift+Del | Delete to Recycle Bin / delete permanently |
+| F11 / F12 | Open cmd / PowerShell in the current folder |
+| Alt+F7 | Search |
+| Shift+F10, Menu key | Explorer context menu |
+| Alt+Enter | Properties |
+| Insert, Space | Mark / unmark |
+| Num+ / Num- | Select / unselect group by mask |
+| Num* | Invert selection |
+| Ctrl+A, Ctrl+Num+ / Ctrl+Num- | Select all / unselect all |
+| Alt+Num+ | Select all files with the same extension |
+| Ctrl+S | Quick filter |
+| Ctrl+Alt+letters | Quick search by name |
+| Ctrl+F3 ... Ctrl+F6 | Sort by name / extension / date / size (again: reverse) |
+| Ctrl+H | Show / hide hidden and system files |
+| Ctrl+R | Refresh |
+| Ctrl+L | Calculate occupied space |
+| Alt+Shift+Enter | Calculate sizes of all folders |
+| Ctrl+U | Swap panels |
+| Ctrl+T / Ctrl+W / Ctrl+Tab | New tab / close tab / next tab |
+| Ctrl+Enter / Ctrl+Shift+Enter | Put name / full path into the command line |
+| Ctrl+Down | Command line history |
+| Shift+Enter (in the command line) | Run in a console that stays open |
+| Ctrl+, | Settings |
+| F1 | About (with diagnostics for bug reports) |
+| F10, Alt | Menu |
+
+## Project structure
+
+```
+crates/
+  sc-core/    UI-independent logic, unit-tested: paths, listing, sorting, panel model,
+              masks, search engine, content matching, folder sizes, INI settings,
+              command line parsing, directory watcher
+  sc-shell/   Windows shell COM wrappers: IFileOperation, context menu, COM apartment
+  sc-app/     The executable: main window, panels, tabs, menus, dialogs, viewer, search
+              window, drive bar, command line, dark mode
+resources/    Application manifest (Common Controls v6, Per-Monitor V2 DPI, long paths)
+              and resource script
+scripts/      Check and UI smoke test scripts (PowerShell)
+docs/         Implementation plan and design decisions (PLAN.md), measurements (metrics.md)
+```
+
+## Status and roadmap
+
+Done:
+- Two panels with navigation and tabs.
+- File operations and the Explorer context menu.
+- Directory watching.
+- Search.
+- Viewer and external editor.
+- Quick filter and folder sizes.
+- Command line, menu bar, drive bar, button bar.
+- Dark theme.
+
+Planned or not done yet:
+- NTFS MFT/USN-based instant search index.
+- Configurable fonts, colors and hotkeys.
+- Sorting by computed folder size.
+- Archives, FTP, multi-rename, file compare, checksums.
+
+## License
+
+This project is licensed under the MIT License. See [LICENSE](LICENSE) for details.

@@ -1,0 +1,119 @@
+//! Small helpers shared by the UI modules.
+
+use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+use windows::Win32::UI::Controls::LVITEMW;
+use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+use windows::core::{PCWSTR, w};
+
+/// UTF-16, NUL-terminated copy of `s` for Win32 calls.
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Scales a value given at 96 DPI to `dpi`, rounding like MulDiv.
+pub fn scale(value: i32, dpi: u32) -> i32 {
+    ((value as i64 * dpi as i64 + 48) / 96) as i32
+}
+
+pub fn loword(v: usize) -> u32 {
+    (v & 0xFFFF) as u32
+}
+
+pub fn hiword(v: usize) -> u32 {
+    ((v >> 16) & 0xFFFF) as u32
+}
+
+pub fn fatal_error(text: &str) {
+    let text = wide(text);
+    // SAFETY: both strings are valid NUL-terminated UTF-16 for the duration of the call.
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            w!("StasevCommander"),
+            MB_OK | MB_ICONERROR,
+        )
+    };
+}
+
+/// Copies `text` into the list view's buffer, truncated and NUL-terminated.
+pub fn copy_text(item: &mut LVITEMW, text: &[u16]) {
+    if item.pszText.is_null() || item.cchTextMax <= 0 {
+        return;
+    }
+    let n = text.len().min(item.cchTextMax as usize - 1);
+    // SAFETY: pszText points to a buffer of cchTextMax UTF-16 units owned by the control.
+    unsafe {
+        std::ptr::copy_nonoverlapping(text.as_ptr(), item.pszText.0, n);
+        *item.pszText.0.add(n) = 0;
+    }
+}
+
+pub fn copy_str(item: &mut LVITEMW, text: &str) {
+    let buf: Vec<u16> = text.encode_utf16().collect();
+    copy_text(item, &buf);
+}
+
+/// FILETIME (UTC ticks) -> local "YYYY-MM-DD HH:MM", using the DST rules of that date.
+pub fn format_filetime(ticks: u64) -> String {
+    if ticks == 0 {
+        return String::new();
+    }
+    let ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: valid in/out pointers; None means the current time zone.
+    let ok = unsafe {
+        FileTimeToSystemTime(&ft, &mut utc).is_ok()
+            && SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_ok()
+    };
+    if !ok {
+        return String::new();
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
+    )
+}
+
+/// Puts `text` on the clipboard as Unicode text. Returns false if the clipboard is busy.
+pub fn set_clipboard_text(owner: windows::Win32::Foundation::HWND, text: &str) -> bool {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    let data = wide(text);
+    let bytes = data.len() * 2;
+    // SAFETY: standard clipboard sequence; the memory is either owned by the clipboard
+    // after SetClipboardData succeeds or freed here.
+    unsafe {
+        if OpenClipboard(Some(owner)).is_err() {
+            return false;
+        }
+        let ok = (|| {
+            EmptyClipboard().ok()?;
+            let mem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, bytes).ok()?;
+            let p = GlobalLock(mem) as *mut u16;
+            if p.is_null() {
+                let _ = GlobalFree(Some(mem));
+                return None;
+            }
+            std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+            let _ = GlobalUnlock(mem);
+            if SetClipboardData(CF_UNICODETEXT, Some(HANDLE(mem.0))).is_err() {
+                let _ = GlobalFree(Some(mem));
+                return None;
+            }
+            Some(())
+        })()
+        .is_some();
+        let _ = CloseClipboard();
+        ok
+    }
+}

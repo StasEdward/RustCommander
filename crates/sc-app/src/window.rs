@@ -1,0 +1,4627 @@
+//! Main window: two file panels, splitter, path bars, status lines; message loop,
+//! theme and DPI changes.
+//!
+//! Threading rule: this thread never touches the disk for listings. Directory reads run
+//! on worker threads (sc_core::listing) and come back through a channel, woken by
+//! WM_APP_LISTING.
+//!
+//! Re-entrancy rule: Win32 calls such as SendMessage, SetWindowPos or TrackPopupMenu
+//! dispatch messages back into our window procedures synchronously. The window state
+//! is therefore only ever reached through a shared reference (`&MainWindow`), all
+//! mutable parts sit in `Cell`/`RefCell`, and no `RefCell` borrow is held across a call
+//! that can re-enter. Handlers that run re-entrantly (list view notifications) use
+//! `try_borrow` and fall back to harmless defaults instead of panicking.
+
+use crate::cmdbar::{self, BUTTONS, BarAction};
+use crate::darkmode::{self, DarkMode, TitleBarStatus, UndocStatus};
+use crate::dialog::{self, DialogColors};
+use crate::drivebar::{self, Drive, DriveInfo, DriveSlot, IconCache, InfoButton};
+use crate::icons::Icons;
+use crate::listview::{self, COL_ATTR, COL_DATE, COL_EXT, COL_NAME, COL_SIZE};
+use crate::menu::{self, Cmd};
+use crate::search::{self, Feed, WM_APP_SEARCH_FEED, WM_APP_SEARCH_GOTO};
+use crate::tabs;
+use crate::theme::Theme;
+use crate::util::{copy_str, copy_text, format_filetime, hiword, loword, scale, wide};
+use crate::viewer;
+use sc_core::command::{self, Command};
+use sc_core::dirsize::{SizeEvent, SizeRequest, spawn_sizes};
+use sc_core::entry::Entry;
+use sc_core::format::{attr_string, group_thousands, short_size};
+use sc_core::listing::{ListEvent, ListRequest, spawn_listing};
+use sc_core::mask::MaskSet;
+use sc_core::panel::{PanelModel, Row};
+use sc_core::path::WPath;
+use sc_core::portable::{self, LocationKind, SettingsLocation};
+use sc_core::settings::{PanelSession, Settings, TabSession, ThemeMode};
+use sc_core::sort::{SortKey, SortSpec, starts_with_ignore_case};
+use sc_core::watcher::{self, Watcher};
+use sc_shell::ComApartment;
+use sc_shell::contextmenu::{self, MenuHandler};
+use sc_shell::fileop::{self, FileOp, OpOutcome};
+use std::cell::{Cell, Ref, RefCell, RefMut};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
+    DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
+    EndPaint, FillRect, GetDC, HBRUSH, HDC, HGDIOBJ, InvalidateRect, PAINTSTRUCT, RDW_ALLCHILDREN,
+    RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RedrawWindow, ReleaseDC, SRCCOPY, ScreenToClient,
+    SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT, UpdateWindow,
+};
+use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::UI::Controls::{
+    CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_NOTIFYITEMDRAW, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES,
+    ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVIF_IMAGE,
+    LVIF_TEXT, LVITEMW, LVN_COLUMNCLICK, LVN_GETDISPINFOW, LVN_ODFINDITEMW, NM_CUSTOMDRAW,
+    NM_DBLCLK, NM_RCLICK, NM_SETFOCUS, NMCUSTOMDRAW, NMHDR, NMLISTVIEW, NMLVCUSTOMDRAW,
+    NMLVDISPINFOW, NMLVFINDITEMW, TCN_SELCHANGE, WM_MOUSELEAVE,
+};
+use windows::Win32::UI::HiDpi::{
+    AdjustWindowRectExForDpi, AreDpiAwarenessContextsEqual,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow,
+    GetThreadDpiAwarenessContext,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, GetKeyboardState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE,
+    TRACKMOUSEEVENT, ToUnicode, TrackMouseEvent, VIRTUAL_KEY, VK_ADD, VK_APPS, VK_BACK, VK_CONTROL,
+    VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F10,
+    VK_F11, VK_F12, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_MENU, VK_MULTIPLY, VK_OEM_5,
+    VK_OEM_COMMA, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_SHIFT, VK_SPACE,
+    VK_SUBTRACT, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::Shell::{
+    DLLVERSIONINFO, DefSubclassProc, RemoveWindowSubclass, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC,
+    SHELLEXECUTEINFOW, SetWindowSubclass, ShellExecuteExW, ShellExecuteW,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{HRESULT, PCWSTR, Result, s, w};
+
+/// Sent to the main window after the theme changed.
+pub const WM_APP_THEMECHANGED: u32 = WM_APP + 1;
+/// Posted by listing workers: drain the listing channel.
+const WM_APP_LISTING: u32 = WM_APP + 2;
+/// Posted when a theme change arrived while the theme was in use: rebuild it later.
+const WM_APP_RETHEME: u32 = WM_APP + 3;
+/// Posted when a file operation has finished: drain the operation channel.
+const WM_APP_FILEOP_DONE: u32 = WM_APP + 4;
+/// Posted by a directory watcher: wparam = panel, lparam = watcher id.
+const WM_APP_DIRCHANGED: u32 = WM_APP + 5;
+/// Folder size results are waiting in `size_rx`.
+const WM_APP_DIRSIZE: u32 = WM_APP + 6;
+/// Drive label/space results are waiting in `info_rx`.
+const WM_APP_DRIVEINFO: u32 = WM_APP + 7;
+/// WM_DEVICECHANGE events that add or remove a volume.
+const DBT_DEVICEARRIVAL: usize = 0x8000;
+const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
+
+const CLASS_NAME: PCWSTR = w!("StasevCommander.Main");
+const APP_TITLE: PCWSTR = w!("StasevCommander");
+
+/// Initial and minimum client sizes in 96-DPI pixels.
+const INITIAL_SIZE: (i32, i32) = (1100, 700);
+const MIN_SIZE: (i32, i32) = (640, 400);
+const SPLITTER_WIDTH: i32 = 5;
+const PATHBAR_HEIGHT: i32 = 26;
+const FOOTER_HEIGHT: i32 = 22;
+const TEXT_PADDING: i32 = 6;
+const MIN_PANEL_WIDTH: i32 = 200;
+
+const PANELS: usize = 2;
+const TAB_ID_BASE: usize = 200;
+const TAB_STRIP_HEIGHT: i32 = 26;
+const MAX_HISTORY: usize = 100;
+const LIST_ID_BASE: usize = 100;
+const CMD_COMBO_ID: usize = 300;
+const CDRF_DEFAULT: isize = 0;
+
+/// A navigation that has been requested but has not produced its first result yet.
+/// Until then the panel keeps showing the previous directory (no blank flash, and
+/// How a navigation should behave once results arrive.
+#[derive(Default)]
+struct NavOpts {
+    /// Put the cursor on this name once it shows up.
+    focus: Option<Vec<u16>>,
+    /// Re-apply marks by name (refresh).
+    marks: Option<HashSet<Box<[u16]>>>,
+    /// Refresh of the folder already shown: swap only when complete, keep scroll.
+    quiet: bool,
+    /// If the folder no longer exists, go to the nearest existing parent.
+    climb_on_fail: bool,
+    /// Cursor row to keep if the focused name disappeared.
+    fallback_row: Option<usize>,
+    /// Back/forward: the history slot this navigation goes to (no new entry).
+    history_index: Option<usize>,
+    /// First visible row to restore when the load is done (session restore).
+    scroll_top: Option<usize>,
+}
+
+/// A navigation that has been requested but has not produced its first result yet.
+/// Until then the panel keeps showing the previous directory (no blank flash, and
+/// an error leaves the user where they were).
+struct Pending {
+    path: WPath,
+    opts: NavOpts,
+    /// Entries collected so far (quiet refresh only).
+    entries: Vec<Entry>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct PanelRects {
+    drivebar: RECT,
+    infobar: RECT,
+    tab_strip: RECT,
+    pathbar: RECT,
+    list: RECT,
+    footer: RECT,
+}
+
+/// Mutable listing state of one panel. Lives in a `RefCell`; see the module docs.
+struct TabState {
+    model: PanelModel,
+    generation: u64,
+    current: Arc<AtomicU64>,
+    pending: Option<Pending>,
+    loading: bool,
+    focus_after_load: Option<Vec<u16>>,
+    marks_after_load: Option<HashSet<Box<[u16]>>>,
+    error: Option<String>,
+    watcher: Option<Watcher>,
+    /// Id of the active watcher; notifications from older watchers are ignored.
+    watch_id: u64,
+    /// A change arrived while a listing was running: refresh again when it is done.
+    refresh_again: bool,
+    /// Not loaded yet (restored or new tab): list this when the tab is first shown.
+    lazy: Option<(WPath, NavOpts)>,
+    /// The folder changed (or a load was interrupted) while the tab was in background.
+    needs_refresh: bool,
+    /// Cursor and scroll position while the tab is in background.
+    saved_cursor: Option<Vec<u16>>,
+    saved_row: Option<usize>,
+    saved_top: usize,
+    /// First visible row to restore once the current load is done.
+    top_after_load: Option<usize>,
+    /// Visited folders with the cursor name at the time we left them.
+    history: Vec<(WPath, Option<Vec<u16>>)>,
+    hist_pos: usize,
+    /// Search results shown in this tab (title); names are relative to the model path.
+    /// Such a tab is not watched and is not re-listed from disk.
+    feed: Option<String>,
+    /// Ctrl+S: typed characters go to the quick filter.
+    filter_mode: bool,
+    /// Computed folder sizes (Alt+Shift+Enter, F3 on a folder), by entry name.
+    dir_sizes: HashMap<Box<[u16]>, u64>,
+    /// Folder sizes are being calculated.
+    sizing: bool,
+}
+
+impl TabState {
+    fn new() -> Self {
+        Self {
+            model: PanelModel::new(SortSpec::default()),
+            generation: 0,
+            current: Arc::new(AtomicU64::new(0)),
+            pending: None,
+            loading: false,
+            focus_after_load: None,
+            marks_after_load: None,
+            error: None,
+            watcher: None,
+            watch_id: 0,
+            refresh_again: false,
+            lazy: None,
+            needs_refresh: false,
+            saved_cursor: None,
+            saved_row: None,
+            saved_top: 0,
+            top_after_load: None,
+            history: Vec::new(),
+            hist_pos: 0,
+            feed: None,
+            filter_mode: false,
+            dir_sizes: HashMap::new(),
+            sizing: false,
+        }
+    }
+
+    /// Directory the user is looking at (or about to see, during the very first load).
+    fn shown_path(&self) -> Option<&WPath> {
+        self.model
+            .path()
+            .or_else(|| self.pending.as_ref().map(|p| &p.path))
+            .or_else(|| self.lazy.as_ref().map(|(p, _)| p))
+    }
+
+    /// Tab caption: last folder name, or the root itself.
+    fn title(&self) -> String {
+        if let Some(t) = &self.feed {
+            return t.clone();
+        }
+        match self.shown_path() {
+            Some(p) => match p.parent() {
+                Some((_, name)) => String::from_utf16_lossy(&name),
+                None => p.to_string().trim_end_matches('\\').to_string(),
+            },
+            None => "?".into(),
+        }
+    }
+
+    /// Name of the entry under `row`, if it is a real entry (not "..").
+    fn name_at(&self, row: Option<usize>) -> Option<Vec<u16>> {
+        match self.model.row(row?) {
+            Some(Row::Entry(_, e)) => Some(e.name.to_vec()),
+            _ => None,
+        }
+    }
+}
+
+struct Panel {
+    list: Cell<HWND>,
+    tab_strip: Cell<HWND>,
+    rects: Cell<PanelRects>,
+    tabs: RefCell<Vec<TabState>>,
+    active_tab: Cell<usize>,
+    /// Label and space of the shown volume (None until read).
+    drive_info: RefCell<Option<DriveInfo>>,
+    /// A drive info read is running / another one is wanted after it.
+    info_busy: Cell<bool>,
+    info_again: Cell<bool>,
+    /// Last folder shown per drive letter: a drive button goes back there.
+    last_dir: RefCell<HashMap<char, WPath>>,
+}
+
+impl Panel {
+    fn new() -> Self {
+        Self {
+            list: Cell::new(HWND::default()),
+            tab_strip: Cell::new(HWND::default()),
+            rects: Cell::new(PanelRects::default()),
+            tabs: RefCell::new(vec![TabState::new()]),
+            active_tab: Cell::new(0),
+            drive_info: RefCell::new(None),
+            info_busy: Cell::new(false),
+            info_again: Cell::new(false),
+            last_dir: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn list(&self) -> HWND {
+        self.list.get()
+    }
+
+    /// State of the active tab.
+    fn st(&self) -> Ref<'_, TabState> {
+        let i = self.active_tab.get();
+        Ref::map(self.tabs.borrow(), |t| &t[i])
+    }
+
+    fn st_mut(&self) -> RefMut<'_, TabState> {
+        let i = self.active_tab.get();
+        RefMut::map(self.tabs.borrow_mut(), |t| &mut t[i])
+    }
+
+    /// Non-panicking variant for handlers that may run re-entrantly.
+    fn try_st(&self) -> Option<Ref<'_, TabState>> {
+        let i = self.active_tab.get();
+        self.tabs.try_borrow().ok().map(|t| Ref::map(t, |t| &t[i]))
+    }
+
+    fn tab_count(&self) -> usize {
+        self.tabs.borrow().len()
+    }
+}
+
+/// Hover target in the drive bar or the info bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TopHot {
+    Drive(DriveSlot),
+    Info(InfoButton),
+}
+
+/// Result of a finished file operation, sent from its worker thread.
+struct OpDone {
+    panel: usize,
+    focus: Option<Vec<u16>>,
+    unmark: bool,
+    outcome: OpOutcome,
+}
+
+struct MainWindow {
+    hwnd: Cell<HWND>,
+    settings: RefCell<Settings>,
+    settings_location: Option<SettingsLocation>,
+    settings_error: Option<String>,
+    dark: DarkMode,
+    theme: RefCell<Theme>,
+    dpi_awareness_v2: bool,
+    comctl_version: Option<(u32, u32)>,
+    panels: [Panel; PANELS],
+    active: Cell<usize>,
+    icons: RefCell<Option<Icons>>,
+    tx: Sender<ListEvent>,
+    rx: Receiver<ListEvent>,
+    op_tx: Sender<OpDone>,
+    op_rx: Receiver<OpDone>,
+    size_tx: Sender<SizeEvent>,
+    size_rx: Receiver<SizeEvent>,
+    info_tx: Sender<(usize, Option<DriveInfo>)>,
+    info_rx: Receiver<(usize, Option<DriveInfo>)>,
+    /// Drives shown in the drive bars; refreshed on navigation and device changes.
+    drives: RefCell<Vec<Drive>>,
+    drive_icons: IconCache,
+    /// Drive bar / info bar item under the mouse.
+    hot_top: Cell<Option<(usize, TopHot)>>,
+    next_watch_id: Cell<u64>,
+    /// Listing generations are unique across all tabs, so a late result from one tab
+    /// can never be mistaken for the current load of another.
+    next_gen: Cell<u64>,
+    /// IContextMenu2/3 of the open context menu, for menu message forwarding.
+    menu_handler: RefCell<Option<MenuHandler>>,
+    /// Left panel share of the width available to both panels.
+    split_ratio: Cell<f64>,
+    splitter: Cell<RECT>,
+    dragging: Cell<bool>,
+    client: Cell<(i32, i32)>,
+    /// Bottom bar: command line combo box, its row, the prompt area and the button row.
+    combo: Cell<HWND>,
+    cmd_row: Cell<RECT>,
+    prompt_rect: Cell<RECT>,
+    /// Last position given to the combo box (avoids redundant moves).
+    combo_rect: Cell<RECT>,
+    button_row: Cell<RECT>,
+    /// Button under the mouse / held down (mouse captured).
+    hot_button: Cell<Option<usize>>,
+    pressed_button: Cell<Option<usize>>,
+    tracking_leave: Cell<bool>,
+    /// Ctrl+Alt+letters quick search: typed prefix and the time of the last key.
+    quick_search: RefCell<(Vec<u16>, Option<Instant>)>,
+    /// High surrogate of a character typed into the command line, waiting for its pair.
+    pending_surrogate: Cell<Option<u16>>,
+    /// Character of a key the panel handled: its WM_CHAR is dropped when it arrives.
+    swallow_char: Cell<Option<u16>>,
+}
+
+pub fn run() -> Result<()> {
+    let _com = ComApartment::init_sta()?;
+    init_common_controls();
+
+    let settings_location = portable::resolve_for_current_process();
+    let (settings, settings_error) = match &settings_location {
+        Some(loc) => match Settings::load_or_create(&loc.file) {
+            Ok(s) => (s, None),
+            Err(e) => (Settings::default(), Some(e.to_string())),
+        },
+        None => (
+            Settings::default(),
+            Some("no writable settings location".to_string()),
+        ),
+    };
+
+    let dark = DarkMode::new(settings.undocumented_dark_mode);
+    // SAFETY: no preconditions.
+    let system_dpi = unsafe { GetDpiForSystem() };
+    let is_dark = effective_dark(settings.theme_mode);
+    // Must be set before any window exists so menus pick it up.
+    dark.set_app_dark(is_dark);
+
+    let (tx, rx) = channel();
+    let (op_tx, op_rx) = channel();
+    let (size_tx, size_rx) = channel();
+    let (info_tx, info_rx) = channel();
+    let state = Box::new(MainWindow {
+        hwnd: Cell::new(HWND::default()),
+        settings: RefCell::new(settings),
+        settings_location,
+        settings_error,
+        dark,
+        theme: RefCell::new(Theme::new(is_dark, system_dpi)),
+        dpi_awareness_v2: is_per_monitor_v2(),
+        comctl_version: comctl_version(),
+        panels: [Panel::new(), Panel::new()],
+        active: Cell::new(0),
+        icons: RefCell::new(None),
+        tx,
+        rx,
+        op_tx,
+        op_rx,
+        size_tx,
+        size_rx,
+        info_tx,
+        info_rx,
+        drives: RefCell::new(drivebar::list_drives()),
+        drive_icons: IconCache::default(),
+        hot_top: Cell::new(None),
+        next_watch_id: Cell::new(0),
+        next_gen: Cell::new(0),
+        menu_handler: RefCell::new(None),
+        split_ratio: Cell::new(0.5),
+        splitter: Cell::new(RECT::default()),
+        dragging: Cell::new(false),
+        client: Cell::new((0, 0)),
+        combo: Cell::new(HWND::default()),
+        cmd_row: Cell::new(RECT::default()),
+        prompt_rect: Cell::new(RECT::default()),
+        combo_rect: Cell::new(RECT::default()),
+        button_row: Cell::new(RECT::default()),
+        hot_button: Cell::new(None),
+        pressed_button: Cell::new(None),
+        tracking_leave: Cell::new(false),
+        quick_search: RefCell::new((Vec::new(), None)),
+        pending_surrogate: Cell::new(None),
+        swallow_char: Cell::new(None),
+    });
+
+    // SAFETY: no preconditions; NULL module name means the exe itself.
+    let hinstance = unsafe { GetModuleHandleW(None) }?;
+    register_class(hinstance.into())?;
+
+    let (w, h) = window_size_for_client(INITIAL_SIZE, system_dpi);
+    // Owned by the window once created (destroyed with it).
+    let main_menu = menu::build()?;
+    // Ownership goes to the window for its lifetime and comes back after the loop.
+    // While the window lives, the state is only accessed through shared references.
+    let state_ptr: *const MainWindow = Box::into_raw(state);
+    // SAFETY: class is registered; lpParam is our state pointer, read in WM_NCCREATE.
+    let created = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            CLASS_NAME,
+            APP_TITLE,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            w,
+            h,
+            None,
+            Some(main_menu),
+            Some(hinstance.into()),
+            Some(state_ptr as *const _),
+        )
+    };
+    let hwnd = match created {
+        Ok(hwnd) => hwnd,
+        Err(e) => {
+            // SAFETY: window creation failed, so the window no longer references the state.
+            drop(unsafe { Box::from_raw(state_ptr as *mut MainWindow) });
+            return Err(e);
+        }
+    };
+
+    {
+        // SAFETY: the state stays alive until after the message loop; only shared
+        // references to it exist (see the module docs).
+        let app = unsafe { &*state_ptr };
+        // SAFETY: valid HWND.
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        let (is_dark, old_dpi) = {
+            let t = app.theme.borrow();
+            (t.is_dark, t.dpi)
+        };
+        // The window may have been placed on a monitor whose DPI differs from the system DPI.
+        if dpi != old_dpi {
+            app.set_theme(Theme::new(is_dark, dpi));
+            let (w, h) = window_size_for_client(INITIAL_SIZE, dpi);
+            // SAFETY: valid HWND; re-enters wndproc (WM_SIZE), no borrows are held.
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    w,
+                    h,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+        // Theme the frame while still hidden: no light flash on first show.
+        app.dark.apply_to_window(hwnd, is_dark);
+        let first = app.panels[0].list();
+        // SAFETY: valid HWNDs.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWDEFAULT);
+            let _ = UpdateWindow(hwnd);
+            let _ = SetFocus(Some(first));
+        }
+    }
+
+    let mut msg = MSG::default();
+    // SAFETY: standard message loop on the thread that owns the window.
+    unsafe {
+        // GetMessageW returns -1 on error; treat it like WM_QUIT.
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            if search::is_dialog_message(&msg) {
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    // SAFETY: the window is destroyed (WM_NCDESTROY cleared GWLP_USERDATA) and no
+    // reference to the state remains; we own it again.
+    drop(unsafe { Box::from_raw(state_ptr as *mut MainWindow) });
+    Ok(())
+}
+
+fn init_common_controls() {
+    let icc = INITCOMMONCONTROLSEX {
+        dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+        dwICC: ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_BAR_CLASSES,
+    };
+    // SAFETY: icc is a valid, fully initialized struct.
+    unsafe {
+        let _ = InitCommonControlsEx(&icc);
+    }
+}
+
+fn register_class(hinstance: HINSTANCE) -> Result<()> {
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(wndproc),
+        hInstance: hinstance,
+        // SAFETY: loading a predefined system cursor.
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }?,
+        // No class brush: we paint everything ourselves, so there is no white erase flash.
+        hbrBackground: HBRUSH::default(),
+        lpszClassName: CLASS_NAME,
+        ..Default::default()
+    };
+    // SAFETY: wc is fully initialized and its strings are static.
+    if unsafe { RegisterClassExW(&wc) } == 0 {
+        return Err(windows::core::Error::from_thread());
+    }
+    Ok(())
+}
+
+/// Outer window size for a desired client size (in 96-DPI units) at `dpi`.
+fn window_size_for_client(client: (i32, i32), dpi: u32) -> (i32, i32) {
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: scale(client.0, dpi),
+        bottom: scale(client.1, dpi),
+    };
+    // SAFETY: rc is a valid RECT; style flags match the ones used in CreateWindowExW.
+    let ok = unsafe {
+        AdjustWindowRectExForDpi(
+            &mut rc,
+            WS_OVERLAPPEDWINDOW,
+            true, // menu bar
+            WINDOW_EX_STYLE::default(),
+            dpi,
+        )
+    };
+    if ok.is_err() {
+        return (scale(client.0, dpi), scale(client.1, dpi));
+    }
+    (rc.right - rc.left, rc.bottom - rc.top)
+}
+
+fn effective_dark(mode: ThemeMode) -> bool {
+    match mode {
+        ThemeMode::System => darkmode::system_prefers_dark(),
+        ThemeMode::Light => false,
+        ThemeMode::Dark => true,
+    }
+}
+
+fn is_per_monitor_v2() -> bool {
+    // SAFETY: no preconditions.
+    unsafe {
+        AreDpiAwarenessContextsEqual(
+            GetThreadDpiAwarenessContext(),
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        )
+        .as_bool()
+    }
+}
+
+/// Version of the comctl32.dll actually loaded: 6.x means the manifest works, 5.x means it does not.
+fn comctl_version() -> Option<(u32, u32)> {
+    type DllGetVersionFn = unsafe extern "system" fn(*mut DLLVERSIONINFO) -> HRESULT;
+    // SAFETY: comctl32 is loaded by InitCommonControlsEx; DllGetVersion has this documented signature.
+    unsafe {
+        let module = GetModuleHandleW(w!("comctl32.dll")).ok()?;
+        let proc = GetProcAddress(module, s!("DllGetVersion"))?;
+        let get_version: DllGetVersionFn = std::mem::transmute(proc);
+        let mut info = DLLVERSIONINFO {
+            cbSize: size_of::<DLLVERSIONINFO>() as u32,
+            ..Default::default()
+        };
+        get_version(&mut info)
+            .is_ok()
+            .then_some((info.dwMajorVersion, info.dwMinorVersion))
+    }
+}
+
+extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: GWLP_USERDATA is either 0 or the MainWindow pointer stored in WM_NCCREATE,
+    // which stays valid until WM_NCDESTROY clears it. Only shared references are created,
+    // so re-entrant calls are sound. All calls happen on the UI thread.
+    unsafe {
+        if msg == WM_NCCREATE {
+            let cs = &*(lparam.0 as *const CREATESTRUCTW);
+            let state = cs.lpCreateParams as *const MainWindow;
+            (*state).hwnd.set(hwnd);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const MainWindow;
+        if state.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        if msg == WM_NCDESTROY {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        (*state).handle(msg, wparam, lparam)
+    }
+}
+
+/// Subclass procedure of both list views: TC-style keys and dark header text.
+/// `id` is the panel index, `refdata` the MainWindow pointer.
+unsafe extern "system" fn list_subclass(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    refdata: usize,
+) -> LRESULT {
+    // SAFETY: the subclass is installed in WM_CREATE with the MainWindow pointer, which
+    // outlives every child window (children are destroyed before the state is dropped).
+    // Only a shared reference is created. All calls happen on the UI thread.
+    unsafe {
+        let app = &*(refdata as *const MainWindow);
+        match msg {
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                // F10 arrives as WM_SYSKEYDOWN without Alt, so check the Alt state: the
+                // keyboard, or the message's own context bit (bit 29, KF_ALTDOWN).
+                let alt = key_down(VK_MENU) || (msg == WM_SYSKEYDOWN && (lparam.0 >> 29) & 1 == 1);
+                app.swallow_char.set(None);
+                let vk = VIRTUAL_KEY(wparam.0 as u16);
+                if app.on_list_key(id, vk, alt) {
+                    // A handled key must not also type its character (Num+ gives '+',
+                    // which would land in the command line).
+                    app.swallow_char.set(key_char(vk, lparam));
+                    return LRESULT(0);
+                }
+            }
+            // Space and control characters must not reach the list's type-ahead search.
+            WM_CHAR | WM_SYSCHAR
+                if app.swallow_char.get().is_some()
+                    && app.swallow_char.get() == Some(wparam.0 as u16) =>
+            {
+                app.swallow_char.set(None);
+                return LRESULT(0);
+            }
+            WM_CHAR if app.filter_char(id, wparam.0 as u16) => return LRESULT(0),
+            WM_CHAR if wparam.0 <= 0x20 => return LRESULT(0),
+            // Printable characters go to the command line (TC behavior).
+            WM_CHAR if wparam.0 != 0x7F => {
+                app.cmd_type_char(wparam.0 as u16);
+                return LRESULT(0);
+            }
+            WM_NOTIFY => {
+                let hdr = &*(lparam.0 as *const NMHDR);
+                if hdr.code == NM_CUSTOMDRAW
+                    && hdr.hwndFrom == listview::header(hwnd)
+                    && let Some(r) = app.header_custom_draw(lparam)
+                {
+                    return r;
+                }
+            }
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(hwnd, Some(list_subclass), id);
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+}
+
+/// Subclass procedure of the command line's edit box: Enter runs, Esc/Tab go back to
+/// the panel, F-keys act on the active panel.
+unsafe extern "system" fn cmd_edit_subclass(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    refdata: usize,
+) -> LRESULT {
+    // SAFETY: same contract as list_subclass: shared reference to the live MainWindow,
+    // UI thread only.
+    unsafe {
+        let app = &*(refdata as *const MainWindow);
+        match msg {
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let alt = key_down(VK_MENU) || (msg == WM_SYSKEYDOWN && (lparam.0 >> 29) & 1 == 1);
+                if app.on_cmd_key(VIRTUAL_KEY(wparam.0 as u16), alt) {
+                    return LRESULT(0);
+                }
+            }
+            // Enter, Esc and Tab are handled on key down; their characters would only beep.
+            WM_CHAR if matches!(wparam.0, 0x0D | 0x1B | 0x09) => return LRESULT(0),
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(hwnd, Some(cmd_edit_subclass), id);
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+}
+
+/// Subclass procedure of the tab strips: custom painting and middle-click close.
+unsafe extern "system" fn tab_subclass(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    refdata: usize,
+) -> LRESULT {
+    // SAFETY: same contract as list_subclass: shared reference to the live MainWindow,
+    // UI thread only.
+    unsafe {
+        let app = &*(refdata as *const MainWindow);
+        match msg {
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_PAINT => {
+                app.paint_tab_strip(id, hwnd);
+                return LRESULT(0);
+            }
+            WM_MBUTTONUP => {
+                if let Some(tab) = tabs::hit_test(hwnd, point_from_lparam(lparam)) {
+                    app.close_tab(id, tab);
+                }
+                return LRESULT(0);
+            }
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(hwnd, Some(tab_subclass), id);
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+}
+
+fn send_font(hwnd: HWND, font: windows::Win32::Graphics::Gdi::HFONT) {
+    // SAFETY: valid HWND; the font outlives the control's use of it (the theme keeps it
+    // until the next theme is applied to every control).
+    unsafe {
+        SendMessageW(
+            hwnd,
+            WM_SETFONT,
+            Some(WPARAM(font.0 as usize)),
+            Some(LPARAM(1)),
+        );
+    }
+}
+
+fn invalidate(hwnd: HWND) {
+    // SAFETY: valid HWND.
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// The character a key press gives with the current keyboard state (without changing
+/// dead-key state), if exactly one.
+fn key_char(vk: VIRTUAL_KEY, lparam: LPARAM) -> Option<u16> {
+    let mut state = [0u8; 256];
+    let mut buf = [0u16; 4];
+    let scan = ((lparam.0 >> 16) & 0xFF) as u32;
+    // SAFETY: valid buffers; flag 4 leaves the keyboard state untouched.
+    let n = unsafe {
+        GetKeyboardState(&mut state).ok()?;
+        ToUnicode(u32::from(vk.0), scan, Some(&state), &mut buf, 4)
+    };
+    (n == 1).then_some(buf[0])
+}
+
+fn key_down(vk: VIRTUAL_KEY) -> bool {
+    // SAFETY: no preconditions.
+    unsafe { GetKeyState(vk.0 as i32) < 0 }
+}
+
+impl MainWindow {
+    fn hwnd(&self) -> HWND {
+        self.hwnd.get()
+    }
+
+    fn next_generation(&self) -> u64 {
+        let g = self.next_gen.get() + 1;
+        self.next_gen.set(g);
+        g
+    }
+
+    fn dpi(&self) -> u32 {
+        self.theme.borrow().dpi
+    }
+
+    fn handle(&self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        let hwnd = self.hwnd();
+        if matches!(
+            msg,
+            WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR
+        ) {
+            // Clone the handler out so no borrow is held while the shell runs code.
+            let handler = self.menu_handler.borrow().clone();
+            if let Some(r) = handler.and_then(|h| h.handle(msg, wparam, lparam)) {
+                return r;
+            }
+        }
+        match msg {
+            menu::WM_UAHDRAWMENU | menu::WM_UAHDRAWMENUITEM => {
+                if self.dark_menu_bar()
+                    && let Ok(theme) = self.theme.try_borrow()
+                    && let Some(r) = menu::handle_uah(hwnd, msg, lparam, &theme)
+                {
+                    return LRESULT(r);
+                }
+                // SAFETY: plain forwarding.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_NCPAINT | WM_NCACTIVATE => {
+                // SAFETY: plain forwarding.
+                let r = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+                if self.dark_menu_bar()
+                    && let Ok(theme) = self.theme.try_borrow()
+                {
+                    menu::paint_bar_line(hwnd, &theme);
+                }
+                r
+            }
+            WM_INITMENUPOPUP => {
+                self.update_menu_checks();
+                // SAFETY: plain forwarding.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_COMMAND if lparam.0 == 0 && hiword(wparam.0) == 0 => {
+                if let Some(cmd) = Cmd::from_id(loword(wparam.0) as u16) {
+                    self.on_menu(cmd);
+                }
+                LRESULT(0)
+            }
+            WM_CREATE => {
+                if let Err(e) = self.create_panels() {
+                    crate::util::fatal_error(&format!("Cannot create the file panels:\n{e}"));
+                    return LRESULT(-1);
+                }
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => LRESULT(1), // WM_PAINT and the child lists cover everything
+            WM_PAINT => {
+                self.paint();
+                LRESULT(0)
+            }
+            WM_SIZE => {
+                self.client.set((
+                    loword(lparam.0 as usize) as i32,
+                    hiword(lparam.0 as usize) as i32,
+                ));
+                self.layout();
+                LRESULT(0)
+            }
+            WM_GETMINMAXINFO => {
+                let (w, h) = window_size_for_client(MIN_SIZE, self.dpi());
+                // SAFETY: lparam points to a MINMAXINFO for this message.
+                unsafe {
+                    let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+                    mmi.ptMinTrackSize.x = w;
+                    mmi.ptMinTrackSize.y = h;
+                }
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                let dpi = loword(wparam.0);
+                let is_dark = self.theme.borrow().is_dark;
+                self.set_theme(Theme::new(is_dark, dpi));
+                // SAFETY: lparam points to the suggested window RECT for this message.
+                let rc = unsafe { *(lparam.0 as *const RECT) };
+                // SAFETY: valid HWND. Re-entrant WM_SIZE recomputes the layout.
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        rc.left,
+                        rc.top,
+                        rc.right - rc.left,
+                        rc.bottom - rc.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                LRESULT(0)
+            }
+            WM_SETTINGCHANGE => {
+                let area = setting_name(lparam);
+                let colors_changed = area.as_deref() == Some("ImmersiveColorSet");
+                let metrics_changed = wparam.0 as u32 == SPI_SETNONCLIENTMETRICS.0;
+                if colors_changed || metrics_changed {
+                    self.refresh_theme(metrics_changed);
+                }
+                // SAFETY: plain forwarding.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_APP_THEMECHANGED => {
+                // SAFETY: valid HWND. Repaints menu bar, frame, client area and children.
+                unsafe {
+                    let _ = DrawMenuBar(hwnd);
+                    let _ = RedrawWindow(
+                        Some(hwnd),
+                        None,
+                        None,
+                        RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+                    );
+                }
+                LRESULT(0)
+            }
+            WM_APP_RETHEME => {
+                // SAFETY: valid HWND.
+                let dpi = unsafe { GetDpiForWindow(hwnd) };
+                let is_dark = effective_dark(self.settings.borrow().theme_mode);
+                self.dark.set_app_dark(is_dark);
+                self.set_theme(Theme::new(is_dark, dpi));
+                self.dark.apply_to_window(hwnd, is_dark);
+                // SAFETY: valid HWND.
+                unsafe {
+                    let _ = SendMessageW(hwnd, WM_APP_THEMECHANGED, None, None);
+                }
+                LRESULT(0)
+            }
+            WM_APP_FILEOP_DONE => {
+                let done: Vec<OpDone> = self.op_rx.try_iter().collect();
+                for d in done {
+                    self.on_op_done(d);
+                }
+                LRESULT(0)
+            }
+            WM_APP_DIRCHANGED => {
+                self.on_dir_changed(wparam.0, lparam.0 as u64);
+                LRESULT(0)
+            }
+            WM_APP_DRIVEINFO => {
+                let results: Vec<(usize, Option<DriveInfo>)> = self.info_rx.try_iter().collect();
+                for (idx, info) in results {
+                    if idx < PANELS {
+                        self.on_drive_info(idx, info);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_DEVICECHANGE => {
+                if matches!(wparam.0, DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE) {
+                    self.on_drives_changed();
+                }
+                LRESULT(1)
+            }
+            WM_APP_DIRSIZE => {
+                let events: Vec<SizeEvent> = self.size_rx.try_iter().collect();
+                for ev in events {
+                    self.on_size_event(ev);
+                }
+                LRESULT(0)
+            }
+            WM_APP_SEARCH_GOTO => {
+                // SAFETY: sent synchronously by the search dialog with a pointer to a
+                // WPath that outlives the call.
+                let path = unsafe { (*(lparam.0 as *const WPath)).clone() };
+                self.goto_file(path);
+                LRESULT(0)
+            }
+            WM_APP_SEARCH_FEED => {
+                // SAFETY: sent synchronously by the search dialog with a pointer to an
+                // Option<Feed> that outlives the call; we take the value out.
+                let feed = unsafe { (*(lparam.0 as *mut Option<Feed>)).take() };
+                if let Some(feed) = feed {
+                    self.show_feed(feed);
+                }
+                LRESULT(0)
+            }
+            WM_APP_LISTING => {
+                let events: Vec<ListEvent> = self.rx.try_iter().collect();
+                for ev in events {
+                    self.on_list_event(ev);
+                }
+                LRESULT(0)
+            }
+            WM_NOTIFY => self.on_notify(wparam, lparam),
+            WM_SETFOCUS => {
+                let list = self.panels[self.active.get()].list();
+                // SAFETY: valid child HWND.
+                unsafe {
+                    let _ = SetFocus(Some(list));
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                self.on_mouse_down(point_from_lparam(lparam));
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let pt = point_from_lparam(lparam);
+                if self.dragging.get() {
+                    self.drag_splitter(pt.x);
+                } else {
+                    self.on_mouse_hover(pt);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                self.tracking_leave.set(false);
+                if self.hot_button.replace(None).is_some() {
+                    self.invalidate_buttons();
+                }
+                if let Some((idx, _)) = self.hot_top.replace(None) {
+                    self.invalidate_top(idx);
+                }
+                LRESULT(0)
+            }
+            WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+                // Only the command line's edit box and dropdown list are our children.
+                let Ok(theme) = self.theme.try_borrow() else {
+                    // SAFETY: plain forwarding.
+                    return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+                };
+                let hdc = HDC(wparam.0 as _);
+                // SAFETY: hdc is the control's DC for this message; the brush belongs to
+                // the theme, which outlives the control's use of it.
+                unsafe {
+                    SetTextColor(hdc, theme.palette.list_text);
+                    SetBkColor(hdc, theme.palette.list_bg);
+                }
+                LRESULT(theme.brushes.panel_bg.0 as isize)
+            }
+            WM_LBUTTONUP => {
+                self.on_mouse_up(point_from_lparam(lparam));
+                if self.dragging.get() {
+                    // SAFETY: we own the capture. WM_CAPTURECHANGED resets the flag.
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                self.dragging.set(false);
+                if self.pressed_button.replace(None).is_some() {
+                    self.invalidate_buttons();
+                }
+                LRESULT(0)
+            }
+            WM_SETCURSOR => {
+                if loword(lparam.0 as usize) == HTCLIENT && self.cursor_over_splitter() {
+                    // SAFETY: loading and setting a predefined system cursor.
+                    unsafe {
+                        if let Ok(c) = LoadCursorW(None, IDC_SIZEWE) {
+                            SetCursor(Some(c));
+                        }
+                    }
+                    return LRESULT(1);
+                }
+                // SAFETY: plain forwarding.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_CLOSE => {
+                self.save_settings();
+                // SAFETY: plain forwarding (destroys the window).
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_DESTROY => {
+                // SAFETY: no preconditions.
+                unsafe { PostQuitMessage(0) };
+                LRESULT(0)
+            }
+            // SAFETY: plain forwarding.
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    // ----- creation, theme, layout -------------------------------------------------
+
+    fn create_panels(&self) -> Result<()> {
+        // SAFETY: no preconditions.
+        let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None) }?.into();
+        let icons = Icons::new();
+        let image_list = icons.image_list;
+        *self.icons.borrow_mut() = Some(icons);
+        for (i, panel) in self.panels.iter().enumerate() {
+            let list = {
+                let theme = self.theme.borrow();
+                let list = listview::create(self.hwnd(), LIST_ID_BASE + i, hinstance, &theme)?;
+                listview::apply_theme(list, &theme, &self.dark);
+                list
+            };
+            listview::set_image_list(list, image_list);
+            let sort = panel.st().model.sort();
+            listview::set_sort_arrow(list, sort.key.column(), sort.descending);
+            // SAFETY: list is our child; the MainWindow pointer outlives it (see list_subclass).
+            unsafe {
+                let _ =
+                    SetWindowSubclass(list, Some(list_subclass), i, self as *const Self as usize);
+            }
+            panel.list.set(list);
+
+            let strip = tabs::create(self.hwnd(), TAB_ID_BASE + i, hinstance)?;
+            send_font(strip, self.theme.borrow().font);
+            // SAFETY: strip is our child; the MainWindow pointer outlives it.
+            unsafe {
+                let _ =
+                    SetWindowSubclass(strip, Some(tab_subclass), i, self as *const Self as usize);
+            }
+            panel.tab_strip.set(strip);
+        }
+        let combo = cmdbar::create_combo(self.hwnd(), CMD_COMBO_ID, hinstance)?;
+        cmdbar::apply_theme(combo, &self.theme.borrow(), &self.dark);
+        let history = self.settings.borrow().cmd_history.clone();
+        cmdbar::set_items(combo, &history);
+        if let Some(edit) = cmdbar::edit_of(combo) {
+            // SAFETY: edit is a child of our combo; the MainWindow pointer outlives it.
+            unsafe {
+                let _ = SetWindowSubclass(
+                    edit,
+                    Some(cmd_edit_subclass),
+                    0,
+                    self as *const Self as usize,
+                );
+            }
+        }
+        self.combo.set(combo);
+        self.restore_tabs();
+        Ok(())
+    }
+
+    /// Installs a new theme. The lists switch to the new font before the old one is deleted.
+    fn set_theme(&self, theme: Theme) {
+        let Ok(mut slot) = self.theme.try_borrow_mut() else {
+            // Only possible if a theme change is dispatched while a handler is using the
+            // theme. Retry from the message loop instead of panicking.
+            // SAFETY: valid HWND.
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd()), WM_APP_RETHEME, WPARAM(0), LPARAM(0));
+            }
+            return;
+        };
+        let old = std::mem::replace(&mut *slot, theme);
+        drop(slot);
+        {
+            // Shared borrow only: re-entrant painting may read the theme meanwhile.
+            let theme = self.theme.borrow();
+            for p in &self.panels {
+                let strip = p.tab_strip.get();
+                if !strip.is_invalid() {
+                    send_font(strip, theme.font);
+                    invalidate(strip);
+                }
+                let list = p.list();
+                if !list.is_invalid() {
+                    listview::apply_theme(list, &theme, &self.dark);
+                }
+            }
+            search::apply_theme(&theme, &self.dark);
+            let combo = self.combo.get();
+            if !combo.is_invalid() {
+                cmdbar::apply_theme(combo, &theme, &self.dark);
+            }
+        }
+        drop(old);
+        self.layout();
+    }
+
+    /// Re-evaluates the effective theme. `force` rebuilds even if dark/light did not flip
+    /// (for example after a system font change).
+    fn refresh_theme(&self, force: bool) {
+        let mode = self.settings.borrow().theme_mode;
+        let is_dark = effective_dark(mode);
+        let (was_dark, dpi) = {
+            let t = self.theme.borrow();
+            (t.is_dark, t.dpi)
+        };
+        if is_dark == was_dark && !force {
+            return;
+        }
+        let hwnd = self.hwnd();
+        self.dark.set_app_dark(is_dark);
+        self.set_theme(Theme::new(is_dark, dpi));
+        self.dark.apply_to_window(hwnd, is_dark);
+        // SAFETY: valid HWND.
+        unsafe {
+            let _ = SendMessageW(hwnd, WM_APP_THEMECHANGED, None, None);
+        }
+    }
+
+    fn layout(&self) {
+        let (width, height) = self.client.get();
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let dpi = self.dpi();
+        let split_w = scale(SPLITTER_WIDTH, dpi);
+        let avail = (width - split_w).max(0);
+        let min_w = scale(MIN_PANEL_WIDTH, dpi).min(avail / 2);
+        let left_w =
+            ((avail as f64 * self.split_ratio.get()).round() as i32).clamp(min_w, avail - min_w);
+        let tab_h = scale(TAB_STRIP_HEIGHT, dpi);
+        let bar_h = scale(PATHBAR_HEIGHT, dpi);
+        let foot_h = scale(FOOTER_HEIGHT, dpi);
+        let drive_h = scale(drivebar::DRIVEBAR_HEIGHT, dpi);
+        let info_h = scale(drivebar::INFOBAR_HEIGHT, dpi);
+        // Bottom bar below both panels: command line, then the button row.
+        let cmd_h = scale(cmdbar::CMD_ROW_HEIGHT, dpi);
+        let buttons_h = scale(cmdbar::BUTTON_ROW_HEIGHT, dpi);
+        let min_panels = drive_h + info_h + tab_h + bar_h + foot_h;
+        let panels_bottom = (height - cmd_h - buttons_h).max(min_panels.min(height));
+        let height_all = height;
+        let height = panels_bottom;
+        self.cmd_row.set(RECT {
+            left: 0,
+            top: height,
+            right: width,
+            bottom: (height + cmd_h).min(height_all),
+        });
+        self.button_row.set(RECT {
+            left: 0,
+            top: (height + cmd_h).min(height_all),
+            right: width,
+            bottom: height_all,
+        });
+        self.splitter.set(RECT {
+            left: left_w,
+            top: 0,
+            right: left_w + split_w,
+            bottom: height,
+        });
+        let spans = [(0, left_w), (left_w + split_w, width)];
+        for (p, (x0, x1)) in self.panels.iter().zip(spans) {
+            let tab_top = drive_h + info_h;
+            let bar_bottom = tab_top + tab_h + bar_h;
+            let list_bottom = (height - foot_h).max(bar_bottom);
+            let rects = PanelRects {
+                drivebar: RECT {
+                    left: x0,
+                    top: 0,
+                    right: x1,
+                    bottom: drive_h,
+                },
+                infobar: RECT {
+                    left: x0,
+                    top: drive_h,
+                    right: x1,
+                    bottom: tab_top,
+                },
+                tab_strip: RECT {
+                    left: x0,
+                    top: tab_top,
+                    right: x1,
+                    bottom: tab_top + tab_h,
+                },
+                pathbar: RECT {
+                    left: x0,
+                    top: tab_top + tab_h,
+                    right: x1,
+                    bottom: bar_bottom,
+                },
+                list: RECT {
+                    left: x0,
+                    top: bar_bottom,
+                    right: x1,
+                    bottom: list_bottom,
+                },
+                footer: RECT {
+                    left: x0,
+                    top: list_bottom,
+                    right: x1,
+                    bottom: height,
+                },
+            };
+            p.rects.set(rects);
+            let strip = p.tab_strip.get();
+            if !strip.is_invalid() {
+                let r = rects.tab_strip;
+                // SAFETY: valid child HWND.
+                unsafe {
+                    let _ = MoveWindow(
+                        strip,
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        true,
+                    );
+                }
+            }
+            let list = p.list();
+            if list.is_invalid() {
+                continue;
+            }
+            let r = rects.list;
+            // SAFETY: valid child HWND. May re-enter (WM_NOTIFY); nothing is borrowed.
+            unsafe {
+                let _ = MoveWindow(
+                    list,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    true,
+                );
+            }
+            listview::fit_columns(list, dpi);
+        }
+        self.layout_cmd_line();
+        // SAFETY: valid HWND.
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd()), None, false);
+        }
+    }
+
+    /// Text in front of the command line: the active panel's folder and ">".
+    fn prompt_text(&self) -> String {
+        self.panels[self.active.get()]
+            .try_st()
+            .and_then(|st| st.shown_path().map(|p| format!("{p}>")))
+            .unwrap_or_else(|| ">".to_string())
+    }
+
+    /// Places the prompt and the combo box in the command row. The prompt is as wide as
+    /// its text, but at most half of the row.
+    fn layout_cmd_line(&self) {
+        let combo = self.combo.get();
+        let row = self.cmd_row.get();
+        if combo.is_invalid() || row.right <= row.left {
+            return;
+        }
+        let Ok(theme) = self.theme.try_borrow() else {
+            return;
+        };
+        let pad = scale(TEXT_PADDING, theme.dpi);
+        let text_w = measure_text(self.hwnd(), &theme, &self.prompt_text());
+        drop(theme);
+        let max_w = (row.right - row.left) / 2;
+        let prompt = RECT {
+            left: row.left,
+            right: row.left + (text_w + 2 * pad).min(max_w),
+            ..row
+        };
+        self.prompt_rect.set(prompt);
+        let combo_h = cmdbar::height(combo);
+        let x = prompt.right;
+        let w = (row.right - pad - x).max(0);
+        let y = row.top + ((row.bottom - row.top) - combo_h).max(0) / 2;
+        // The height passed to a CBS_DROPDOWN combo includes the dropped list; the
+        // closed height follows the font.
+        let drop_h = scale(300, self.dpi());
+        let target = RECT {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + drop_h,
+        };
+        if self.combo_rect.replace(target) != target {
+            // SAFETY: valid child HWND. May re-enter (WM_CTLCOLOR*); nothing is borrowed.
+            unsafe {
+                let _ = MoveWindow(combo, x, y, w, drop_h, true);
+            }
+        }
+    }
+
+    /// The prompt follows the active panel's folder: re-place the combo if its width changed.
+    fn update_prompt(&self) {
+        let before = self.prompt_rect.get();
+        self.layout_cmd_line();
+        let after = self.prompt_rect.get();
+        let mut r = self.cmd_row.get();
+        r.right = before.right.max(after.right);
+        // SAFETY: valid HWND; client coordinates.
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd()), Some(&r), false);
+        }
+    }
+
+    fn invalidate_chrome(&self, idx: usize) {
+        let r = self.panels[idx].rects.get();
+        // SAFETY: valid HWND; rects are in client coordinates.
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd()), Some(&r.pathbar), false);
+            let _ = InvalidateRect(Some(self.hwnd()), Some(&r.footer), false);
+            let _ = InvalidateRect(Some(self.hwnd()), Some(&r.drivebar), false);
+            let _ = InvalidateRect(Some(self.hwnd()), Some(&r.infobar), false);
+        }
+        let strip = self.panels[idx].tab_strip.get();
+        if !strip.is_invalid() {
+            invalidate(strip);
+        }
+        if idx == self.active.get() {
+            self.update_prompt();
+        }
+        // The shown volume changed (navigation, tab switch): read its label and space.
+        let root = self.panels[idx]
+            .try_st()
+            .and_then(|st| st.shown_path().map(volume_root));
+        let cached = self.panels[idx]
+            .drive_info
+            .try_borrow()
+            .ok()
+            .map(|i| i.as_ref().map(|i| i.root.clone()));
+        if let (Some(root), Some(cached)) = (root, cached)
+            && cached.as_deref() != Some(root.as_str())
+        {
+            self.request_drive_info(idx);
+        }
+    }
+
+    // ----- drive bar and info bar ----------------------------------------------------
+
+    /// Reads label and free space of panel `idx`'s volume on a worker thread. At most one
+    /// read per panel runs at a time; requests during a read are folded into one more.
+    fn request_drive_info(&self, idx: usize) {
+        let panel = &self.panels[idx];
+        if panel.info_busy.get() {
+            panel.info_again.set(true);
+            return;
+        }
+        let Some(root) = panel
+            .try_st()
+            .and_then(|st| st.shown_path().map(volume_root))
+        else {
+            return;
+        };
+        // Mark the cache as belonging to this root at once, so repeated chrome
+        // invalidations do not start more reads; the values follow.
+        {
+            let mut info = panel.drive_info.borrow_mut();
+            if info.as_ref().is_none_or(|i| i.root != root) {
+                *info = Some(DriveInfo {
+                    root: root.clone(),
+                    label: String::new(),
+                    free: 0,
+                    total: 0,
+                });
+            }
+        }
+        panel.info_busy.set(true);
+        let tx = self.info_tx.clone();
+        let hwnd_raw = self.hwnd().0 as isize;
+        let _ = std::thread::Builder::new()
+            .name("sc-driveinfo".into())
+            .spawn(move || {
+                let info = drivebar::query(&root).or(Some(DriveInfo {
+                    root,
+                    label: String::new(),
+                    free: 0,
+                    total: 0,
+                }));
+                let _ = tx.send((idx, info));
+                post(hwnd_raw, WM_APP_DRIVEINFO, 0, 0);
+            });
+    }
+
+    fn on_drive_info(&self, idx: usize, info: Option<DriveInfo>) {
+        let panel = &self.panels[idx];
+        panel.info_busy.set(false);
+        let current = panel
+            .try_st()
+            .and_then(|st| st.shown_path().map(volume_root));
+        if let Some(info) = info
+            && current.as_deref() == Some(info.root.as_str())
+        {
+            *panel.drive_info.borrow_mut() = Some(info);
+        } else {
+            panel.info_again.set(true); // the panel moved on meanwhile
+        }
+        let r = panel.rects.get();
+        // SAFETY: valid HWND; client coordinates.
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd()), Some(&r.infobar), false);
+        }
+        if panel.info_again.replace(false) {
+            self.request_drive_info(idx);
+        }
+    }
+
+    /// Drives were added or removed: new drive list, fresh space for both panels.
+    fn on_drives_changed(&self) {
+        *self.drives.borrow_mut() = drivebar::list_drives();
+        for idx in 0..PANELS {
+            self.request_drive_info(idx);
+            self.invalidate_chrome(idx);
+        }
+    }
+
+    fn current_slot(&self, idx: usize) -> Option<DriveSlot> {
+        let st = self.panels[idx].try_st()?;
+        let root = st.shown_path()?.root().to_string();
+        if root.starts_with(r"\\") {
+            Some(DriveSlot::Network)
+        } else {
+            root.chars()
+                .next()
+                .map(|c| DriveSlot::Drive(c.to_ascii_uppercase()))
+        }
+    }
+
+    fn top_hit(&self, pt: POINT) -> Option<(usize, TopHot)> {
+        let dpi = self.dpi();
+        for idx in 0..PANELS {
+            let r = self.panels[idx].rects.get();
+            if contains(&r.drivebar, pt) {
+                let drives = self.drives.borrow();
+                return drivebar::layout(r.drivebar, &drives, dpi)
+                    .into_iter()
+                    .find(|(_, rc)| contains(rc, pt))
+                    .map(|(slot, _)| (idx, TopHot::Drive(slot)));
+            }
+            if contains(&r.infobar, pt) {
+                let (_, root, up) = drivebar::info_layout(r.infobar, dpi);
+                if contains(&root, pt) {
+                    return Some((idx, TopHot::Info(InfoButton::Root)));
+                }
+                if contains(&up, pt) {
+                    return Some((idx, TopHot::Info(InfoButton::Up)));
+                }
+            }
+        }
+        None
+    }
+
+    /// A drive button: the drive's last folder in this panel (its root for the drive
+    /// already shown); the network button asks for a share.
+    fn drive_click(&self, idx: usize, slot: DriveSlot) {
+        match slot {
+            DriveSlot::Network => {
+                let Some(text) = self.ask(
+                    "Network share",
+                    r"Folder on a network share (\\server\share\folder):",
+                    r"\\",
+                    None,
+                ) else {
+                    return;
+                };
+                match WPath::parse(&text) {
+                    Some(p) => self.go(idx, p),
+                    None => self.set_error(idx, format!("Not a valid path: {text}")),
+                }
+            }
+            DriveSlot::Drive(letter) => {
+                let Some(root) = WPath::parse(&format!("{letter}:\\")) else {
+                    return;
+                };
+                let target = if self.current_slot(idx) == Some(slot) {
+                    root
+                } else {
+                    self.panels[idx]
+                        .last_dir
+                        .borrow()
+                        .get(&letter)
+                        .cloned()
+                        .unwrap_or(root)
+                };
+                self.navigate(
+                    idx,
+                    target,
+                    NavOpts {
+                        climb_on_fail: true,
+                        ..NavOpts::default()
+                    },
+                );
+            }
+        }
+        self.activate(idx);
+    }
+
+    // ----- navigation ----------------------------------------------------------------
+
+    /// Starts listing `path` in panel `idx`. The current listing stays visible until the
+    /// first result arrives (or, for a quiet refresh, until the listing is complete).
+    fn navigate(&self, idx: usize, path: WPath, opts: NavOpts) {
+        let request = {
+            let hide = !self.settings.borrow().show_hidden;
+            if let Some(letter) = drive_letter(&path) {
+                self.panels[idx]
+                    .last_dir
+                    .borrow_mut()
+                    .insert(letter, path.clone());
+            }
+            let mut st = self.panels[idx].st_mut();
+            st.model.set_hide_hidden(hide);
+            st.generation = self.next_generation();
+            st.current.store(st.generation, Ordering::Release);
+            st.pending = Some(Pending {
+                path: path.clone(),
+                opts,
+                entries: Vec::new(),
+            });
+            st.loading = true;
+            st.error = None;
+            st.refresh_again = false;
+            st.sizing = false; // a new generation stops a running size calculation
+            ListRequest {
+                tag: idx,
+                generation: st.generation,
+                path,
+                current: st.current.clone(),
+            }
+        };
+        let hwnd_raw = self.hwnd().0 as isize;
+        spawn_listing(request, self.tx.clone(), move || {
+            post(hwnd_raw, WM_APP_LISTING, 0, 0);
+        });
+        self.invalidate_chrome(idx);
+    }
+
+    fn go(&self, idx: usize, path: WPath) {
+        self.navigate(idx, path, NavOpts::default());
+    }
+
+    fn on_list_event(&self, ev: ListEvent) {
+        let idx = ev.tag();
+        if idx >= PANELS || ev.generation() != self.panels[idx].st().generation {
+            return; // stale: the user has navigated elsewhere since
+        }
+        let panel = &self.panels[idx];
+        let list = panel.list();
+        match ev {
+            ListEvent::Batch { entries, .. } => {
+                let pending = {
+                    let mut st = panel.st_mut();
+                    match st.pending.as_mut() {
+                        // Quiet refresh: collect everything, swap once at the end.
+                        Some(p) if p.opts.quiet => {
+                            p.entries.extend(entries);
+                            return;
+                        }
+                        Some(_) => st.pending.take().map(|p| (p, entries)),
+                        None => {
+                            drop(st);
+                            self.append_batch(idx, entries);
+                            None
+                        }
+                    }
+                };
+                if let Some((pending, entries)) = pending {
+                    self.start_showing(idx, pending, entries);
+                }
+            }
+            ListEvent::Done { .. } => {
+                let pending = panel.st_mut().pending.take();
+                if let Some(mut pending) = pending {
+                    let entries = std::mem::take(&mut pending.entries);
+                    self.start_showing(idx, pending, entries);
+                }
+                let (remarked, again) = {
+                    let mut st = panel.st_mut();
+                    st.loading = false;
+                    let remarked = match st.marks_after_load.take() {
+                        Some(marks) => {
+                            st.model.mark_names(&marks);
+                            true
+                        }
+                        None => false,
+                    };
+                    (remarked, std::mem::take(&mut st.refresh_again))
+                };
+                if remarked {
+                    listview::invalidate(list);
+                }
+                self.focus_pending_name(idx);
+                let top = {
+                    let mut st = panel.st_mut();
+                    st.focus_after_load = None;
+                    st.top_after_load.take()
+                };
+                if let Some(top) = top {
+                    listview::scroll_to_top(list, top);
+                }
+                if again {
+                    self.refresh(idx);
+                }
+            }
+            ListEvent::Failed { hresult, .. } => {
+                let message = windows::core::Error::from_hresult(HRESULT(hresult)).message();
+                let next = {
+                    let mut st = panel.st_mut();
+                    st.loading = false;
+                    let failed = st.pending.take();
+                    let target = failed
+                        .as_ref()
+                        .map(|p| p.path.clone())
+                        .or_else(|| st.model.path().cloned())
+                        .map(|x| x.to_string())
+                        .unwrap_or_default();
+                    st.error = Some(format!("Cannot read {target}: {}", message.trim_end()));
+                    match failed {
+                        // The shown folder was deleted or renamed: climb to the nearest
+                        // parent that still exists, like Total Commander.
+                        Some(p) if p.opts.climb_on_fail && is_gone(hresult) => {
+                            p.path.parent().map(|(parent, _)| {
+                                (
+                                    parent,
+                                    NavOpts {
+                                        climb_on_fail: true,
+                                        ..NavOpts::default()
+                                    },
+                                )
+                            })
+                        }
+                        // Nothing shown yet (start-up path is gone): fall back to the
+                        // drive root, then to C:\. Never retry the same path.
+                        Some(p) if st.model.path().is_none() => {
+                            let root = p.path.root();
+                            let next = if root != p.path {
+                                Some(root)
+                            } else {
+                                WPath::parse(r"C:\").filter(|c| *c != p.path)
+                            };
+                            next.map(|n| (n, NavOpts::default()))
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some((path, opts)) = next {
+                    let keep = panel.st_mut().error.take();
+                    self.navigate(idx, path, opts);
+                    panel.st_mut().error = keep;
+                }
+            }
+        }
+        self.invalidate_chrome(idx);
+    }
+
+    /// More entries of the directory already on screen (streaming load).
+    fn append_batch(&self, idx: usize, entries: Vec<Entry>) {
+        let panel = &self.panels[idx];
+        let list = panel.list();
+        let cursor_row = listview::cursor(list);
+        let (count, follow) = {
+            let mut st = panel.st_mut();
+            let cursor_entry = cursor_row.and_then(|r| st.model.entry_index(r));
+            st.model.append(entries);
+            let follow = cursor_entry
+                .filter(|_| cursor_row != Some(0))
+                .and_then(|e| st.model.row_of_entry(e));
+            (st.model.row_count(), follow)
+        };
+        listview::set_count(list, count, true);
+        if !self.focus_pending_name(idx)
+            && let Some(row) = follow
+        {
+            listview::set_cursor(list, row);
+        }
+    }
+
+    /// First result of a navigation (or the complete result of a quiet refresh):
+    /// swap in the new directory and make sure it is being watched.
+    fn start_showing(&self, idx: usize, pending: Pending, entries: Vec<Entry>) {
+        let panel = &self.panels[idx];
+        let quiet = pending.opts.quiet;
+        let fallback_row = pending.opts.fallback_row;
+        let old_cursor = listview::cursor(panel.list());
+        let (count, rewatch) = {
+            let mut st = panel.st_mut();
+            let rewatch = st
+                .watcher
+                .as_ref()
+                .is_none_or(|w| *w.path() != pending.path);
+            if !quiet {
+                st.feed = None;
+                st.filter_mode = false;
+                st.dir_sizes.clear();
+                if !st.model.filter_text().is_empty() {
+                    st.model.set_filter("");
+                }
+                // History: remember where the cursor was in the folder we leave.
+                let leaving = st.name_at(old_cursor);
+                let pos = st.hist_pos;
+                if let Some(entry) = st.history.get_mut(pos) {
+                    entry.1 = leaving;
+                }
+                match pending.opts.history_index {
+                    Some(i) if i < st.history.len() => st.hist_pos = i,
+                    _ => {
+                        let same = st.history.get(pos).is_some_and(|(p, _)| *p == pending.path);
+                        if !same {
+                            let keep = if st.history.is_empty() { 0 } else { pos + 1 };
+                            st.history.truncate(keep);
+                            st.history.push((pending.path.clone(), None));
+                            // Bound memory for very long sessions.
+                            if st.history.len() > MAX_HISTORY {
+                                st.history.remove(0);
+                            }
+                            st.hist_pos = st.history.len() - 1;
+                        }
+                    }
+                }
+            }
+            st.model.reset(pending.path, entries);
+            st.focus_after_load = pending.opts.focus;
+            st.marks_after_load = pending.opts.marks;
+            st.top_after_load = pending.opts.scroll_top;
+            (st.model.row_count(), rewatch)
+        };
+        self.update_tab_title(idx, panel.active_tab.get());
+        let list = panel.list();
+        listview::set_count(list, count, quiet);
+        if !self.focus_pending_name(idx) && count > 0 {
+            let row = if quiet {
+                fallback_row.unwrap_or(0).min(count - 1)
+            } else {
+                0
+            };
+            listview::set_cursor(list, row);
+        }
+        if rewatch {
+            self.start_watcher(idx);
+        }
+    }
+
+    fn start_watcher(&self, idx: usize) {
+        let id = self.next_watch_id.get() + 1;
+        self.next_watch_id.set(id);
+        let path = {
+            let mut st = self.panels[idx].st_mut();
+            if st.feed.is_some() {
+                st.watcher = None;
+                return;
+            }
+            match st.model.path().cloned() {
+                Some(p) => p,
+                None => return,
+            }
+        };
+        let hwnd_raw = self.hwnd().0 as isize;
+        let watcher = watcher::watch(path, move || {
+            post(hwnd_raw, WM_APP_DIRCHANGED, idx, id as isize);
+        });
+        let mut st = self.panels[idx].st_mut();
+        st.watch_id = id;
+        // Dropping the old watcher stops its thread.
+        st.watcher = watcher;
+    }
+
+    fn on_dir_changed(&self, idx: usize, watch_id: u64) {
+        if idx >= PANELS {
+            return;
+        }
+        self.request_drive_info(idx);
+        {
+            let panel = &self.panels[idx];
+            let active = panel.active_tab.get();
+            let mut tabs = panel.tabs.borrow_mut();
+            let Some(pos) = tabs.iter().position(|t| t.watch_id == watch_id) else {
+                return; // from a watcher we already replaced
+            };
+            if pos != active {
+                tabs[pos].needs_refresh = true; // handled when the tab is shown again
+                return;
+            }
+            let st = &mut tabs[pos];
+            if st.pending.is_some() {
+                st.refresh_again = true;
+                return;
+            }
+        }
+        self.refresh(idx);
+    }
+
+    /// Moves the cursor to the remembered name if it has arrived. Returns true if moved.
+    fn focus_pending_name(&self, idx: usize) -> bool {
+        let panel = &self.panels[idx];
+        let row = {
+            let mut st = panel.st_mut();
+            let row = st
+                .focus_after_load
+                .as_ref()
+                .and_then(|n| st.model.row_of_name(n));
+            if row.is_some() {
+                st.focus_after_load = None;
+            }
+            row
+        };
+        match row {
+            Some(row) => {
+                listview::set_cursor(panel.list(), row);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn open_cursor(&self, idx: usize) {
+        enum Action {
+            Up,
+            Enter(WPath),
+            Open(WPath, WPath),
+        }
+        let panel = &self.panels[idx];
+        let row = listview::cursor(panel.list());
+        let action = {
+            let st = panel.st();
+            let (Some(row), Some(base)) = (row, st.model.path()) else {
+                return;
+            };
+            match st.model.row(row) {
+                Some(Row::Parent) => Action::Up,
+                Some(Row::Entry(_, e)) if e.is_dir() => Action::Enter(base.join(&e.name)),
+                Some(Row::Entry(_, e)) => Action::Open(base.join(&e.name), base.clone()),
+                None => return,
+            }
+        };
+        match action {
+            Action::Up => self.go_up(idx),
+            Action::Enter(target) => self.go(idx, target),
+            Action::Open(file, base) => {
+                // In a search feed the name is relative: use the file's own folder.
+                let dir = file.parent().map_or(base, |(d, _)| d);
+                shell_open(file, dir)
+            }
+        }
+    }
+
+    fn go_up(&self, idx: usize) {
+        let feed_root = {
+            let st = self.panels[idx].st();
+            st.feed.as_ref().and(st.model.path().cloned())
+        };
+        if let Some(root) = feed_root {
+            self.go(idx, root); // leave the search results for their root folder
+            return;
+        }
+        let up = self.panels[idx].st().model.path().and_then(|p| p.parent());
+        if let Some((parent, name)) = up {
+            self.navigate(
+                idx,
+                parent,
+                NavOpts {
+                    focus: Some(name),
+                    ..NavOpts::default()
+                },
+            );
+        }
+    }
+
+    fn go_root(&self, idx: usize) {
+        let root = self.panels[idx]
+            .st()
+            .model
+            .path()
+            .filter(|p| !p.is_root())
+            .map(|p| p.root());
+        if let Some(root) = root {
+            self.go(idx, root);
+        }
+    }
+
+    /// Re-lists the shown folder without visible flicker: cursor, marks and scroll
+    /// position are kept. `focus` overrides the name to put the cursor on.
+    fn refresh_focus(&self, idx: usize, focus: Option<Vec<u16>>) {
+        if self.panels[idx].st().feed.is_some() {
+            self.refresh_feed(idx, focus);
+            return;
+        }
+        let panel = &self.panels[idx];
+        let cursor = listview::cursor(panel.list());
+        let (path, name, marks) = {
+            let st = panel.st();
+            let Some(path) = st.model.path().cloned() else {
+                return;
+            };
+            (path, st.name_at(cursor), st.model.marked_names())
+        };
+        self.navigate(
+            idx,
+            path,
+            NavOpts {
+                focus: focus.or(name),
+                marks: Some(marks),
+                quiet: true,
+                climb_on_fail: true,
+                fallback_row: cursor,
+                ..NavOpts::default()
+            },
+        );
+    }
+
+    fn refresh(&self, idx: usize) {
+        self.refresh_focus(idx, None);
+    }
+
+    fn set_sort_column(&self, idx: usize, column: usize) {
+        let Some(key) = SortKey::from_column(column) else {
+            return;
+        };
+        let panel = &self.panels[idx];
+        let list = panel.list();
+        let cursor = listview::cursor(list);
+        let (spec, row) = {
+            let mut st = panel.st_mut();
+            let old = st.model.sort();
+            let spec = SortSpec {
+                key,
+                descending: if old.key == key {
+                    !old.descending
+                } else {
+                    key.default_descending()
+                },
+            };
+            let cursor_entry = cursor.and_then(|r| st.model.entry_index(r));
+            st.model.set_sort(spec);
+            (spec, cursor_entry.and_then(|e| st.model.row_of_entry(e)))
+        };
+        listview::set_sort_arrow(list, spec.key.column(), spec.descending);
+        listview::invalidate(list);
+        if let Some(row) = row {
+            listview::set_cursor(list, row);
+        }
+    }
+
+    fn activate(&self, idx: usize) {
+        self.active.set(idx);
+        let list = self.panels[idx].list();
+        // SAFETY: valid child HWND. NM_SETFOCUS updates the path bars.
+        unsafe {
+            let _ = SetFocus(Some(list));
+        }
+    }
+
+    fn drive_menu(&self, idx: usize) {
+        let hwnd = self.hwnd();
+        let current_root = self.panels[idx].st().shown_path().map(|p| p.root());
+        // SAFETY: no preconditions.
+        let mask = unsafe { GetLogicalDrives() };
+        // SAFETY: menu handle is destroyed below on every path.
+        let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+            return;
+        };
+        for i in 0..26u32 {
+            if mask & (1 << i) == 0 {
+                continue;
+            }
+            let letter = char::from(b'A' + i as u8);
+            let root = format!("{letter}:\\");
+            let root_w = wide(&root);
+            // SAFETY: NUL-terminated root path. GetDriveTypeW does not touch the media.
+            let kind = match unsafe { GetDriveTypeW(PCWSTR(root_w.as_ptr())) } {
+                2 => "Removable",
+                3 => "Local disk",
+                4 => "Network",
+                5 => "CD/DVD",
+                6 => "RAM disk",
+                _ => "",
+            };
+            let label = wide(&format!("{letter}:\t{kind}"));
+            let checked = current_root
+                .as_ref()
+                .is_some_and(|r| r.to_string().eq_ignore_ascii_case(&root));
+            let flags = if checked {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            // SAFETY: valid menu; label outlives the call (the menu copies the text).
+            unsafe {
+                let _ = AppendMenuW(menu, flags, (i + 1) as usize, PCWSTR(label.as_ptr()));
+            }
+        }
+        let bar = self.panels[idx].rects.get().drivebar;
+        let mut pt = POINT {
+            x: bar.left,
+            y: bar.bottom,
+        };
+        // SAFETY: valid HWND and menu. TrackPopupMenu runs a modal loop that re-enters
+        // wndproc; no RefCell borrow is held here.
+        let cmd = unsafe {
+            let _ = ClientToScreen(hwnd, &mut pt);
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+                pt.x,
+                pt.y,
+                None,
+                hwnd,
+                None,
+            )
+            .0;
+            let _ = DestroyMenu(menu);
+            cmd
+        };
+        if (1..=26).contains(&cmd) {
+            let letter = char::from(b'A' + (cmd - 1) as u8);
+            if let Some(root) = WPath::parse(&format!("{letter}:\\")) {
+                self.go(idx, root);
+            }
+        }
+        self.activate(idx);
+    }
+
+    fn save_settings(&self) {
+        let sessions = [self.panel_session(0), self.panel_session(1)];
+        let mut s = self.settings.borrow_mut();
+        // Keep the single-path keys too (readable, and a fallback for older builds).
+        let active_path = |p: &PanelSession| {
+            p.tabs
+                .get(p.active)
+                .map(|t| t.path.clone())
+                .unwrap_or_default()
+        };
+        s.left_path = active_path(&sessions[0]);
+        s.right_path = active_path(&sessions[1]);
+        let [left, right] = sessions;
+        s.left_tabs = left;
+        s.right_tabs = right;
+        // One small write at exit; the only disk access on the UI thread besides start-up.
+        if let Some(loc) = &self.settings_location {
+            let _ = s.save(&loc.file);
+        }
+    }
+
+    // ----- keyboard ------------------------------------------------------------------
+
+    /// TC-style keys in a file list. Returns true if the key was handled (the list view
+    /// then does not see it).
+    fn on_list_key(&self, idx: usize, vk: VIRTUAL_KEY, alt: bool) -> bool {
+        let ctrl = key_down(VK_CONTROL);
+        let shift = key_down(VK_SHIFT);
+        let list = self.panels[idx].list();
+        let plain = !ctrl && !alt;
+        if self.panels[idx].st().filter_mode && plain {
+            match vk {
+                VK_ESCAPE => {
+                    self.set_filter(idx, None);
+                    return true;
+                }
+                VK_BACK => {
+                    let mut text = self.panels[idx].st().model.filter_text().to_string();
+                    text.pop();
+                    self.set_filter(idx, Some(text));
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        match vk {
+            _ if ctrl && alt && !shift && is_char_key(vk) => {
+                if !self.quick_search_key(idx, vk) {
+                    return false;
+                }
+            }
+            _ if ctrl && !alt && vk.0 == u16::from(b'S') => {
+                let on = self.panels[idx].st().filter_mode;
+                if on {
+                    // Second Ctrl+S: stop typing into the filter, keep it applied.
+                    self.panels[idx].st_mut().filter_mode = false;
+                    self.invalidate_chrome(idx);
+                } else {
+                    let text = self.panels[idx].st().model.filter_text().to_string();
+                    self.set_filter(idx, Some(text));
+                }
+            }
+            VK_OEM_COMMA if ctrl && !alt => self.show_settings(),
+            VK_RETURN if alt && shift && !ctrl => self.calc_dir_sizes(idx, None),
+            VK_F3 if plain && !shift => self.view_cursor(idx),
+            VK_F4 if plain && !shift => self.edit_cursor(idx),
+            VK_TAB if plain => self.activate(1 - idx),
+            VK_TAB if ctrl && !alt => self.cycle_tab(idx, shift),
+            VK_LEFT if alt && !ctrl => self.history_step(idx, false),
+            VK_RIGHT if alt && !ctrl => self.history_step(idx, true),
+            _ if ctrl && !alt && vk.0 == u16::from(b'T') => self.new_tab(idx),
+            _ if ctrl && !alt && vk.0 == u16::from(b'W') => {
+                self.close_tab(idx, self.panels[idx].active_tab.get())
+            }
+            VK_RETURN if ctrl && !alt => self.cmd_insert_cursor(idx, shift),
+            VK_RETURN if alt && !shift && !ctrl => self.on_menu(Cmd::Properties),
+            VK_SPACE if plain && !self.cmd_text().is_empty() => self.cmd_type_char(u16::from(b' ')),
+            VK_BACK if plain && !self.cmd_text().is_empty() => {
+                let mut text = self.cmd_text();
+                text.pop();
+                cmdbar::set_text(self.combo.get(), &text);
+            }
+            _ if ctrl && !alt && vk.0 == u16::from(b'L') => self.on_menu(Cmd::CalcSpace),
+            _ if ctrl && !alt && vk.0 == u16::from(b'U') => self.on_menu(Cmd::SwapPanels),
+            _ if ctrl && !alt && vk.0 == u16::from(b'H') => self.on_menu(Cmd::HiddenFiles),
+            VK_F3 if ctrl && !alt && !shift => self.on_menu(Cmd::SortName),
+            VK_F4 if ctrl && !alt && !shift => self.on_menu(Cmd::SortExt),
+            VK_F5 if ctrl && !alt && !shift => self.on_menu(Cmd::SortDate),
+            VK_F6 if ctrl && !alt && !shift => self.on_menu(Cmd::SortSize),
+            VK_ADD if ctrl && !alt => self.change_marks(idx, |m| m.mark_all(true)),
+            VK_SUBTRACT if ctrl && !alt => self.change_marks(idx, |m| m.unmark_all()),
+            VK_ADD if alt && !ctrl => self.on_menu(Cmd::SelectSameExt),
+            // TC: with text in the command line, Enter in the panel runs it.
+            VK_RETURN if !alt && !self.cmd_text().trim().is_empty() => {
+                let line = self.cmd_text();
+                self.run_command(&line, shift);
+            }
+            VK_DOWN if ctrl && !alt && !shift => {
+                // TC: Ctrl+Down opens the command line history.
+                self.focus_cmd_line();
+                cmdbar::show_dropdown(self.combo.get());
+            }
+            VK_ESCAPE if plain && !shift && !self.cmd_text().is_empty() => {
+                cmdbar::set_text(self.combo.get(), "")
+            }
+            VK_RETURN if !alt => self.open_cursor(idx),
+            VK_BACK if !alt => self.go_up(idx),
+            VK_PRIOR if ctrl => self.go_up(idx),
+            VK_OEM_5 if ctrl => self.go_root(idx),
+            VK_F1 if alt => self.drive_menu(0),
+            VK_F2 if alt => self.drive_menu(1),
+            VK_F1 => self.show_about(),
+            VK_F5 if plain && !shift => self.copy_or_move(idx, false),
+            VK_F6 if plain && shift => self.rename(idx),
+            VK_F6 if plain => self.copy_or_move(idx, true),
+            VK_F7 if alt && !ctrl && !shift => self.open_search(idx),
+            VK_F7 if plain && !shift => self.new_folder(idx),
+            VK_F8 | VK_DELETE if plain => self.delete(idx, shift),
+            VK_F10 if plain && shift => self.context_menu_at_cursor(idx),
+            VK_F11 if plain && !shift => self.open_shell(idx, false),
+            VK_F12 if plain && !shift => self.open_shell(idx, true),
+            VK_APPS => self.context_menu_at_cursor(idx),
+            VK_INSERT if plain => {
+                if let Some(row) = listview::cursor(list) {
+                    self.toggle_mark(idx, row);
+                    let count = self.panels[idx].st().model.row_count();
+                    if row + 1 < count {
+                        listview::set_cursor(list, row + 1);
+                    }
+                }
+            }
+            VK_SPACE if plain => {
+                if let Some(row) = listview::cursor(list) {
+                    self.toggle_mark(idx, row);
+                }
+            }
+            // Shift+Up/Down marks the row being left; the list view then moves the cursor.
+            VK_UP | VK_DOWN if shift && plain => {
+                if let Some(row) = listview::cursor(list) {
+                    self.toggle_mark(idx, row);
+                }
+                return false;
+            }
+            VK_ADD if plain => self.select_group(idx, true),
+            VK_SUBTRACT if plain => self.select_group(idx, false),
+            VK_MULTIPLY if plain => self.change_marks(idx, |m| m.invert_marks()),
+            _ if ctrl && !alt && vk.0 == u16::from(b'A') => {
+                self.change_marks(idx, |m| m.mark_all(true))
+            }
+            _ if ctrl && !alt && vk.0 == u16::from(b'R') => self.refresh(idx),
+            _ => return false,
+        }
+        true
+    }
+
+    fn toggle_mark(&self, idx: usize, row: usize) {
+        let panel = &self.panels[idx];
+        panel.st_mut().model.toggle_mark(row);
+        listview::redraw_row(panel.list(), row);
+        self.invalidate_chrome(idx);
+    }
+
+    fn change_marks(&self, idx: usize, f: impl FnOnce(&mut PanelModel)) {
+        let panel = &self.panels[idx];
+        f(&mut panel.st_mut().model);
+        listview::invalidate(panel.list());
+        self.invalidate_chrome(idx);
+    }
+
+    // ----- M5: viewer, editor, quick filter, folder sizes, settings -------------------
+
+    /// Entry under the cursor as (full path, is_dir, name as listed).
+    fn cursor_entry(&self, idx: usize) -> Option<(WPath, bool, Vec<u16>)> {
+        let panel = &self.panels[idx];
+        let row = listview::cursor(panel.list())?;
+        let st = panel.st();
+        let base = st.model.path()?;
+        match st.model.row(row)? {
+            Row::Entry(_, e) => Some((base.join(&e.name), e.is_dir(), e.name.to_vec())),
+            Row::Parent => None,
+        }
+    }
+
+    /// F3: view a file; on a folder, calculate its size.
+    fn view_cursor(&self, idx: usize) {
+        let Some((path, is_dir, name)) = self.cursor_entry(idx) else {
+            return;
+        };
+        if is_dir {
+            self.calc_dir_sizes(idx, Some(vec![name]));
+            return;
+        }
+        let result = {
+            let theme = self.theme.borrow();
+            viewer::open(self.hwnd(), &path, &theme, &self.dark)
+        };
+        if let Err(msg) = result {
+            self.set_error(idx, format!("Cannot view {path}: {msg}"));
+        }
+    }
+
+    /// F4: open the file in the configured editor.
+    fn edit_cursor(&self, idx: usize) {
+        let Some((path, is_dir, _)) = self.cursor_entry(idx) else {
+            return;
+        };
+        if is_dir {
+            return;
+        }
+        let editor = self.settings.borrow().editor.clone();
+        let dir = path.parent().map(|(d, _)| d);
+        run_program(editor, format!("\"{path}\""), dir);
+    }
+
+    /// Applies the quick filter. `None` clears it and leaves filter mode; `Some` (even
+    /// empty) enters filter mode with that text.
+    fn set_filter(&self, idx: usize, text: Option<String>) {
+        let panel = &self.panels[idx];
+        let list = panel.list();
+        let cursor = listview::cursor(list);
+        let count = {
+            let mut st = panel.st_mut();
+            let keep = st.name_at(cursor);
+            st.filter_mode = text.is_some();
+            st.model.set_filter(text.as_deref().unwrap_or(""));
+            let count = st.model.row_count();
+            st.focus_after_load = keep;
+            count
+        };
+        listview::set_count(list, count, false);
+        if !self.focus_pending_name(idx) && count > 0 {
+            listview::set_cursor(list, cursor.unwrap_or(0).min(count - 1));
+        }
+        panel.st_mut().focus_after_load = None;
+        self.invalidate_chrome(idx);
+    }
+
+    /// WM_CHAR in a list: in filter mode, printable characters extend the filter.
+    fn filter_char(&self, idx: usize, ch: u16) -> bool {
+        if idx >= PANELS {
+            return false;
+        }
+        let active = self.panels[idx].try_st().is_some_and(|st| st.filter_mode);
+        if !active || ch <= 0x20 || ch == 0x7F || key_down(VK_CONTROL) {
+            return false;
+        }
+        let mut text = self.panels[idx].st().model.filter_text().to_string();
+        text.push_str(&String::from_utf16_lossy(&[ch]));
+        self.set_filter(idx, Some(text));
+        true
+    }
+
+    /// Alt+Shift+Enter (all folders in the panel) or F3 on a folder (`names`).
+    fn calc_dir_sizes(&self, idx: usize, names: Option<Vec<Vec<u16>>>) {
+        let panel = &self.panels[idx];
+        let request = {
+            let mut st = panel.st_mut();
+            let Some(base) = st.model.path().cloned() else {
+                return;
+            };
+            if st.pending.is_some() {
+                return; // still loading: sizes would be lost when it is shown
+            }
+            let names = names.unwrap_or_else(|| {
+                (0..st.model.row_count())
+                    .filter_map(|r| match st.model.row(r) {
+                        Some(Row::Entry(_, e)) if e.is_dir() => Some(e.name.to_vec()),
+                        _ => None,
+                    })
+                    .collect()
+            });
+            if names.is_empty() {
+                return;
+            }
+            st.sizing = true;
+            SizeRequest {
+                tag: idx,
+                generation: st.generation,
+                base,
+                names,
+                current: st.current.clone(),
+            }
+        };
+        let hwnd_raw = self.hwnd().0 as isize;
+        spawn_sizes(request, self.size_tx.clone(), move || {
+            post(hwnd_raw, WM_APP_DIRSIZE, 0, 0);
+        });
+        self.invalidate_chrome(idx);
+    }
+
+    fn on_size_event(&self, ev: SizeEvent) {
+        let (idx, generation) = match &ev {
+            SizeEvent::Size {
+                tag, generation, ..
+            }
+            | SizeEvent::Done { tag, generation } => (*tag, *generation),
+        };
+        if idx >= PANELS {
+            return;
+        }
+        let panel = &self.panels[idx];
+        if panel.st().generation != generation {
+            return; // the tab moved on (navigation or refresh)
+        }
+        match ev {
+            SizeEvent::Size { name, size, .. } => {
+                let row = {
+                    let mut st = panel.st_mut();
+                    let row = st.model.row_of_name(&name);
+                    st.dir_sizes.insert(name.into_boxed_slice(), size.bytes);
+                    row
+                };
+                if let Some(row) = row {
+                    listview::redraw_row(panel.list(), row);
+                }
+            }
+            SizeEvent::Done { .. } => {
+                panel.st_mut().sizing = false;
+                self.invalidate_chrome(idx);
+            }
+        }
+    }
+
+    /// Ctrl+, : settings window.
+    fn show_settings(&self) {
+        let current = {
+            let s = self.settings.borrow();
+            dialog::SettingsValues {
+                theme_mode: s.theme_mode,
+                undocumented_dark_mode: s.undocumented_dark_mode,
+                editor: s.editor.clone(),
+            }
+        };
+        let colors = self.dialog_colors();
+        let Some(new) = dialog::settings(self.hwnd(), &self.dark, colors, current.clone()) else {
+            return;
+        };
+        if new == current {
+            return;
+        }
+        {
+            let mut s = self.settings.borrow_mut();
+            s.theme_mode = new.theme_mode;
+            s.undocumented_dark_mode = new.undocumented_dark_mode;
+            s.editor = new.editor;
+        }
+        if new.theme_mode != current.theme_mode {
+            self.refresh_theme(true);
+            self.invalidate_chrome(0);
+            self.invalidate_chrome(1);
+        }
+        self.save_settings();
+    }
+
+    fn show_about(&self) {
+        let text = wide(&format!(
+            "StasevCommander {}\r\n\r\n{}",
+            env!("CARGO_PKG_VERSION"),
+            self.diagnostics()
+        ));
+        // SAFETY: valid owner HWND and NUL-terminated strings. The message box runs a
+        // modal loop that re-enters wndproc; no borrow is held here.
+        unsafe {
+            MessageBoxW(
+                Some(self.hwnd()),
+                PCWSTR(text.as_ptr()),
+                w!("About StasevCommander"),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
+    }
+
+    // ----- tabs ----------------------------------------------------------------------
+
+    // ----- search ---------------------------------------------------------------------
+
+    /// Alt+F7: search window, prefilled with the active panel's folder.
+    fn open_search(&self, idx: usize) {
+        let Some(path) = self.panels[idx].st().model.path().cloned() else {
+            return;
+        };
+        // Shared borrow of the theme only: re-entrant theme changes retry later
+        // (see set_theme).
+        let theme = self.theme.borrow();
+        search::open(self.hwnd(), &path, &theme, &self.dark);
+    }
+
+    /// "Go to file" from the search window: show the file's folder in the active panel
+    /// with the cursor on it.
+    fn goto_file(&self, path: WPath) {
+        let Some((dir, name)) = path.parent() else {
+            return;
+        };
+        let idx = self.active.get();
+        let already = self.panels[idx].st().model.path() == Some(&dir)
+            && self.panels[idx].st().feed.is_none();
+        if already {
+            let row = self.panels[idx].st().model.row_of_name(&name);
+            if let Some(row) = row {
+                listview::set_cursor(self.panels[idx].list(), row);
+            }
+        } else {
+            self.navigate(
+                idx,
+                dir,
+                NavOpts {
+                    focus: Some(name),
+                    ..NavOpts::default()
+                },
+            );
+        }
+        self.bring_to_front(idx);
+    }
+
+    fn bring_to_front(&self, idx: usize) {
+        // SAFETY: valid HWNDs.
+        unsafe {
+            let _ = SetForegroundWindow(self.hwnd());
+            let _ = SetFocus(Some(self.panels[idx].list()));
+        }
+        self.activate(idx);
+    }
+
+    /// "Feed to panel": the results become a new tab in the active panel.
+    fn show_feed(&self, feed: Feed) {
+        let idx = self.active.get();
+        let panel = &self.panels[idx];
+        let sort = panel.st().model.sort();
+        let at = panel.active_tab.get() + 1;
+        let mut tab = TabState::new();
+        tab.model = PanelModel::new(sort);
+        tab.model
+            .set_hide_hidden(!self.settings.borrow().show_hidden);
+        tab.model.reset(feed.root, feed.entries);
+        tab.feed = Some(feed.title);
+        let title = tab.title();
+        panel.tabs.borrow_mut().insert(at, tab);
+        tabs::insert(panel.tab_strip.get(), at, &title);
+        self.park_active_tab(idx);
+        panel.active_tab.set(at);
+        self.show_active_tab(idx);
+        self.bring_to_front(idx);
+    }
+
+    /// Refresh of a search feed: drop entries that no longer exist and update the rest
+    /// (after a delete, move or rename). Very large feeds are left as they are.
+    fn refresh_feed(&self, idx: usize, focus: Option<Vec<u16>>) {
+        const MAX_RESTAT: usize = 20_000;
+        let panel = &self.panels[idx];
+        let list = panel.list();
+        let cursor = listview::cursor(list);
+        let (base, entries, name, marks) = {
+            let st = panel.st();
+            let Some(base) = st.model.path().cloned() else {
+                return;
+            };
+            if st.model.entries().len() > MAX_RESTAT {
+                return;
+            }
+            (
+                base,
+                st.model.entries().to_vec(),
+                st.name_at(cursor),
+                st.model.marked_names(),
+            )
+        };
+        let entries: Vec<Entry> = entries
+            .into_iter()
+            .filter_map(|e| stat_entry(&base, &e.name))
+            .collect();
+        // A renamed file shows up under its new name if the caller told us about it.
+        let mut entries = entries;
+        if let Some(f) = &focus
+            && !entries.iter().any(|e| *e.name == **f)
+            && let Some(e) = stat_entry(&base, f)
+        {
+            entries.push(e);
+        }
+        let count = {
+            let mut st = panel.st_mut();
+            st.model.reset(base, entries);
+            st.model.mark_names(&marks);
+            st.model.row_count()
+        };
+        listview::set_count(list, count, true);
+        let target = focus.or(name);
+        let row = target
+            .and_then(|n| panel.st().model.row_of_name(&n))
+            .or(cursor.map(|c| c.min(count.saturating_sub(1))));
+        if let Some(row) = row.filter(|_| count > 0) {
+            listview::set_cursor(list, row);
+        }
+        self.invalidate_chrome(idx);
+    }
+
+    fn update_tab_title(&self, idx: usize, tab: usize) {
+        let strip = self.panels[idx].tab_strip.get();
+        if strip.is_invalid() {
+            return;
+        }
+        let title = self.panels[idx].tabs.borrow().get(tab).map(|t| t.title());
+        if let Some(title) = title {
+            tabs::set_text(strip, tab, &title);
+            invalidate(strip);
+        }
+    }
+
+    /// Puts the background state of the active tab aside before another tab is shown.
+    fn park_active_tab(&self, idx: usize) {
+        let panel = &self.panels[idx];
+        let list = panel.list();
+        let cursor = listview::cursor(list);
+        let top = listview::top_index(list);
+        let mut st = panel.st_mut();
+        st.saved_cursor = st.name_at(cursor);
+        st.saved_row = cursor;
+        st.saved_top = top;
+        // A load in progress cannot update a hidden list: cancel it and redo it when the
+        // tab comes back. A navigation that has not shown anything yet is kept as lazy.
+        if let Some(p) = st.pending.take() {
+            st.current.store(u64::MAX, Ordering::Release);
+            st.loading = false;
+            if !p.opts.quiet && st.model.path() != Some(&p.path) {
+                st.lazy = Some((p.path, p.opts));
+            } else {
+                st.needs_refresh = true;
+            }
+        } else if st.loading {
+            // Streaming load whose first batch is already shown: the list is partial.
+            st.current.store(u64::MAX, Ordering::Release);
+            st.loading = false;
+            st.needs_refresh = true;
+        }
+    }
+
+    /// Shows the active tab's state in the list (no disk access unless the tab was never
+    /// loaded or changed in background).
+    fn show_active_tab(&self, idx: usize) {
+        let panel = &self.panels[idx];
+        let list = panel.list();
+        let strip = panel.tab_strip.get();
+        let tab = panel.active_tab.get();
+        tabs::set_current(strip, tab);
+        invalidate(strip);
+        let (count, row, top, sort, lazy, refresh) = {
+            let mut st = panel.st_mut();
+            let row = st
+                .saved_cursor
+                .as_ref()
+                .and_then(|n| st.model.row_of_name(n))
+                .or(st.saved_row);
+            (
+                st.model.row_count(),
+                row,
+                st.saved_top,
+                st.model.sort(),
+                st.lazy.take(),
+                std::mem::take(&mut st.needs_refresh),
+            )
+        };
+        listview::set_sort_arrow(list, sort.key.column(), sort.descending);
+        listview::set_count(list, count, false);
+        if count > 0 {
+            listview::set_cursor(list, row.unwrap_or(0).min(count - 1));
+            listview::scroll_to_top(list, top);
+        }
+        self.invalidate_chrome(idx);
+        if let Some((path, opts)) = lazy {
+            self.navigate(idx, path, opts);
+        } else if refresh {
+            self.refresh(idx);
+        }
+    }
+
+    fn switch_tab(&self, idx: usize, tab: usize) {
+        let panel = &self.panels[idx];
+        if tab == panel.active_tab.get() || tab >= panel.tab_count() {
+            return;
+        }
+        self.park_active_tab(idx);
+        panel.active_tab.set(tab);
+        self.show_active_tab(idx);
+    }
+
+    /// Ctrl+T: new tab with the current folder, right after the active one.
+    fn new_tab(&self, idx: usize) {
+        let panel = &self.panels[idx];
+        let Some(path) = panel.st().shown_path().cloned() else {
+            return;
+        };
+        let sort = panel.st().model.sort();
+        let at = panel.active_tab.get() + 1;
+        let mut tab = TabState::new();
+        tab.model = PanelModel::new(sort);
+        tab.lazy = Some((path, NavOpts::default()));
+        let title = tab.title();
+        panel.tabs.borrow_mut().insert(at, tab);
+        tabs::insert(panel.tab_strip.get(), at, &title);
+        self.park_active_tab(idx);
+        panel.active_tab.set(at);
+        self.show_active_tab(idx);
+    }
+
+    /// Ctrl+W / middle click: closes a tab (the last one stays).
+    fn close_tab(&self, idx: usize, tab: usize) {
+        let panel = &self.panels[idx];
+        let count = panel.tab_count();
+        if count <= 1 || tab >= count {
+            return;
+        }
+        let active = panel.active_tab.get();
+        if tab == active {
+            // Dropping the state stops its watcher and any listing (generation check).
+            panel.tabs.borrow_mut().remove(tab);
+            tabs::delete(panel.tab_strip.get(), tab);
+            panel.active_tab.set(tab.min(count - 2));
+            self.show_active_tab(idx);
+        } else {
+            panel.tabs.borrow_mut().remove(tab);
+            tabs::delete(panel.tab_strip.get(), tab);
+            if tab < active {
+                panel.active_tab.set(active - 1);
+            }
+            tabs::set_current(panel.tab_strip.get(), panel.active_tab.get());
+            invalidate(panel.tab_strip.get());
+        }
+    }
+
+    fn cycle_tab(&self, idx: usize, back: bool) {
+        let panel = &self.panels[idx];
+        let n = panel.tab_count();
+        if n > 1 {
+            let cur = panel.active_tab.get();
+            let next = if back {
+                (cur + n - 1) % n
+            } else {
+                (cur + 1) % n
+            };
+            self.switch_tab(idx, next);
+        }
+    }
+
+    /// Alt+Left / Alt+Right.
+    fn history_step(&self, idx: usize, forward: bool) {
+        let target = {
+            let st = self.panels[idx].st();
+            let pos = if forward {
+                st.hist_pos + 1
+            } else {
+                match st.hist_pos.checked_sub(1) {
+                    Some(p) => p,
+                    None => return,
+                }
+            };
+            st.history
+                .get(pos)
+                .map(|(p, f)| (pos, p.clone(), f.clone()))
+        };
+        if let Some((pos, path, focus)) = target {
+            self.navigate(
+                idx,
+                path,
+                NavOpts {
+                    focus,
+                    history_index: Some(pos),
+                    ..NavOpts::default()
+                },
+            );
+        }
+    }
+
+    /// Builds the tabs of both panels from the saved session (only the active tab of
+    /// each panel is listed now; the others load when first shown).
+    fn restore_tabs(&self) {
+        let fallback = WPath::parse(r"C:\").expect("valid literal path");
+        let home = std::env::var("USERPROFILE")
+            .ok()
+            .and_then(|p| WPath::parse(&p))
+            .unwrap_or_else(|| fallback.clone());
+        let sessions = {
+            let s = self.settings.borrow();
+            let legacy = |p: &str, default: &WPath| PanelSession {
+                tabs: vec![TabSession {
+                    path: WPath::parse(p)
+                        .unwrap_or_else(|| default.clone())
+                        .to_string(),
+                    ..TabSession::default()
+                }],
+                active: 0,
+            };
+            let pick = |saved: &PanelSession, p: &str, default: &WPath| {
+                if saved.tabs.is_empty() {
+                    legacy(p, default)
+                } else {
+                    saved.clone()
+                }
+            };
+            [
+                pick(&s.left_tabs, &s.left_path, &fallback),
+                pick(&s.right_tabs, &s.right_path, &home),
+            ]
+        };
+        for (idx, session) in sessions.into_iter().enumerate() {
+            let panel = &self.panels[idx];
+            let mut states = Vec::new();
+            for t in &session.tabs {
+                let Some(path) = WPath::parse(&t.path) else {
+                    continue;
+                };
+                let mut tab = TabState::new();
+                tab.model = PanelModel::new(t.sort);
+                let focus = (!t.cursor.is_empty()).then(|| t.cursor.encode_utf16().collect());
+                tab.saved_cursor = focus.clone();
+                tab.lazy = Some((
+                    path,
+                    NavOpts {
+                        focus,
+                        scroll_top: Some(t.top),
+                        ..NavOpts::default()
+                    },
+                ));
+                states.push(tab);
+            }
+            if states.is_empty() {
+                let mut tab = TabState::new();
+                tab.lazy = Some((fallback.clone(), NavOpts::default()));
+                states.push(tab);
+            }
+            let active = session.active.min(states.len() - 1);
+            let titles: Vec<String> = states.iter().map(|t| t.title()).collect();
+            *panel.tabs.borrow_mut() = states;
+            panel.active_tab.set(active);
+            let strip = panel.tab_strip.get();
+            for (i, title) in titles.iter().enumerate() {
+                tabs::insert(strip, i, title);
+            }
+            self.show_active_tab(idx);
+        }
+    }
+
+    fn panel_session(&self, idx: usize) -> PanelSession {
+        let panel = &self.panels[idx];
+        let list = panel.list();
+        let active = panel.active_tab.get();
+        let cursor = listview::cursor(list);
+        let top = listview::top_index(list);
+        let tabs = panel.tabs.borrow();
+        let sessions = tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| {
+                let path = t.shown_path()?.to_string();
+                let (top, name) = if i == active {
+                    (top, t.name_at(cursor))
+                } else if t.model.path().is_some() {
+                    (t.saved_top, t.saved_cursor.clone())
+                } else {
+                    // Never shown since restore: keep what was restored.
+                    let opts = t.lazy.as_ref().map(|(_, o)| o);
+                    (
+                        opts.and_then(|o| o.scroll_top).unwrap_or(0),
+                        opts.and_then(|o| o.focus.clone()),
+                    )
+                };
+                Some(TabSession {
+                    path,
+                    sort: t.model.sort(),
+                    top,
+                    cursor: name
+                        .map(|n| String::from_utf16_lossy(&n))
+                        .unwrap_or_default(),
+                })
+            })
+            .collect();
+        PanelSession {
+            tabs: sessions,
+            active,
+        }
+    }
+
+    fn paint_tab_strip(&self, idx: usize, hwnd: HWND) {
+        let panel = &self.panels[idx];
+        let Ok(theme) = self.theme.try_borrow() else {
+            return;
+        };
+        let titles: Vec<String> = match panel.tabs.try_borrow() {
+            Ok(t) => t.iter().map(|t| t.title()).collect(),
+            Err(_) => return,
+        };
+        let active = panel.active_tab.get();
+        let panel_active = idx == self.active.get();
+        let pal = &theme.palette;
+        let pad = scale(TEXT_PADDING, theme.dpi);
+        let mut ps = PAINTSTRUCT::default();
+        // SAFETY: BeginPaint/EndPaint pair on the tab control; all GDI objects created
+        // here are selected out and deleted before returning.
+        unsafe {
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            // Double buffer: no flicker while switching tabs.
+            let mem = CreateCompatibleDC(Some(hdc));
+            let bmp = CreateCompatibleBitmap(hdc, rc.right.max(1), rc.bottom.max(1));
+            let old_bmp = SelectObject(mem, HGDIOBJ(bmp.0));
+            FillRect(mem, &rc, theme.brushes.window_bg);
+            let old_font = SelectObject(mem, HGDIOBJ(theme.font.0));
+            SetBkMode(mem, TRANSPARENT);
+            for (i, title) in titles.iter().enumerate() {
+                let Some(mut r) = tabs::item_rect(hwnd, i) else {
+                    continue;
+                };
+                r.bottom = rc.bottom;
+                let selected = i == active;
+                let (brush, color) = if selected && panel_active {
+                    (theme.brushes.active_bg, pal.active_text)
+                } else if selected {
+                    (theme.brushes.panel_bg, pal.text)
+                } else {
+                    (theme.brushes.status_bg, pal.text_dim)
+                };
+                FillRect(mem, &r, brush);
+                let edge = RECT {
+                    left: r.right - 1,
+                    ..r
+                };
+                FillRect(mem, &edge, theme.brushes.splitter);
+                SetTextColor(mem, color);
+                let mut tr = RECT {
+                    left: r.left + pad,
+                    right: r.right - pad,
+                    ..r
+                };
+                draw_text(
+                    mem,
+                    title,
+                    &mut tr,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+            }
+            let _ = BitBlt(hdc, 0, 0, rc.right, rc.bottom, Some(mem), 0, 0, SRCCOPY);
+            SelectObject(mem, old_font);
+            SelectObject(mem, old_bmp);
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            let _ = DeleteDC(mem);
+            let _ = EndPaint(hwnd, &ps);
+        }
+    }
+
+    // ----- file operations -----------------------------------------------------------
+
+    /// Items an operation applies to: the marked entries, or the entry under the cursor.
+    /// Returns the folder and the names (never "..").
+    fn selection(&self, idx: usize) -> Option<(WPath, Vec<Vec<u16>>)> {
+        let panel = &self.panels[idx];
+        let cursor = listview::cursor(panel.list());
+        let st = panel.st();
+        let base = st.model.path()?.clone();
+        let mut names: Vec<Vec<u16>> = st
+            .model
+            .marked_names()
+            .into_iter()
+            .map(|n| n.to_vec())
+            .collect();
+        if names.is_empty() {
+            names.push(st.name_at(cursor)?);
+        }
+        names.sort();
+        Some((base, names))
+    }
+
+    fn dialog_colors(&self) -> DialogColors {
+        let t = self.theme.borrow();
+        DialogColors {
+            dark: t.is_dark,
+            bg: t.palette.status_bg,
+            text: t.palette.text,
+            edit_bg: t.palette.list_bg,
+        }
+    }
+
+    fn ask(
+        &self,
+        title: &str,
+        prompt: &str,
+        initial: &str,
+        select: Option<(usize, usize)>,
+    ) -> Option<String> {
+        let colors = self.dialog_colors();
+        // No borrow is held: the dialog's modal loop re-enters our window procedure.
+        dialog::input(
+            self.hwnd(),
+            &self.dark,
+            colors,
+            title,
+            prompt,
+            initial,
+            select,
+        )
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    }
+
+    fn describe(names: &[Vec<u16>]) -> String {
+        match names {
+            [one] => format!("\"{}\"", String::from_utf16_lossy(one)),
+            many => format!("{} items", many.len()),
+        }
+    }
+
+    /// F5 / F6: copy or move to the other panel (the target can be edited; a plain name
+    /// for a single item copies/renames it within the same folder).
+    fn copy_or_move(&self, idx: usize, is_move: bool) {
+        let Some((base, names)) = self.selection(idx) else {
+            return;
+        };
+        let other = self.panels[1 - idx]
+            .st()
+            .model
+            .path()
+            .map(|p| p.to_string())
+            .unwrap_or_default();
+        let verb = if is_move { "Move" } else { "Copy" };
+        let prompt = format!("{verb} {} to:", Self::describe(&names));
+        let Some(target) = self.ask(verb, &prompt, &other, None) else {
+            return;
+        };
+        let (dest, new_name) = if let Some(abs) = WPath::parse(&target) {
+            (abs, None)
+        } else if names.len() == 1 && !target.contains(['\\', '/']) {
+            (
+                base.clone(),
+                Some(target.encode_utf16().collect::<Vec<u16>>()),
+            )
+        } else {
+            self.set_error(idx, format!("{verb}: \"{target}\" is not a full path"));
+            return;
+        };
+        if new_name.is_none() && dest == base {
+            self.set_error(
+                idx,
+                format!("{verb}: source and target folder are the same"),
+            );
+            return;
+        }
+        let sources = names
+            .iter()
+            .map(|n| base.join(n).as_wide().to_vec())
+            .collect();
+        let dest = dest.as_wide().to_vec();
+        let op = if is_move {
+            FileOp::Move {
+                sources,
+                dest,
+                new_name,
+            }
+        } else {
+            FileOp::Copy {
+                sources,
+                dest,
+                new_name,
+            }
+        };
+        self.run_op(idx, op, None, true);
+    }
+
+    /// Shift+F6: rename the item under the cursor.
+    fn rename(&self, idx: usize) {
+        let panel = &self.panels[idx];
+        let cursor = listview::cursor(panel.list());
+        let (base, name, stem_len) = {
+            let st = panel.st();
+            let Some(base) = st.model.path().cloned() else {
+                return;
+            };
+            match cursor.and_then(|r| st.model.row(r)) {
+                Some(Row::Entry(_, e)) => (base, e.name.to_vec(), e.stem().len()),
+                _ => return,
+            }
+        };
+        // Search feeds use relative names ("sub\\file"): rename only the last part.
+        let leaf_start = name
+            .iter()
+            .rposition(|&c| c == u16::from(b'\\'))
+            .map_or(0, |p| p + 1);
+        let (prefix, leaf) = name.split_at(leaf_start);
+        let stem_len = stem_len.saturating_sub(leaf_start);
+        let old = String::from_utf16_lossy(leaf);
+        let Some(new) = self.ask("Rename", "New name:", &old, Some((0, stem_len))) else {
+            return;
+        };
+        if new == old {
+            return;
+        }
+        if new.contains(['\\', '/']) {
+            self.set_error(idx, "Rename: the name must not contain a path".into());
+            return;
+        }
+        let new_w: Vec<u16> = new.encode_utf16().collect();
+        let op = FileOp::Rename {
+            source: base.join(&name).as_wide().to_vec(),
+            new_name: new_w.clone(),
+        };
+        let mut focus = prefix.to_vec();
+        focus.extend_from_slice(&new_w);
+        self.run_op(idx, op, Some(focus), false);
+    }
+
+    /// F7: new folder in the active panel.
+    fn new_folder(&self, idx: usize) {
+        let Some(base) = self.panels[idx].st().model.path().cloned() else {
+            return;
+        };
+        let Some(name) = self.ask("New folder", "Folder name:", "", None) else {
+            return;
+        };
+        if name.contains(['\\', '/']) {
+            self.set_error(idx, "New folder: nested paths are not supported yet".into());
+            return;
+        }
+        let name_w: Vec<u16> = name.encode_utf16().collect();
+        let op = FileOp::NewFolder {
+            parent: base.as_wide().to_vec(),
+            name: name_w.clone(),
+        };
+        self.run_op(idx, op, Some(name_w), false);
+    }
+
+    /// F8 / Del: to the Recycle Bin after our confirmation. Shift: permanently (the
+    /// shell asks for confirmation itself).
+    fn delete(&self, idx: usize, permanent: bool) {
+        let Some((base, names)) = self.selection(idx) else {
+            return;
+        };
+        if !permanent {
+            let text = wide(&format!(
+                "Move {} to the Recycle Bin?",
+                Self::describe(&names)
+            ));
+            // SAFETY: valid owner and NUL-terminated strings; modal loop re-enters
+            // wndproc, no borrow is held.
+            let answer = unsafe {
+                MessageBoxW(
+                    Some(self.hwnd()),
+                    PCWSTR(text.as_ptr()),
+                    w!("Delete"),
+                    MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON1,
+                )
+            };
+            if answer != IDOK {
+                return;
+            }
+        }
+        let sources = names
+            .iter()
+            .map(|n| base.join(n).as_wide().to_vec())
+            .collect();
+        self.run_op(
+            idx,
+            FileOp::Delete {
+                sources,
+                recycle: !permanent,
+            },
+            None,
+            true,
+        );
+    }
+
+    /// Starts a shell file operation on a worker thread. When it finishes, both panels
+    /// are refreshed; `focus` puts the cursor on that name in panel `idx`; `unmark`
+    /// clears the marks in panel `idx` after success.
+    fn run_op(&self, idx: usize, op: FileOp, focus: Option<Vec<u16>>, unmark: bool) {
+        let hwnd_raw = self.hwnd().0 as isize;
+        let tx = self.op_tx.clone();
+        fileop::spawn(op, hwnd_raw, move |outcome| {
+            let _ = tx.send(OpDone {
+                panel: idx,
+                focus,
+                unmark,
+                outcome,
+            });
+            post(hwnd_raw, WM_APP_FILEOP_DONE, 0, 0);
+        });
+    }
+
+    fn on_op_done(&self, done: OpDone) {
+        let idx = done.panel;
+        // Free space changed (both panels may show the same volume).
+        self.request_drive_info(0);
+        self.request_drive_info(1);
+        if done.unmark && done.outcome == OpOutcome::Done {
+            self.panels[idx].st_mut().model.unmark_all();
+        }
+        self.refresh_focus(idx, done.focus);
+        self.refresh(1 - idx);
+        if let OpOutcome::Failed(hr) = done.outcome {
+            let msg = windows::core::Error::from_hresult(HRESULT(hr)).message();
+            self.set_error(idx, format!("Operation failed: {}", msg.trim_end()));
+        }
+    }
+
+    fn set_error(&self, idx: usize, text: String) {
+        self.panels[idx].st_mut().error = Some(text);
+        self.invalidate_chrome(idx);
+    }
+
+    // ----- context menu --------------------------------------------------------------
+
+    /// Explorer context menu for the marked items (if the row under the cursor is
+    /// marked) or for the row under the cursor, at `pt` (screen coordinates).
+    fn context_menu(&self, idx: usize, pt: POINT) {
+        let panel = &self.panels[idx];
+        let cursor = listview::cursor(panel.list());
+        let paths: Vec<Vec<u16>> = {
+            let st = panel.st();
+            let Some(base) = st.model.path() else {
+                return;
+            };
+            let names: Vec<Vec<u16>> = match cursor {
+                Some(r) if st.model.is_marked(r) => st
+                    .model
+                    .marked_names()
+                    .into_iter()
+                    .map(|n| n.to_vec())
+                    .collect(),
+                _ => st.name_at(cursor).into_iter().collect(),
+            };
+            names
+                .iter()
+                .map(|n| base.join(n).as_wide().to_vec())
+                .collect()
+        };
+        if paths.is_empty() {
+            return;
+        }
+        let extended = key_down(VK_SHIFT);
+        let result = contextmenu::show(self.hwnd(), &paths, pt, extended, &|h| {
+            *self.menu_handler.borrow_mut() = h;
+        });
+        if let Err(e) = result
+            && e.code() != HRESULT(0x800704C7_u32 as i32)
+        {
+            self.set_error(idx, format!("Context menu: {}", e.message().trim_end()));
+        }
+        // The watcher picks up whatever the command changed.
+    }
+
+    fn context_menu_at_cursor(&self, idx: usize) {
+        let list = self.panels[idx].list();
+        let row = listview::cursor(list).unwrap_or(0);
+        let pt = listview::row_screen_point(list, row);
+        self.context_menu(idx, pt);
+    }
+
+    // ----- mouse ---------------------------------------------------------------------
+
+    fn on_mouse_down(&self, pt: POINT) {
+        if let Some(i) = self.button_at(pt) {
+            self.pressed_button.set(Some(i));
+            // SAFETY: valid HWND. Released in WM_LBUTTONUP; WM_CAPTURECHANGED clears the state.
+            unsafe {
+                SetCapture(self.hwnd());
+            }
+            self.invalidate_buttons();
+            return;
+        }
+        if contains(&self.cmd_row.get(), pt) {
+            self.focus_cmd_line();
+            return;
+        }
+        if contains(&self.splitter.get(), pt) {
+            self.dragging.set(true);
+            // SAFETY: valid HWND.
+            unsafe {
+                SetCapture(self.hwnd());
+            }
+            return;
+        }
+        for idx in 0..PANELS {
+            let r = self.panels[idx].rects.get();
+            if contains(&r.drivebar, pt) || contains(&r.infobar, pt) {
+                match self.top_hit(pt) {
+                    Some((i, TopHot::Drive(slot))) => self.drive_click(i, slot),
+                    Some((i, TopHot::Info(InfoButton::Root))) => {
+                        self.activate(i);
+                        self.go_root(i);
+                    }
+                    Some((i, TopHot::Info(InfoButton::Up))) => {
+                        self.activate(i);
+                        self.go_up(i);
+                    }
+                    None => self.activate(idx),
+                }
+                return;
+            }
+            if contains(&r.pathbar, pt) || contains(&r.footer, pt) {
+                self.activate(idx);
+                return;
+            }
+        }
+    }
+
+    // ----- bottom bar ----------------------------------------------------------------
+
+    fn button_at(&self, pt: POINT) -> Option<usize> {
+        let row = self.button_row.get();
+        if !contains(&row, pt) {
+            return None;
+        }
+        cmdbar::button_rects(row)
+            .iter()
+            .position(|r| contains(r, pt))
+    }
+
+    fn invalidate_top(&self, idx: usize) {
+        let r = self.panels[idx].rects.get();
+        // SAFETY: valid HWND; client coordinates.
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd()), Some(&r.drivebar), false);
+            let _ = InvalidateRect(Some(self.hwnd()), Some(&r.infobar), false);
+        }
+    }
+
+    fn invalidate_buttons(&self) {
+        // SAFETY: valid HWND; client coordinates.
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd()), Some(&self.button_row.get()), false);
+        }
+    }
+
+    fn on_mouse_up(&self, pt: POINT) {
+        let pressed = self.pressed_button.get();
+        if pressed.is_none() {
+            return;
+        }
+        // Cleared here too: WM_CAPTURECHANGED does not come if the capture was refused
+        // (a background window cannot capture the mouse).
+        self.pressed_button.set(None);
+        self.invalidate_buttons();
+        // SAFETY: releasing our own capture (a no-op if we do not have it).
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        if let Some(i) = pressed
+            && self.button_at(pt) == Some(i)
+        {
+            self.bar_action(BUTTONS[i].1);
+        }
+    }
+
+    fn on_mouse_hover(&self, pt: POINT) {
+        let hot = self.button_at(pt);
+        if hot != self.hot_button.get() {
+            self.hot_button.set(hot);
+            self.invalidate_buttons();
+        }
+        let top = self.top_hit(pt);
+        let old_top = self.hot_top.replace(top);
+        if top != old_top {
+            for (idx, _) in [old_top, top].into_iter().flatten() {
+                self.invalidate_top(idx);
+            }
+        }
+        if (hot.is_some() || top.is_some()) && !self.tracking_leave.get() {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd(),
+                dwHoverTime: 0,
+            };
+            // SAFETY: tme is fully initialized for our window.
+            if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
+                self.tracking_leave.set(true);
+            }
+        }
+    }
+
+    /// A button of the bottom row: the same action as its key, in the active panel.
+    fn bar_action(&self, action: BarAction) {
+        let idx = self.active.get();
+        // The action works on the panel, so the panel gets the focus back first.
+        self.activate(idx);
+        match action {
+            BarAction::View => self.view_cursor(idx),
+            BarAction::Edit => self.edit_cursor(idx),
+            BarAction::Copy => self.copy_or_move(idx, false),
+            BarAction::Move => self.copy_or_move(idx, true),
+            BarAction::NewFolder => self.new_folder(idx),
+            BarAction::Delete => self.delete(idx, false),
+            BarAction::Cmd => self.open_shell(idx, false),
+            BarAction::PowerShell => self.open_shell(idx, true),
+            BarAction::Exit => {
+                // SAFETY: valid HWND. WM_CLOSE saves the settings like Alt+F4.
+                unsafe {
+                    let _ = PostMessageW(Some(self.hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+
+    fn focus_cmd_line(&self) {
+        let combo = self.combo.get();
+        if combo.is_invalid() {
+            return;
+        }
+        // SAFETY: valid child HWND.
+        unsafe {
+            let _ = SetFocus(Some(combo));
+        }
+    }
+
+    fn cmd_text(&self) -> String {
+        let combo = self.combo.get();
+        if combo.is_invalid() {
+            return String::new();
+        }
+        cmdbar::text(combo)
+    }
+
+    /// Ctrl+Enter: appends the name under the cursor to the command line
+    /// (Ctrl+Shift+Enter: the full path).
+    fn cmd_insert_cursor(&self, idx: usize, full_path: bool) {
+        let Some((path, _, name)) = self.cursor_entry(idx) else {
+            return;
+        };
+        let item = if full_path {
+            path.to_string()
+        } else {
+            String::from_utf16_lossy(&name)
+        };
+        let mut text = self.cmd_text();
+        if !text.is_empty() && !text.ends_with(' ') {
+            text.push(' ');
+        }
+        text.push_str(&command::quote_arg(&item));
+        text.push(' ');
+        cmdbar::set_text(self.combo.get(), &text);
+    }
+
+    /// Keys typed in the command line's edit box. Returns true if handled.
+    fn on_cmd_key(&self, vk: VIRTUAL_KEY, alt: bool) -> bool {
+        let combo = self.combo.get();
+        let idx = self.active.get();
+        let ctrl = key_down(VK_CONTROL);
+        match vk {
+            VK_RETURN if !alt && !ctrl => {
+                if cmdbar::is_dropped(combo) {
+                    // Picks the highlighted entry into the edit box first.
+                    cmdbar::close_dropdown(combo);
+                }
+                let line = cmdbar::text(combo);
+                self.run_command(&line, key_down(VK_SHIFT));
+                true
+            }
+            VK_ESCAPE if !cmdbar::is_dropped(combo) => {
+                cmdbar::set_text(combo, "");
+                self.activate(idx);
+                true
+            }
+            VK_TAB if !alt && !ctrl => {
+                self.activate(idx);
+                true
+            }
+            // F-keys act on the active panel, like in the file list (F4 would otherwise
+            // open the dropdown). Alt+F4 is left to the system.
+            VK_F3 | VK_F5 | VK_F6 | VK_F7 | VK_F8 | VK_F11 | VK_F12 if !ctrl => {
+                self.on_list_key(idx, vk, alt)
+            }
+            VK_F4 if !alt && !ctrl => self.on_list_key(idx, vk, false),
+            _ => false,
+        }
+    }
+
+    /// Runs one command line: `cd`/drive changes the active panel's folder, anything else
+    /// starts in that folder. `keep_open` (Shift+Enter) runs it in a console that stays open.
+    fn run_command(&self, line: &str, keep_open: bool) {
+        let line = line.trim().to_string();
+        if line.is_empty() {
+            return;
+        }
+        let idx = self.active.get();
+        let Some(dir) = self.panels[idx].st().shown_path().cloned() else {
+            return;
+        };
+        let history = {
+            let mut s = self.settings.borrow_mut();
+            command::push_history(&mut s.cmd_history, &line);
+            s.cmd_history.clone()
+        };
+        // Refills the dropdown (most recent first) and clears the edit box.
+        cmdbar::set_items(self.combo.get(), &history);
+        match command::parse(&line, &dir) {
+            Command::Nothing => {}
+            Command::ChangeDir(path) => self.go(idx, path),
+            Command::BadDir(target) => {
+                self.panels[idx].st_mut().error = Some(format!("cd: not a valid path: {target}"));
+                self.invalidate_chrome(idx);
+            }
+            Command::Run { program, args } => launch(program, args, line, dir, keep_open),
+        }
+        // Persist at once so the history survives a crash or a killed process.
+        self.save_settings();
+    }
+
+    /// A printable character typed in a panel: appended to the command line.
+    fn cmd_type_char(&self, ch: u16) {
+        let units: Vec<u16> = if (0xD800..0xDC00).contains(&ch) {
+            self.pending_surrogate.set(Some(ch));
+            return;
+        } else if (0xDC00..0xE000).contains(&ch) {
+            match self.pending_surrogate.take() {
+                Some(high) => vec![high, ch],
+                None => return,
+            }
+        } else {
+            vec![ch]
+        };
+        let mut text = self.cmd_text();
+        text.push_str(&String::from_utf16_lossy(&units));
+        cmdbar::set_text(self.combo.get(), &text);
+    }
+
+    /// Ctrl+Alt+letter: jump to the next name starting with the typed prefix. Keys typed
+    /// within a second extend the prefix. Returns false if the key gives no character.
+    fn quick_search_key(&self, idx: usize, vk: VIRTUAL_KEY) -> bool {
+        let mut state = [0u8; 256];
+        let mut buf = [0u16; 4];
+        // SAFETY: valid buffers; flag 4 keeps the keyboard state (dead keys) untouched.
+        let n = unsafe {
+            if GetKeyboardState(&mut state).is_err() {
+                return false;
+            }
+            for k in [
+                VK_CONTROL,
+                VK_MENU,
+                VK_LCONTROL,
+                VK_RCONTROL,
+                VK_LMENU,
+                VK_RMENU,
+            ] {
+                state[k.0 as usize] = 0;
+            }
+            ToUnicode(u32::from(vk.0), 0, Some(&state), &mut buf, 4)
+        };
+        if n <= 0 {
+            return false;
+        }
+        let list = self.panels[idx].list();
+        let now = Instant::now();
+        let prefix = {
+            let mut qs = self.quick_search.borrow_mut();
+            let fresh =
+                qs.1.is_none_or(|t| now.duration_since(t) > Duration::from_millis(1000));
+            if fresh {
+                qs.0.clear();
+            }
+            qs.0.extend_from_slice(&buf[..n as usize]);
+            qs.1 = Some(now);
+            (qs.0.clone(), fresh)
+        };
+        let cursor = listview::cursor(list).unwrap_or(0);
+        // A fresh single key moves on to the next match; a longer prefix may stay.
+        let start = if prefix.1 { cursor + 1 } else { cursor };
+        let row = self.panels[idx].st().model.find_prefix(&prefix.0, start);
+        if let Some(row) = row {
+            listview::set_cursor(list, row);
+        }
+        // The caller drops the character this key gives (AltGr layouts).
+        true
+    }
+
+    // ----- menu ----------------------------------------------------------------------
+
+    /// The menu bar is painted dark only where the dark popups work too.
+    fn dark_menu_bar(&self) -> bool {
+        self.dark.undoc_active() && self.theme.try_borrow().is_ok_and(|t| t.is_dark)
+    }
+
+    fn update_menu_checks(&self) {
+        // SAFETY: valid HWND.
+        let bar = unsafe { GetMenu(self.hwnd()) };
+        if bar.is_invalid() {
+            return;
+        }
+        let dark = self.theme.try_borrow().is_ok_and(|t| t.is_dark);
+        menu::set_checked(bar, Cmd::DarkMode, dark);
+        let show_hidden = self.settings.try_borrow().is_ok_and(|s| s.show_hidden);
+        menu::set_checked(bar, Cmd::HiddenFiles, show_hidden);
+        if let Some(st) = self.panels[self.active.get()].try_st() {
+            let sort = st.model.sort();
+            for (cmd, key) in [
+                (Cmd::SortName, SortKey::Name),
+                (Cmd::SortExt, SortKey::Ext),
+                (Cmd::SortDate, SortKey::Date),
+                (Cmd::SortSize, SortKey::Size),
+            ] {
+                menu::set_checked(bar, cmd, sort.key == key);
+            }
+            menu::set_checked(
+                bar,
+                Cmd::SortReverse,
+                sort.descending != sort.key.default_descending(),
+            );
+        }
+    }
+
+    /// Menu commands (and the keys that share them). They act on the active panel.
+    fn on_menu(&self, cmd: Cmd) {
+        let idx = self.active.get();
+        match cmd {
+            Cmd::Attributes => self.change_attributes(idx),
+            Cmd::Properties => self.show_properties(idx),
+            Cmd::CalcSpace => {
+                let dirs = self.selected_dirs(idx);
+                self.calc_dir_sizes(idx, (!dirs.is_empty()).then_some(dirs));
+            }
+            Cmd::Quit => {
+                // SAFETY: valid HWND. WM_CLOSE saves the settings.
+                unsafe {
+                    let _ = PostMessageW(Some(self.hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+            Cmd::SelectGroup => self.select_group(idx, true),
+            Cmd::UnselectGroup => self.select_group(idx, false),
+            Cmd::SelectAll => self.change_marks(idx, |m| m.mark_all(true)),
+            Cmd::UnselectAll => self.change_marks(idx, |m| m.unmark_all()),
+            Cmd::InvertSelection => self.change_marks(idx, |m| m.invert_marks()),
+            Cmd::SelectSameExt => self.select_same_ext(idx),
+            Cmd::CopyNames => self.copy_names(idx, false),
+            Cmd::CopyPaths => self.copy_names(idx, true),
+            Cmd::Search => self.open_search(idx),
+            Cmd::GoBack => self.history_step(idx, false),
+            Cmd::GoForward => self.history_step(idx, true),
+            Cmd::NewTab => self.new_tab(idx),
+            Cmd::CloseTab => self.close_tab(idx, self.panels[idx].active_tab.get()),
+            Cmd::CommandPrompt => self.open_shell(idx, false),
+            Cmd::Desktop => {
+                if let Some(desktop) = desktop_folder() {
+                    self.go(idx, desktop);
+                }
+            }
+            Cmd::SwapPanels => {
+                let p0 = self.panels[0].st().shown_path().cloned();
+                let p1 = self.panels[1].st().shown_path().cloned();
+                if let (Some(p0), Some(p1)) = (p0, p1) {
+                    self.go(0, p1);
+                    self.go(1, p0);
+                }
+            }
+            Cmd::TargetEqualsSource => {
+                if let Some(p) = self.panels[idx].st().shown_path().cloned() {
+                    self.go(1 - idx, p);
+                }
+            }
+            Cmd::SortName => self.set_sort_column(idx, SortKey::Name.column()),
+            Cmd::SortExt => self.set_sort_column(idx, SortKey::Ext.column()),
+            Cmd::SortDate => self.set_sort_column(idx, SortKey::Date.column()),
+            Cmd::SortSize => self.set_sort_column(idx, SortKey::Size.column()),
+            Cmd::SortReverse => {
+                let key = self.panels[idx].st().model.sort().key;
+                self.set_sort_column(idx, key.column());
+            }
+            Cmd::HiddenFiles => self.toggle_hidden(),
+            Cmd::Refresh => self.refresh(idx),
+            Cmd::Options => self.show_settings(),
+            Cmd::DarkMode => self.toggle_dark(),
+            Cmd::SaveSettings => self.save_settings(),
+            Cmd::About => self.show_about(),
+        }
+    }
+
+    /// F11 / F12: a cmd or PowerShell window in the active tab's folder.
+    fn open_shell(&self, idx: usize, powershell: bool) {
+        if let Some(dir) = self.panels[idx].st().shown_path().cloned() {
+            open_console(dir, powershell);
+        }
+    }
+
+    /// Names of the selected folders (marked, or the one under the cursor).
+    fn selected_dirs(&self, idx: usize) -> Vec<Vec<u16>> {
+        let Some((_, names)) = self.selection(idx) else {
+            return Vec::new();
+        };
+        let st = self.panels[idx].st();
+        names
+            .into_iter()
+            .filter(|n| {
+                st.model
+                    .row_of_name(n)
+                    .and_then(|r| match st.model.row(r) {
+                        Some(Row::Entry(_, e)) => Some(e.is_dir()),
+                        _ => None,
+                    })
+                    .unwrap_or(false)
+            })
+            .collect()
+    }
+
+    /// Num+ / Num-: (un)mark files matching a mask (`*.txt;*.log | temp*`).
+    fn select_group(&self, idx: usize, select: bool) {
+        let (title, prompt) = if select {
+            (
+                "Select Group",
+                "Mark files matching (; separates masks, | excludes):",
+            )
+        } else {
+            (
+                "Unselect Group",
+                "Unmark files matching (; separates masks, | excludes):",
+            )
+        };
+        let Some(text) = self.ask(title, prompt, "*.*", None) else {
+            return;
+        };
+        let masks = MaskSet::parse(&text);
+        self.change_marks(idx, |m| {
+            m.set_marks_where(select, |e| !e.is_dir() && masks.matches(&e.name))
+        });
+    }
+
+    /// Alt+Num+: marks all files with the extension of the file under the cursor.
+    fn select_same_ext(&self, idx: usize) {
+        let Some((_, is_dir, name)) = self.cursor_entry(idx) else {
+            return;
+        };
+        if is_dir {
+            return;
+        }
+        let ext: Vec<u16> = match name.iter().rposition(|&c| c == u16::from(b'.')) {
+            Some(p) if p > 0 => name[p + 1..].to_vec(),
+            _ => Vec::new(),
+        };
+        self.change_marks(idx, |m| {
+            m.set_marks_where(true, |e| {
+                let x = e.ext();
+                !e.is_dir() && x.len() == ext.len() && starts_with_ignore_case(x, &ext)
+            })
+        });
+    }
+
+    fn copy_names(&self, idx: usize, full_path: bool) {
+        let Some((base, names)) = self.selection(idx) else {
+            return;
+        };
+        let lines: Vec<String> = names
+            .iter()
+            .map(|n| {
+                if full_path {
+                    base.join(n).to_string()
+                } else {
+                    String::from_utf16_lossy(n)
+                }
+            })
+            .collect();
+        if !crate::util::set_clipboard_text(self.hwnd(), &lines.join("\r\n")) {
+            self.set_error(idx, "Clipboard is busy, try again".into());
+        }
+    }
+
+    /// Alt+Enter: the shell's Properties window for the entry under the cursor (or the
+    /// first marked one).
+    fn show_properties(&self, idx: usize) {
+        use windows::Win32::UI::Shell::{SHOP_FILEPATH, SHObjectProperties};
+        let Some((base, names)) = self.selection(idx) else {
+            return;
+        };
+        let Some(first) = names.first() else {
+            return;
+        };
+        let path = base.join(first).to_wide_nul();
+        // SAFETY: valid owner and NUL-terminated path; the shell shows the sheet modeless.
+        unsafe {
+            let _ = SHObjectProperties(
+                Some(self.hwnd()),
+                SHOP_FILEPATH,
+                PCWSTR(path.as_ptr()),
+                PCWSTR::null(),
+            );
+        }
+    }
+
+    /// Change Attributes: read-only/hidden/system/archive for the selection. Mixed
+    /// states start as "leave unchanged".
+    fn change_attributes(&self, idx: usize) {
+        let Some((base, names)) = self.selection(idx) else {
+            return;
+        };
+        let attrs: Vec<u32> = {
+            let st = self.panels[idx].st();
+            names
+                .iter()
+                .filter_map(|n| match st.model.row(st.model.row_of_name(n)?) {
+                    Some(Row::Entry(_, e)) => Some(e.attrs),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut initial = [None; 4];
+        for (slot, (_, bit)) in initial.iter_mut().zip(dialog::ATTRS) {
+            let on = attrs.iter().filter(|a| *a & bit != 0).count();
+            *slot = if on == attrs.len() {
+                Some(true)
+            } else if on == 0 {
+                Some(false)
+            } else {
+                None
+            };
+        }
+        let info = if names.len() == 1 {
+            String::from_utf16_lossy(&names[0])
+        } else {
+            format!("{} items", names.len())
+        };
+        let colors = self.dialog_colors();
+        let Some(new) = dialog::attributes(self.hwnd(), &self.dark, colors, &info, initial) else {
+            return;
+        };
+        if new == initial {
+            return;
+        }
+        let (mut set, mut clear) = (0u32, 0u32);
+        for (v, (_, bit)) in new.iter().zip(dialog::ATTRS) {
+            match v {
+                Some(true) => set |= bit,
+                Some(false) => clear |= bit,
+                None => {}
+            }
+        }
+        let paths: Vec<WPath> = names.iter().map(|n| base.join(n)).collect();
+        // Off the UI thread: many files or a slow network share must not freeze it.
+        // The folder watcher shows the new attributes.
+        let _ = std::thread::Builder::new()
+            .name("sc-attrs".into())
+            .spawn(move || set_attributes(&paths, set, clear));
+    }
+
+    fn toggle_hidden(&self) {
+        let show = {
+            let mut s = self.settings.borrow_mut();
+            s.show_hidden = !s.show_hidden;
+            s.show_hidden
+        };
+        for (idx, panel) in self.panels.iter().enumerate() {
+            let list = panel.list();
+            let cursor = listview::cursor(list);
+            let keep = panel.st().name_at(cursor);
+            for tab in panel.tabs.borrow_mut().iter_mut() {
+                tab.model.set_hide_hidden(!show);
+            }
+            let count = panel.st().model.row_count();
+            listview::set_count(list, count, false);
+            let row = keep.and_then(|n| panel.st().model.row_of_name(&n));
+            if let Some(row) = row.or(cursor.map(|c| c.min(count.saturating_sub(1))))
+                && count > 0
+            {
+                listview::set_cursor(list, row);
+            }
+            listview::invalidate(list);
+            self.invalidate_chrome(idx);
+        }
+        self.save_settings();
+    }
+
+    /// Dark <-> Normal: switches between the dark and the light theme explicitly.
+    fn toggle_dark(&self) {
+        let dark_now = self.theme.borrow().is_dark;
+        self.settings.borrow_mut().theme_mode = if dark_now {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        };
+        self.refresh_theme(true);
+        self.invalidate_chrome(0);
+        self.invalidate_chrome(1);
+        self.save_settings();
+    }
+
+    fn drag_splitter(&self, x: i32) {
+        let split_w = scale(SPLITTER_WIDTH, self.dpi());
+        let avail = (self.client.get().0 - split_w).max(1);
+        self.split_ratio
+            .set(((x - split_w / 2) as f64 / avail as f64).clamp(0.0, 1.0));
+        self.layout();
+    }
+
+    fn cursor_over_splitter(&self) -> bool {
+        if self.dragging.get() {
+            return true;
+        }
+        let mut pt = POINT::default();
+        // SAFETY: valid out pointer and HWND.
+        unsafe {
+            if GetCursorPos(&mut pt).is_err() {
+                return false;
+            }
+            let _ = ScreenToClient(self.hwnd(), &mut pt);
+        }
+        contains(&self.splitter.get(), pt)
+    }
+
+    // ----- list view notifications (may run re-entrantly) ----------------------------
+
+    fn panel_of(&self, hwnd: HWND) -> Option<usize> {
+        self.panels.iter().position(|p| p.list() == hwnd)
+    }
+
+    fn on_notify(&self, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        // SAFETY: for WM_NOTIFY lparam points to an NMHDR (or a larger struct starting
+        // with one, as identified by `code`) that is valid for the duration of the call.
+        let hdr = unsafe { &*(lparam.0 as *const NMHDR) };
+        if hdr.code == TCN_SELCHANGE
+            && let Some(idx) = self
+                .panels
+                .iter()
+                .position(|p| p.tab_strip.get() == hdr.hwndFrom)
+        {
+            if let Some(tab) = tabs::current(hdr.hwndFrom) {
+                self.switch_tab(idx, tab);
+            }
+            self.activate(idx);
+            return LRESULT(0);
+        }
+        let Some(idx) = self.panel_of(hdr.hwndFrom) else {
+            // SAFETY: plain forwarding.
+            return unsafe { DefWindowProcW(self.hwnd(), WM_NOTIFY, wparam, lparam) };
+        };
+        match hdr.code {
+            LVN_GETDISPINFOW => {
+                // SAFETY: code identifies an NMLVDISPINFOW.
+                let info = unsafe { &mut *(lparam.0 as *mut NMLVDISPINFOW) };
+                self.get_disp_info(idx, &mut info.item);
+            }
+            NM_CUSTOMDRAW => return self.list_custom_draw(idx, lparam),
+            LVN_ODFINDITEMW => {
+                // SAFETY: code identifies an NMLVFINDITEMW; psz is a NUL-terminated
+                // string owned by the control for the duration of the notification.
+                let (find, prefix) = unsafe {
+                    let find = &*(lparam.0 as *const NMLVFINDITEMW);
+                    (find, find.lvfi.psz.as_wide())
+                };
+                let start = find.iStart.max(0) as usize;
+                let Some(st) = self.panels[idx].try_st() else {
+                    return LRESULT(-1);
+                };
+                return LRESULT(
+                    st.model
+                        .find_prefix(prefix, start)
+                        .map_or(-1, |r| r as isize),
+                );
+            }
+            LVN_COLUMNCLICK => {
+                // SAFETY: code identifies an NMLISTVIEW.
+                let nm = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
+                self.set_sort_column(idx, nm.iSubItem.max(0) as usize);
+            }
+            NM_DBLCLK => self.open_cursor(idx),
+            NM_RCLICK => {
+                let mut pt = POINT::default();
+                // SAFETY: valid out pointer.
+                if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                    self.context_menu(idx, pt);
+                }
+            }
+            NM_SETFOCUS => {
+                self.active.set(idx);
+                self.invalidate_chrome(0);
+                self.invalidate_chrome(1);
+            }
+            _ => {}
+        }
+        LRESULT(0)
+    }
+
+    fn get_disp_info(&self, idx: usize, item: &mut LVITEMW) {
+        // Re-entrant path: never panic on a busy borrow, just leave the item empty.
+        let Some(st) = self.panels[idx].try_st() else {
+            copy_text(item, &[]);
+            return;
+        };
+        let Some(row) = st.model.row(item.iItem.max(0) as usize) else {
+            return;
+        };
+        if item.mask.contains(LVIF_IMAGE)
+            && let Ok(mut icons) = self.icons.try_borrow_mut()
+            && let Some(icons) = icons.as_mut()
+        {
+            item.iImage = match row {
+                Row::Parent => icons.folder,
+                Row::Entry(_, e) if e.is_dir() => icons.folder,
+                Row::Entry(_, e) => icons.for_ext(e.ext()),
+            };
+        }
+        if !item.mask.contains(LVIF_TEXT) {
+            return;
+        }
+        let col = item.iSubItem.max(0) as usize;
+        match (row, col) {
+            (Row::Parent, COL_NAME) => copy_text(item, &[b'.' as u16, b'.' as u16]),
+            (Row::Parent, COL_SIZE) => copy_str(item, "<DIR>"),
+            (Row::Parent, _) => copy_text(item, &[]),
+            (Row::Entry(_, e), COL_NAME) => copy_text(item, e.stem()),
+            (Row::Entry(_, e), COL_EXT) => copy_text(item, e.ext()),
+            (Row::Entry(_, e), COL_SIZE) if e.is_dir() => match st.dir_sizes.get(&e.name) {
+                Some(&size) => copy_str(item, &group_thousands(size)),
+                None => copy_str(item, "<DIR>"),
+            },
+            (Row::Entry(_, e), COL_SIZE) => copy_str(item, &group_thousands(e.size)),
+            (Row::Entry(_, e), COL_DATE) => copy_str(item, &format_filetime(e.mtime)),
+            (Row::Entry(_, e), COL_ATTR) => copy_str(item, &attr_string(e.attrs)),
+            _ => copy_text(item, &[]),
+        }
+    }
+
+    fn list_custom_draw(&self, idx: usize, lparam: LPARAM) -> LRESULT {
+        // SAFETY: NM_CUSTOMDRAW from a list view carries an NMLVCUSTOMDRAW.
+        let cd = unsafe { &mut *(lparam.0 as *mut NMLVCUSTOMDRAW) };
+        let stage = cd.nmcd.dwDrawStage;
+        if stage == CDDS_PREPAINT {
+            return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
+        }
+        if stage == CDDS_ITEMPREPAINT
+            && let (Some(st), Ok(theme)) = (self.panels[idx].try_st(), self.theme.try_borrow())
+        {
+            let row = cd.nmcd.dwItemSpec;
+            let pal = &theme.palette;
+            cd.clrText = match st.model.row(row) {
+                _ if st.model.is_marked(row) => pal.marked,
+                Some(Row::Entry(_, e)) if e.is_hidden() => pal.text_dim,
+                _ => pal.list_text,
+            };
+            cd.clrTextBk = pal.list_bg;
+        }
+        LRESULT(CDRF_DEFAULT)
+    }
+
+    /// Header text color in dark mode (the DarkMode_ItemsView theme paints the background
+    /// dark but leaves black text). Light mode keeps the default drawing.
+    fn header_custom_draw(&self, lparam: LPARAM) -> Option<LRESULT> {
+        let theme = self.theme.try_borrow().ok()?;
+        if !(theme.is_dark && self.dark.undoc_active()) {
+            return None;
+        }
+        // SAFETY: NM_CUSTOMDRAW from a header carries an NMCUSTOMDRAW.
+        let cd = unsafe { &*(lparam.0 as *const NMCUSTOMDRAW) };
+        if cd.dwDrawStage == CDDS_PREPAINT {
+            return Some(LRESULT(CDRF_NOTIFYITEMDRAW as isize));
+        }
+        if cd.dwDrawStage == CDDS_ITEMPREPAINT {
+            // SAFETY: hdc is the header's paint DC for this item.
+            unsafe {
+                SetTextColor(cd.hdc, theme.palette.text);
+            }
+            return Some(LRESULT(CDRF_DEFAULT));
+        }
+        None
+    }
+
+    // ----- painting ------------------------------------------------------------------
+
+    fn paint(&self) {
+        let theme = self.theme.borrow();
+        let pal = &theme.palette;
+        let pad = scale(TEXT_PADDING, theme.dpi);
+        let splitter = self.splitter.get();
+        let mut ps = PAINTSTRUCT::default();
+        // SAFETY: BeginPaint/EndPaint pair on our own window; the previous font is restored
+        // before EndPaint; all brushes/fonts outlive this call. GDI calls do not re-enter.
+        unsafe {
+            let hdc = BeginPaint(self.hwnd(), &mut ps);
+            FillRect(hdc, &splitter, theme.brushes.splitter);
+            let old_font = SelectObject(hdc, HGDIOBJ(theme.font.0));
+            SetBkMode(hdc, TRANSPARENT);
+            for (idx, p) in self.panels.iter().enumerate() {
+                let r = p.rects.get();
+                let st = p.st();
+                let active = idx == self.active.get();
+                let (bar_brush, bar_text) = if active {
+                    (theme.brushes.active_bg, pal.active_text)
+                } else {
+                    (theme.brushes.status_bg, pal.text)
+                };
+                FillRect(hdc, &r.pathbar, bar_brush);
+                FillRect(hdc, &r.footer, theme.brushes.status_bg);
+
+                // Drive bar and drive info bar.
+                let current = self.current_slot(idx);
+                let hot = self
+                    .hot_top
+                    .get()
+                    .filter(|(i, _)| *i == idx)
+                    .map(|(_, h)| h);
+                drivebar::paint_drive_bar(
+                    hdc,
+                    r.drivebar,
+                    &self.drives.borrow(),
+                    current,
+                    match hot {
+                        Some(TopHot::Drive(s)) => Some(s),
+                        _ => None,
+                    },
+                    &theme,
+                    &self.drive_icons,
+                );
+                let info = p
+                    .drive_info
+                    .try_borrow()
+                    .ok()
+                    .and_then(|i| i.as_ref().filter(|i| i.total > 0).map(drivebar::info_text))
+                    .unwrap_or_default();
+                drivebar::paint_info_bar(
+                    hdc,
+                    r.infobar,
+                    &info,
+                    match hot {
+                        Some(TopHot::Info(b)) => Some(b),
+                        _ => None,
+                    },
+                    &theme,
+                );
+                SetTextColor(hdc, bar_text);
+
+                let path = st.shown_path().map(|x| x.to_string()).unwrap_or_default();
+                let mut rc = RECT {
+                    left: r.pathbar.left + pad,
+                    right: r.pathbar.right - pad,
+                    ..r.pathbar
+                };
+                draw_text(
+                    hdc,
+                    &path,
+                    &mut rc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_PATH_ELLIPSIS,
+                );
+
+                let (footer, color) = footer_text(&st, &theme);
+                SetTextColor(hdc, color);
+                let mut rc = RECT {
+                    left: r.footer.left + pad,
+                    right: r.footer.right - pad,
+                    ..r.footer
+                };
+                draw_text(
+                    hdc,
+                    &footer,
+                    &mut rc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+            }
+            // Command line row: prompt on the left, the combo box paints itself.
+            let cmd_row = self.cmd_row.get();
+            FillRect(hdc, &cmd_row, theme.brushes.status_bg);
+            let prompt = self.prompt_text();
+            SetTextColor(hdc, pal.text);
+            let mut rc = RECT {
+                left: cmd_row.left + pad,
+                right: self.prompt_rect.get().right - pad / 2,
+                ..cmd_row
+            };
+            draw_text(
+                hdc,
+                &prompt,
+                &mut rc,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_PATH_ELLIPSIS,
+            );
+            cmdbar::paint_buttons(
+                hdc,
+                self.button_row.get(),
+                &theme,
+                self.hot_button.get(),
+                self.pressed_button.get(),
+            );
+            SelectObject(hdc, old_font);
+            let _ = EndPaint(self.hwnd(), &ps);
+        }
+    }
+
+    /// Environment details shown in the About box (F1), useful for bug reports.
+    fn diagnostics(&self) -> String {
+        let t = self.theme.borrow();
+        let mode = self.settings.borrow().theme_mode.as_str();
+        let effective = if t.is_dark { "dark" } else { "light" };
+        let title_bar = match self.dark.title_bar_status() {
+            TitleBarStatus::NotTried => "not set".to_string(),
+            TitleBarStatus::Attribute(a) => format!("DWM attribute {a}"),
+            TitleBarStatus::Unsupported => "unsupported on this build (light)".to_string(),
+        };
+        let undoc = match self.dark.undoc_status() {
+            UndocStatus::Active => "active",
+            UndocStatus::DisabledInSettings => "disabled in settings",
+            UndocStatus::Unavailable => "unavailable (light fallback)",
+        };
+        let comctl = match self.comctl_version {
+            Some((major, minor)) => format!("{major}.{minor}"),
+            None => "unknown".to_string(),
+        };
+        let location = match &self.settings_location {
+            Some(loc) if loc.kind == LocationKind::Portable => "portable (next to exe)",
+            Some(_) => "%APPDATA% fallback",
+            None => "none",
+        };
+        let mut text = format!(
+            "Windows build: {build}\r\n\
+             Theme: {effective} (mode: {mode})\r\n\
+             Title bar: {title_bar}\r\n\
+             Undocumented dark mode: {undoc}\r\n\
+             DPI: {dpi} ({pct}%), Per-Monitor V2: {pmv2}\r\n\
+             Common Controls: {comctl}\r\n\
+             Settings location: {location}",
+            build = self.dark.build(),
+            dpi = t.dpi,
+            pct = t.dpi * 100 / 96,
+            pmv2 = if self.dpi_awareness_v2 {
+                "yes"
+            } else {
+                "NO (manifest problem)"
+            },
+        );
+        if let Some(err) = &self.settings_error {
+            text.push_str(&format!("\r\nSettings error: {err}"));
+        }
+        text
+    }
+}
+
+fn footer_text(st: &TabState, theme: &Theme) -> (String, COLORREF) {
+    let pal = &theme.palette;
+    if let Some(err) = &st.error {
+        return (err.clone(), pal.marked);
+    }
+    if let Some(pending) = &st.pending {
+        return (format!("Loading {}...", pending.path), pal.text_dim);
+    }
+    let s = st.model.stats();
+    let mut text = format!(
+        "{} / {} in {} / {} files, {} / {} dirs",
+        short_size(s.marked_size),
+        short_size(s.total_size),
+        group_thousands(s.marked_files as u64),
+        group_thousands(s.files as u64),
+        group_thousands(s.marked_dirs as u64),
+        group_thousands(s.dirs as u64),
+    );
+    if st.filter_mode || !st.model.filter_text().is_empty() {
+        text = format!(
+            "Filter: {}{}  ({} hidden)   {text}",
+            st.model.filter_text(),
+            if st.filter_mode { "_" } else { "" },
+            group_thousands(st.model.hidden_by_filter() as u64),
+        );
+    }
+    if st.sizing {
+        text.push_str("  (calculating folder sizes...)");
+    }
+    if st.loading {
+        (format!("{text}  (loading...)"), pal.text_dim)
+    } else {
+        (text, pal.text_dim)
+    }
+}
+
+/// PostMessageW from any thread with a window handle carried as isize.
+fn post(hwnd_raw: isize, msg: u32, wparam: usize, lparam: isize) {
+    // SAFETY: PostMessageW is thread-safe; a stale HWND after shutdown just fails.
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(hwnd_raw as _)),
+            msg,
+            WPARAM(wparam),
+            LPARAM(lparam),
+        );
+    }
+}
+
+/// HRESULTs meaning "this folder does not exist (any more)".
+fn is_gone(hr: i32) -> bool {
+    const GONE: [u32; 3] = [
+        0x8007_0002, // ERROR_FILE_NOT_FOUND
+        0x8007_0003, // ERROR_PATH_NOT_FOUND
+        0x8007_0043, // ERROR_BAD_NET_NAME
+    ];
+    GONE.contains(&(hr as u32))
+}
+
+fn contains(r: &RECT, pt: POINT) -> bool {
+    pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
+}
+
+fn point_from_lparam(lparam: LPARAM) -> POINT {
+    // Signed 16-bit coordinates (negative while dragging outside the window).
+    POINT {
+        x: (lparam.0 & 0xFFFF) as u16 as i16 as i32,
+        y: ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32,
+    }
+}
+
+/// Current attributes of `base\\name` as an entry with the same (possibly relative)
+/// name, or None if it is gone.
+fn stat_entry(base: &WPath, name: &[u16]) -> Option<Entry> {
+    use windows::Win32::Storage::FileSystem::{
+        GetFileAttributesExW, GetFileExInfoStandard, WIN32_FILE_ATTRIBUTE_DATA,
+    };
+    let path = base.join(name).to_extended();
+    let mut data = WIN32_FILE_ATTRIBUTE_DATA::default();
+    // SAFETY: NUL-terminated path; data is the struct GetFileExInfoStandard fills.
+    unsafe {
+        GetFileAttributesExW(
+            PCWSTR(path.as_ptr()),
+            GetFileExInfoStandard,
+            &mut data as *mut _ as *mut _,
+        )
+    }
+    .ok()?;
+    let size = (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow);
+    let t = data.ftLastWriteTime;
+    let mtime = (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    Some(Entry::new(name, size, mtime, data.dwFileAttributes))
+}
+
+/// Starts `program` with `args` on a separate thread (ShellExecute can block). Windows
+/// shows its own error message if the program cannot be started.
+fn run_program(program: String, args: String, dir: Option<WPath>) {
+    let _ = std::thread::Builder::new()
+        .name("sc-run".into())
+        .spawn(move || {
+            let _com = ComApartment::init_sta();
+            let program = wide(&program);
+            let args = wide(&args);
+            let dir = dir.map(|d| d.to_wide_nul());
+            // SAFETY: NUL-terminated strings that outlive the call.
+            unsafe {
+                ShellExecuteW(
+                    None,
+                    w!("open"),
+                    PCWSTR(program.as_ptr()),
+                    PCWSTR(args.as_ptr()),
+                    dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+                    SW_SHOWNORMAL,
+                );
+            }
+        });
+}
+
+/// Opens a file with its associated program on a separate thread: ShellExecute can block
+/// (slow handlers, network paths) and must not freeze the UI.
+fn shell_open(file: WPath, dir: WPath) {
+    let _ = std::thread::Builder::new()
+        .name("sc-shell-open".into())
+        .spawn(move || {
+            // Shell handlers expect an STA. If COM fails we still try: many handlers work.
+            let _com = ComApartment::init_sta();
+            let file = file.to_wide_nul();
+            let dir = dir.to_wide_nul();
+            // SAFETY: NUL-terminated strings that outlive the call.
+            unsafe {
+                ShellExecuteW(
+                    None,
+                    w!("open"),
+                    PCWSTR(file.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR(dir.as_ptr()),
+                    SW_SHOWNORMAL,
+                );
+            }
+        });
+}
+
+/// Width of `text` in the theme's UI font.
+fn measure_text(hwnd: HWND, theme: &Theme, text: &str) -> i32 {
+    let mut buf: Vec<u16> = text.encode_utf16().collect();
+    let mut rc = RECT::default();
+    // SAFETY: window DC released below; the previous font is restored before release.
+    unsafe {
+        let hdc = GetDC(Some(hwnd));
+        if hdc.is_invalid() {
+            return 0;
+        }
+        let old = SelectObject(hdc, HGDIOBJ(theme.font.0));
+        DrawTextW(
+            hdc,
+            &mut buf,
+            &mut rc,
+            DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        SelectObject(hdc, old);
+        ReleaseDC(Some(hwnd), hdc);
+    }
+    rc.right - rc.left
+}
+
+/// ShellExecuteExW; with `show_errors` false Windows shows no error dialog.
+fn shell_execute(file: &str, params: &str, dir: &WPath, show_errors: bool) -> Result<()> {
+    let file = wide(file);
+    let params = wide(params);
+    let dir = dir.to_wide_nul();
+    let mut mask = SEE_MASK_NOASYNC;
+    if !show_errors {
+        mask |= SEE_MASK_FLAG_NO_UI;
+    }
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: mask,
+        lpVerb: w!("open"),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        lpDirectory: PCWSTR(dir.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: info is fully initialized; its strings outlive the call.
+    unsafe { ShellExecuteExW(&mut info) }
+}
+
+/// Starts a command line program in `dir` on a separate thread (ShellExecute can block).
+/// A program that cannot be found is retried as a cmd.exe command (`dir`, `echo`, ...),
+/// in a console that stays open so the output can be read. `keep_open` goes there directly.
+fn launch(program: String, args: String, line: String, dir: WPath, keep_open: bool) {
+    const NOT_FOUND: [u32; 2] = [0x8007_0002, 0x8007_0003]; // file / path not found
+    const CANCELLED: u32 = 0x8007_04C7; // ERROR_CANCELLED (UAC prompt refused)
+    let _ = std::thread::Builder::new()
+        .name("sc-cmdline".into())
+        .spawn(move || {
+            let _com = ComApartment::init_sta();
+            if !keep_open {
+                // A program given relative to the panel folder ("tool.exe", "bin\x.exe"):
+                // ShellExecute would look in our own current directory instead.
+                let program = match command::resolve_dir(&dir, &program) {
+                    Some(p) if WPath::parse(&program).is_none() && path_exists(&p) => p.to_string(),
+                    _ => program,
+                };
+                match shell_execute(&program, &args, &dir, false) {
+                    Ok(()) => return,
+                    Err(e) if NOT_FOUND.contains(&(e.code().0 as u32)) => {}
+                    Err(e) if e.code().0 as u32 == CANCELLED => return,
+                    Err(e) => {
+                        // No association, access denied, ...: say so, no cmd.exe retry.
+                        let text = wide(&format!("Cannot start {program}:\n{}", e.message()));
+                        // SAFETY: NUL-terminated strings that outlive the call.
+                        unsafe {
+                            MessageBoxW(
+                                None,
+                                PCWSTR(text.as_ptr()),
+                                APP_TITLE,
+                                MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+                            );
+                        }
+                        return;
+                    }
+                }
+            }
+            let shell = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_string());
+            let _ = shell_execute(&shell, &format!("/K {line}"), &dir, true);
+        });
+}
+
+/// Root of the volume holding `path`, as the volume APIs want it (`C:\`, `\\srv\share\`).
+fn volume_root(path: &WPath) -> String {
+    let mut root = path.root().to_string();
+    if !root.ends_with('\\') {
+        root.push('\\');
+    }
+    root
+}
+
+/// Upper-case drive letter of a drive path (None for UNC paths).
+fn drive_letter(path: &WPath) -> Option<char> {
+    let w = path.as_wide();
+    match (w.first(), w.get(1)) {
+        (Some(&c), Some(&colon)) if colon == u16::from(b':') && c < 128 => {
+            Some((c as u8 as char).to_ascii_uppercase())
+        }
+        _ => None,
+    }
+}
+
+/// Keys that can give a character for the Ctrl+Alt quick search (letters, digits, OEM keys
+/// such as the Cyrillic letters on punctuation positions).
+fn is_char_key(vk: VIRTUAL_KEY) -> bool {
+    matches!(vk.0, 0x30..=0x39 | 0x41..=0x5A | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2)
+}
+
+/// Applies attribute changes; reports failures in one message box at the end.
+fn set_attributes(paths: &[WPath], set: u32, clear: u32) {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAGS_AND_ATTRIBUTES, GetFileAttributesW, INVALID_FILE_ATTRIBUTES, SetFileAttributesW,
+    };
+    // Bits SetFileAttributes accepts; the rest (directory, reparse, ...) are read-only.
+    const SETTABLE: u32 = 0x1 | 0x2 | 0x4 | 0x20 | 0x100 | 0x1000 | 0x2000;
+    const NORMAL: u32 = 0x80;
+    let mut failed = 0usize;
+    let mut first_error = String::new();
+    for p in paths {
+        let ext = p.to_extended();
+        // SAFETY: NUL-terminated path.
+        let old = unsafe { GetFileAttributesW(PCWSTR(ext.as_ptr())) };
+        let result = if old == INVALID_FILE_ATTRIBUTES {
+            Err(windows::core::Error::from_thread())
+        } else {
+            let mut new = ((old & SETTABLE) & !clear) | set;
+            if new == 0 {
+                new = NORMAL;
+            }
+            // SAFETY: NUL-terminated path.
+            unsafe { SetFileAttributesW(PCWSTR(ext.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(new)) }
+        };
+        if let Err(e) = result {
+            failed += 1;
+            if first_error.is_empty() {
+                first_error = format!("{p}: {}", e.message());
+            }
+        }
+    }
+    if failed > 0 {
+        let text = wide(&format!(
+            "Could not change the attributes of {failed} item(s).\n\n{first_error}"
+        ));
+        // SAFETY: NUL-terminated strings that outlive the call.
+        unsafe {
+            MessageBoxW(
+                None,
+                PCWSTR(text.as_ptr()),
+                APP_TITLE,
+                MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
+            );
+        }
+    }
+}
+
+/// The user's Desktop folder (follows a OneDrive or GPO redirection).
+fn desktop_folder() -> Option<WPath> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    // SAFETY: the returned string is freed with CoTaskMemFree as documented.
+    unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        WPath::parse(&s?)
+    }
+}
+
+/// Opens a console in `dir`: cmd.exe, or PowerShell 7 (pwsh.exe) if installed, else the
+/// Windows PowerShell 5.1 that ships with Windows.
+fn open_console(dir: WPath, powershell: bool) {
+    let _ = std::thread::Builder::new()
+        .name("sc-console".into())
+        .spawn(move || {
+            let _com = ComApartment::init_sta();
+            if powershell {
+                if shell_execute("pwsh.exe", "-NoLogo", &dir, false).is_err() {
+                    let _ = shell_execute("powershell.exe", "-NoLogo", &dir, true);
+                }
+            } else {
+                let shell = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_string());
+                let _ = shell_execute(&shell, "", &dir, true);
+            }
+        });
+}
+
+fn path_exists(path: &WPath) -> bool {
+    use windows::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
+    let p = path.to_extended();
+    // SAFETY: NUL-terminated path.
+    unsafe { GetFileAttributesW(PCWSTR(p.as_ptr())) != INVALID_FILE_ATTRIBUTES }
+}
+
+fn draw_text(hdc: HDC, text: &str, rc: &mut RECT, format: DRAW_TEXT_FORMAT) {
+    if text.is_empty() {
+        return; // an empty Vec gives DrawTextW a dangling pointer
+    }
+    let mut buf: Vec<u16> = text.encode_utf16().collect();
+    // SAFETY: hdc is a valid paint DC; buf and rc are valid for the call.
+    unsafe {
+        DrawTextW(hdc, &mut buf, rc, format);
+    }
+}
+
+/// The section name passed with WM_SETTINGCHANGE (lParam), if any.
+fn setting_name(lparam: LPARAM) -> Option<String> {
+    if lparam.0 == 0 {
+        return None;
+    }
+    // SAFETY: for WM_SETTINGCHANGE a non-zero lParam is a NUL-terminated UTF-16 string.
+    unsafe { PCWSTR(lparam.0 as *const u16).to_string().ok() }
+}

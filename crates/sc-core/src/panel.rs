@@ -1,0 +1,449 @@
+//! Panel model: the listing of one directory, its display order and the user's marks.
+//!
+//! Rows are what the list control shows. Row 0 is ".." when the directory has a parent;
+//! all other rows map through `view` to `entries`. Marks belong to entries, so they
+//! survive re-sorting.
+
+use crate::entry::Entry;
+use crate::mask::Mask;
+use crate::path::WPath;
+use crate::sort::{SortSpec, compare, starts_with_ignore_case};
+use std::collections::HashSet;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Row<'a> {
+    Parent,
+    Entry(u32, &'a Entry),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub files: usize,
+    pub dirs: usize,
+    pub total_size: u64,
+    pub marked_files: usize,
+    pub marked_dirs: usize,
+    pub marked_size: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct PanelModel {
+    path: Option<WPath>,
+    entries: Vec<Entry>,
+    view: Vec<u32>,
+    marked: Vec<bool>,
+    sort: SortSpec,
+    /// Quick filter: only matching entries are in `view` (directories too).
+    filter: Option<Mask>,
+    filter_text: String,
+    /// Hidden entries (hidden attribute) are left out of `view`.
+    hide_hidden: bool,
+}
+
+/// Whether an entry is shown: quick filter and the hidden-files setting.
+fn passes(filter: &Option<Mask>, hide_hidden: bool, e: &Entry) -> bool {
+    !(hide_hidden && e.is_hidden()) && filter.as_ref().is_none_or(|m| m.matches(&e.name))
+}
+
+impl PanelModel {
+    pub fn new(sort: SortSpec) -> Self {
+        Self {
+            sort,
+            ..Default::default()
+        }
+    }
+
+    pub fn path(&self) -> Option<&WPath> {
+        self.path.as_ref()
+    }
+
+    /// All entries in arrival order (not display order).
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    pub fn sort(&self) -> SortSpec {
+        self.sort
+    }
+
+    fn has_parent_row(&self) -> bool {
+        self.path.as_ref().is_some_and(|p| !p.is_root())
+    }
+
+    fn row_offset(&self) -> usize {
+        usize::from(self.has_parent_row())
+    }
+
+    /// Starts showing a new directory with its first batch of entries.
+    pub fn reset(&mut self, path: WPath, entries: Vec<Entry>) {
+        self.path = Some(path);
+        self.entries.clear();
+        self.view.clear();
+        self.marked.clear();
+        self.append(entries);
+    }
+
+    /// Adds more entries of the current directory and re-sorts.
+    pub fn append(&mut self, entries: Vec<Entry>) {
+        let start = self.entries.len() as u32;
+        self.marked.resize(self.marked.len() + entries.len(), false);
+        let (filter, hide) = (&self.filter, self.hide_hidden);
+        self.view.extend(
+            entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| passes(filter, hide, e))
+                .map(|(i, _)| start + i as u32),
+        );
+        self.entries.extend(entries);
+        self.resort();
+    }
+
+    /// Quick filter text (mask rules of search: substring unless it has `*` or `?`).
+    /// Empty text removes the filter. Marks on entries that get hidden are cleared, so
+    /// an operation never touches files the user cannot see.
+    pub fn set_filter(&mut self, text: &str) {
+        self.filter_text = text.to_string();
+        self.filter = Mask::new(text);
+        self.rebuild_view();
+    }
+
+    /// Shows or hides entries with the hidden attribute (same mark rule as the filter).
+    pub fn set_hide_hidden(&mut self, hide: bool) {
+        if hide != self.hide_hidden {
+            self.hide_hidden = hide;
+            self.rebuild_view();
+        }
+    }
+
+    pub fn hide_hidden(&self) -> bool {
+        self.hide_hidden
+    }
+
+    fn rebuild_view(&mut self) {
+        let (filter, hide) = (&self.filter, self.hide_hidden);
+        self.view = (0..self.entries.len() as u32)
+            .filter(|&i| passes(filter, hide, &self.entries[i as usize]))
+            .collect();
+        let mut visible = vec![false; self.entries.len()];
+        for &i in &self.view {
+            visible[i as usize] = true;
+        }
+        for (m, v) in self.marked.iter_mut().zip(visible) {
+            *m &= v;
+        }
+        self.resort();
+    }
+
+    pub fn filter_text(&self) -> &str {
+        &self.filter_text
+    }
+
+    /// Entries hidden by the quick filter.
+    pub fn hidden_by_filter(&self) -> usize {
+        self.entries.len() - self.view.len()
+    }
+
+    pub fn set_sort(&mut self, sort: SortSpec) {
+        self.sort = sort;
+        self.resort();
+    }
+
+    fn resort(&mut self) {
+        let entries = &self.entries;
+        let spec = self.sort;
+        // Names are unique within a directory, so an unstable sort is deterministic.
+        self.view
+            .sort_unstable_by(|&a, &b| compare(&entries[a as usize], &entries[b as usize], spec));
+    }
+
+    pub fn row_count(&self) -> usize {
+        self.view.len() + self.row_offset()
+    }
+
+    pub fn row(&self, row: usize) -> Option<Row<'_>> {
+        let off = self.row_offset();
+        if off == 1 && row == 0 {
+            return Some(Row::Parent);
+        }
+        let idx = *self.view.get(row.checked_sub(off)?)?;
+        Some(Row::Entry(idx, &self.entries[idx as usize]))
+    }
+
+    pub fn entry_index(&self, row: usize) -> Option<u32> {
+        match self.row(row)? {
+            Row::Entry(i, _) => Some(i),
+            Row::Parent => None,
+        }
+    }
+
+    pub fn row_of_entry(&self, idx: u32) -> Option<usize> {
+        self.view
+            .iter()
+            .position(|&i| i == idx)
+            .map(|p| p + self.row_offset())
+    }
+
+    /// Exact (case-insensitive) name lookup.
+    pub fn row_of_name(&self, name: &[u16]) -> Option<usize> {
+        self.view
+            .iter()
+            .position(|&i| {
+                let n = &self.entries[i as usize].name;
+                n.len() == name.len() && starts_with_ignore_case(n, name)
+            })
+            .map(|p| p + self.row_offset())
+    }
+
+    /// First row at or after `start` (wrapping) whose name starts with `prefix`.
+    pub fn find_prefix(&self, prefix: &[u16], start: usize) -> Option<usize> {
+        let n = self.row_count();
+        (0..n)
+            .map(|k| (start + k) % n)
+            .find(|&r| match self.row(r) {
+                Some(Row::Entry(_, e)) => starts_with_ignore_case(&e.name, prefix),
+                _ => false,
+            })
+    }
+
+    pub fn is_marked(&self, row: usize) -> bool {
+        self.entry_index(row)
+            .is_some_and(|i| self.marked[i as usize])
+    }
+
+    /// Toggles the mark of a row; ".." cannot be marked. Returns the new state.
+    pub fn toggle_mark(&mut self, row: usize) -> bool {
+        match self.entry_index(row) {
+            Some(i) => {
+                let m = &mut self.marked[i as usize];
+                *m = !*m;
+                *m
+            }
+            None => false,
+        }
+    }
+
+    /// Marks every visible entry (the quick filter limits it).
+    pub fn mark_all(&mut self, include_dirs: bool) {
+        for &i in &self.view {
+            if include_dirs || !self.entries[i as usize].is_dir() {
+                self.marked[i as usize] = true;
+            }
+        }
+    }
+
+    /// Sets the mark of every visible entry for which `pred` holds (".." excluded).
+    pub fn set_marks_where(&mut self, value: bool, pred: impl Fn(&Entry) -> bool) {
+        for &i in &self.view {
+            if pred(&self.entries[i as usize]) {
+                self.marked[i as usize] = value;
+            }
+        }
+    }
+
+    pub fn unmark_all(&mut self) {
+        self.marked.iter_mut().for_each(|m| *m = false);
+    }
+
+    /// Inverts marks on files (directories are left alone, as in Total Commander).
+    pub fn invert_marks(&mut self) {
+        for &i in &self.view {
+            if !self.entries[i as usize].is_dir() {
+                let m = &mut self.marked[i as usize];
+                *m = !*m;
+            }
+        }
+    }
+
+    pub fn marked_names(&self) -> HashSet<Box<[u16]>> {
+        self.entries
+            .iter()
+            .zip(&self.marked)
+            .filter(|(_, m)| **m)
+            .map(|(e, _)| e.name.clone())
+            .collect()
+    }
+
+    /// Re-applies marks by name after a refresh.
+    pub fn mark_names(&mut self, names: &HashSet<Box<[u16]>>) {
+        for &i in &self.view {
+            if names.contains(&self.entries[i as usize].name) {
+                self.marked[i as usize] = true;
+            }
+        }
+    }
+
+    pub fn stats(&self) -> Stats {
+        let mut s = Stats::default();
+        // Visible entries only: the footer describes what the panel shows.
+        for &i in &self.view {
+            let (e, m) = (&self.entries[i as usize], self.marked[i as usize]);
+            if e.is_dir() {
+                s.dirs += 1;
+                s.marked_dirs += usize::from(m);
+            } else {
+                s.files += 1;
+                s.total_size += e.size;
+                if m {
+                    s.marked_files += 1;
+                    s.marked_size += e.size;
+                }
+            }
+        }
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entry::ATTR_DIRECTORY;
+    use crate::sort::SortKey;
+
+    fn w(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    fn e(name: &str, size: u64, dir: bool) -> Entry {
+        Entry::new(&w(name), size, 0, if dir { ATTR_DIRECTORY } else { 0 })
+    }
+
+    fn row_name(m: &PanelModel, r: usize) -> String {
+        match m.row(r).unwrap() {
+            Row::Parent => "..".into(),
+            Row::Entry(_, e) => String::from_utf16_lossy(&e.name),
+        }
+    }
+
+    #[test]
+    fn hide_hidden_and_marks_where() {
+        use crate::entry::ATTR_HIDDEN;
+        let mut m = PanelModel::default();
+        let hidden = Entry::new(&w("h.txt"), 1, 0, ATTR_HIDDEN);
+        m.reset(
+            WPath::parse(r"C:\").unwrap(),
+            vec![
+                e("a.txt", 1, false),
+                hidden,
+                e("b.rs", 1, false),
+                e("d", 0, true),
+            ],
+        );
+        assert_eq!(m.row_count(), 4);
+        m.set_marks_where(true, |e| !e.is_dir());
+        assert_eq!(m.stats().marked_files, 3);
+        m.set_hide_hidden(true);
+        assert_eq!(m.row_count(), 3);
+        assert_eq!(m.stats().marked_files, 2, "hidden entry loses its mark");
+        m.set_marks_where(false, |e| e.ext() == w("txt").as_slice());
+        assert_eq!(m.stats().marked_files, 1);
+        // New entries arriving while hidden files are off stay out too.
+        m.append(vec![Entry::new(&w("h2"), 1, 0, ATTR_HIDDEN)]);
+        assert_eq!(m.row_count(), 3);
+        m.set_hide_hidden(false);
+        assert_eq!(m.row_count(), 5);
+    }
+
+    #[test]
+    fn parent_row_only_below_root() {
+        let mut m = PanelModel::default();
+        m.reset(WPath::parse(r"C:\").unwrap(), vec![e("a", 1, false)]);
+        assert_eq!(m.row_count(), 1);
+        assert_eq!(row_name(&m, 0), "a");
+        m.reset(WPath::parse(r"C:\x").unwrap(), vec![e("a", 1, false)]);
+        assert_eq!(m.row_count(), 2);
+        assert_eq!(row_name(&m, 0), "..");
+        assert!(!m.toggle_mark(0), ".. cannot be marked");
+    }
+
+    #[test]
+    fn batches_resort_and_marks_follow_entries() {
+        let mut m = PanelModel::default();
+        m.reset(WPath::parse(r"C:\x").unwrap(), vec![e("c", 3, false)]);
+        assert!(m.toggle_mark(1));
+        m.append(vec![e("a", 1, false), e("dir", 0, true)]);
+        assert_eq!(
+            (1..m.row_count())
+                .map(|r| row_name(&m, r))
+                .collect::<Vec<_>>(),
+            ["dir", "a", "c"]
+        );
+        assert!(m.is_marked(3), "mark stays on 'c' after resort");
+        m.set_sort(SortSpec {
+            key: SortKey::Size,
+            descending: true,
+        });
+        assert_eq!(row_name(&m, 2), "c");
+        assert!(m.is_marked(2));
+        let s = m.stats();
+        assert_eq!((s.files, s.dirs, s.total_size), (2, 1, 4));
+        assert_eq!((s.marked_files, s.marked_size), (1, 3));
+    }
+
+    #[test]
+    fn mark_operations() {
+        let mut m = PanelModel::default();
+        m.reset(
+            WPath::parse(r"C:\").unwrap(),
+            vec![e("d", 0, true), e("f1", 1, false), e("f2", 2, false)],
+        );
+        m.mark_all(false);
+        assert_eq!(m.stats().marked_files, 2);
+        assert_eq!(m.stats().marked_dirs, 0);
+        m.invert_marks();
+        assert_eq!(m.stats().marked_files, 0);
+        m.mark_all(true);
+        assert_eq!(m.stats().marked_dirs, 1);
+        let names = m.marked_names();
+        m.unmark_all();
+        assert_eq!(m.stats().marked_files, 0);
+        m.mark_names(&names);
+        assert_eq!(m.stats().marked_files, 2);
+    }
+
+    #[test]
+    fn lookup() {
+        let mut m = PanelModel::default();
+        m.reset(
+            WPath::parse(r"C:\x").unwrap(),
+            vec![
+                e("Alpha", 0, true),
+                e("beta.txt", 1, false),
+                e("bravo", 1, false),
+            ],
+        );
+        assert_eq!(m.row_of_name(&w("ALPHA")), Some(1));
+        assert_eq!(m.find_prefix(&w("b"), 0), Some(2));
+        assert_eq!(m.find_prefix(&w("b"), 3), Some(3));
+        assert_eq!(m.find_prefix(&w("b"), 4), Some(2), "wraps around");
+        assert_eq!(m.find_prefix(&w("zzz"), 0), None);
+    }
+
+    #[test]
+    fn quick_filter() {
+        let mut m = PanelModel::default();
+        m.reset(
+            WPath::parse(r"C:\x").unwrap(),
+            vec![
+                e("src", 0, true),
+                e("main.rs", 10, false),
+                e("lib.rs", 20, false),
+                e("readme.md", 5, false),
+            ],
+        );
+        m.mark_all(false);
+        assert_eq!(m.stats().marked_files, 3);
+        m.set_filter(".rs");
+        assert_eq!(m.row_count(), 3, ".. + 2 matches");
+        assert_eq!(m.hidden_by_filter(), 2);
+        assert_eq!(m.stats().marked_files, 2, "hidden readme.md lost its mark");
+        // New entries from a streaming load are filtered too.
+        m.append(vec![e("build.rs", 1, false), e("notes.txt", 1, false)]);
+        assert_eq!(m.row_count(), 4);
+        m.set_filter("");
+        assert_eq!(m.row_count(), 7);
+        assert_eq!(m.filter_text(), "");
+        m.set_filter("*.MD");
+        assert_eq!(m.row_count(), 2);
+    }
+}

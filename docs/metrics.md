@@ -1,0 +1,77 @@
+# Metrics
+
+Recorded at the end of each milestone (see PLAN.md section 6).
+
+| Milestone | Date | Release exe size | Notes |
+|---|---|---|---|
+| M0 | 2026-12-07 | 258,048 bytes | Rust 1.100.1, windows 0.101, opt-level=3, fat LTO, static CRT (no vcruntime140 / api-ms-win-crt imports). Working set after start: ~13 MB. |
+| M0 (dynamic CRT, reference) | 2026-12-07 | 161,280 bytes | Same build without `+crt-static`. Static CRT costs ~95 KB. |
+| M1 | 2026-12-07 | 399,360 bytes | Static CRT. Two virtual ListViews, async listing, system icons. Working set after start (two panels, C:\ and user profile): ~25 MB; idle CPU over 5 s: 0 ms; 9 threads. |
+| M2 | 2026-12-07 | 457,216 bytes | IFileOperation, context menu, watcher, input dialog. Smoke test (scripts/smoke_m2.ps1): working set ~40 MB after a copy and mkdir (shell COM DLLs loaded), idle CPU over 5 s: 0 ms, 11 threads. |
+
+## M1 listing benchmark
+
+`cargo run --release -p sc-core --example list_bench -- --create 100000` on the dev PC (SSD, %TEMP%, 100,000 empty files named `file_NNNNNN.txt`):
+
+| Run | First batch (1,000 entries) | Full listing | UI-side sort total |
+|---|---|---|---|
+| 1 | 19.8 ms | 47.7 ms | 1.6 ms |
+| 2 | 18.0 ms | 43.7 ms | 3.6 ms |
+| 3 | 27.2 ms | 53.8 ms | 3.1 ms |
+
+Caveats: warm cache; names were created already in sorted order, so sorting is near best case (random names will sort slower). Time to first painted rows in the real window is not measured yet.
+
+## M3 (tabs), 2026-12-07
+- Release exe: 487,424 bytes (static CRT), +30 KB over M2.
+- smoke_m3.ps1, 3 left tabs + 1 right tab restored from the INI: working set 26.9 MB, 13 threads, idle CPU 0 ms over 5 s.
+- 60 rapid tab switches: no crash, final listing correct.
+
+## M4 (search), 2026-12-07
+- Release exe: 613,376 bytes (+126 KB over M3; new: sc-core search/content/mask, memchr, search window).
+- Name search `*.dll` over all of C:\ (288,508 folders, 1,710,053 files, 335,238 hits), 32 logical CPUs, warm cache:
+
+| Threads | Time |
+|---|---|
+| 1 | 19.0 s |
+| 4 | 11.2 s |
+| 8 (default cap) | 10.8 s |
+| 16 | 9.8 s |
+| 32 | 8.8 s |
+
+  Cold cache, 8 threads: 16.9 s. `dir C:\*.dll /s /b /a-d` (single thread): 41.1 s. First hit after ~32 ms.
+  (Superseded below: the flat scaling was our walker, not the OS.)
+- Cancel: Done arrives 0.3-5 ms after cancel (search_bench); 63 ms in the UI smoke test including 50 ms status polling.
+- smoke_m4.ps1: content search finds UTF-8 and UTF-16LE text case-insensitively, reports a file locked with share mode 0 as "not readable" and goes on; idle CPU 0 ms, working set 30.7 MB after a cancelled C:\ search holding 157k results.
+
+## Search vs fd, walker fix (2026-12-07)
+- fd 10.5.2 (official release, SHA-256 matches GitHub's digest) in `target\tools\fd`, run as `fd -u -g *.dll C:\`.
+- Before the fix: fd 4.5-4.9 s vs ours 10.7 s (8 threads). Single-threaded we were faster (18.9 s vs fd 21.8 s), so the problem was scaling.
+- Cause (walk_exp.rs): one shared LIFO stack made all workers list sibling folders at the same time; FIFO was worse (12.4 s). Private per-thread stacks that hand the oldest subtrees to idle workers: 5.1 s.
+- After the fix, same drive, warm cache:
+
+| | 8 threads | 32 threads |
+|---|---|---|
+| fd | 4.84 s | 4.52 s |
+| StasevCommander | 4.96 s | 4.48 s |
+
+  Both find 337,086 matches (we now also walk OneDrive/cloud reparse folders; only links and junctions are skipped). Cancel: Done 0.8-4.7 ms after cancel in search_bench; 63-187 ms end-to-end in the UI smoke test (external script polling the status every 50 ms).
+
+## M5 (polish), 2026-12-07
+- Release exe: 669,696 bytes (+56 KB over M4: viewer, folder sizes, quick filter, settings dialog).
+- smoke_m5.ps1: F3 viewer opens text, binary, empty, UTF-16 and a file held open for writing by another process (snapshot path); H/End/H and Esc work; F3 on a folder runs the size calculation; idle CPU 0 ms, working set 27.2 MB; Editor saved to the INI.
+
+## Bottom bar (command line + F-key buttons), 2026-12-07
+- Release exe: 694,784 bytes (+25 KB).
+- smoke_bar.ps1: history (2 items) loaded from [CommandHistory]; `cd sub1` from the edit box and `cd ..` via Enter in the panel change the folder; invalid `cd \\server` leaves the app alive; `cmd /c echo ...> file` runs in the panel folder; internal `echo` falls back to `cmd.exe /K`; F3 View button opens the viewer; Alt+F4 Exit button closes with code 0; 6 commands saved and loaded again after a restart; idle CPU 0 ms.
+
+## Menu bar + TC typing, 2026-12-07
+- Release exe: 729,600 bytes (+35 KB).
+- smoke_menu.ps1: 6 menus; typed characters go to the command line (`cd sub1` typed in the panel + Enter works); hidden files toggle 6 -> 5 -> 6 rows; Select Group `*.txt` dialog marks a.txt, c.txt, hid.txt; Select All + copy paths to clipboard; Change Attributes dialog sets Hidden on b.log; Desktop + Go Back; Source<->Target; Target=Source; Dark<->Normal writes Mode=light/dark; idle CPU 0 ms. smoke_bar.ps1 and smoke_m5.ps1 still pass.
+
+## Drive bar + info bar, F11/F12, 2026-12-07
+- Release exe: 765,952 bytes (+36 KB).
+- smoke_drives.ps1: ".." and "\" info-bar buttons, current drive button -> root, D: and back to C: -> last folder on C:, Go Back; idle CPU 0 ms, 11 threads.
+- smoke_shells.ps1: F11 starts cmd.exe, F12 starts powershell.exe (pwsh.exe is preferred when installed; not on this PC).
+- Bug found by the smoke test and fixed: DrawTextW with an empty string (empty info bar before the first space reading) crashed in user32 (0xC0000005) in the release build. Empty strings are no longer drawn.
+- Handled keys now drop only their own character (Num+ -> '+'), matched by value; the earlier "drop the next queued WM_CHAR" could eat a different typed character.
+- smoke_all.ps1 runs all UI smoke tests (bar, menu, drives, shells, m5): all pass.

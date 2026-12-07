@@ -1,0 +1,33 @@
+# Build output (also holds local tools such as target/tools/fd and test builds in target/m4)
+/target/
+
+# Settings written by the app next to the exe (portable mode) and by test runs
+*.ini
+*.ini.bak
+
+# Rust
+**/*.rs.bk
+*.pdb
+
+# Crash dumps and logs
+*.dmp
+*.log
+
+# IDEs and editors
+.vs/
+.vscode/
+.idea/
+*.suo
+*.user
+*.code-workspace
+*.swp
+*~
+
+# Windows
+Thumbs.db
+ehthumbs.db
+[Dd]esktop.ini
+$RECYCLE.BIN/
+
+# macOS (if the repo is opened there)
+.DS_Store

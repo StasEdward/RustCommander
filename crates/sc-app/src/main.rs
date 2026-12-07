@@ -1,0 +1,42 @@
+// No console window in any build. Debug output goes to OutputDebugString later if needed.
+#![windows_subsystem = "windows"]
+
+#[cfg(windows)]
+mod cmdbar;
+#[cfg(windows)]
+mod darkmode;
+#[cfg(windows)]
+mod dialog;
+#[cfg(windows)]
+mod drivebar;
+#[cfg(windows)]
+mod icons;
+#[cfg(windows)]
+mod listview;
+#[cfg(windows)]
+mod menu;
+#[cfg(windows)]
+mod search;
+#[cfg(windows)]
+mod tabs;
+#[cfg(windows)]
+mod theme;
+#[cfg(windows)]
+mod util;
+#[cfg(windows)]
+mod viewer;
+#[cfg(windows)]
+mod window;
+
+#[cfg(windows)]
+fn main() {
+    if let Err(e) = window::run() {
+        util::fatal_error(&format!("StasevCommander failed to start:\n{e}"));
+        std::process::exit(1);
+    }
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("StasevCommander runs on Windows only.");
+}

@@ -1,0 +1,19 @@
+//! UI-independent core of StasevCommander.
+//!
+//! Nothing in this crate creates windows, so everything here is unit-testable.
+
+pub mod command;
+pub mod content;
+pub mod dirsize;
+pub mod entry;
+pub mod format;
+pub mod ini;
+pub mod listing;
+pub mod mask;
+pub mod panel;
+pub mod path;
+pub mod portable;
+pub mod search;
+pub mod settings;
+pub mod sort;
+pub mod watcher;

@@ -1,0 +1,387 @@
+//! Main menu bar: items, command ids, and dark painting of the bar itself.
+//!
+//! The bar is a normal Win32 menu, so keyboard access (Alt, F10, mnemonics, arrows)
+//! works as usual. Popups turn dark through the app-wide dark mode. The bar has no
+//! documented dark style: with the undocumented dark mode active it is painted through
+//! the UAH messages (WM_UAHDRAWMENU / WM_UAHDRAWMENUITEM, used the same way by other
+//! Win32 editors); otherwise Windows draws its normal light bar.
+
+use crate::theme::Theme;
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, DT_CENTER, DT_HIDEPREFIX, DT_SINGLELINE, DT_VCENTER, DrawTextW, FillRect,
+    GetWindowDC, HDC, HGDIOBJ, OffsetRect, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
+    TRANSPARENT,
+};
+use windows::Win32::UI::Controls::{
+    DRAWITEMSTRUCT, ODS_DISABLED, ODS_GRAYED, ODS_HOTLIGHT, ODS_INACTIVE, ODS_NOACCEL, ODS_SELECTED,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{PCWSTR, PWSTR, Result};
+
+pub const WM_UAHDRAWMENU: u32 = 0x0091;
+pub const WM_UAHDRAWMENUITEM: u32 = 0x0092;
+
+/// Menu command ids. Kept apart from control ids and context-menu ids (those are small).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum Cmd {
+    Attributes = 1000,
+    Properties,
+    CalcSpace,
+    Quit,
+    SelectGroup,
+    UnselectGroup,
+    SelectAll,
+    UnselectAll,
+    InvertSelection,
+    SelectSameExt,
+    CopyNames,
+    CopyPaths,
+    Search,
+    GoBack,
+    GoForward,
+    NewTab,
+    CloseTab,
+    CommandPrompt,
+    Desktop,
+    SwapPanels,
+    TargetEqualsSource,
+    SortName,
+    SortExt,
+    SortDate,
+    SortSize,
+    SortReverse,
+    HiddenFiles,
+    Refresh,
+    Options,
+    DarkMode,
+    SaveSettings,
+    About,
+}
+
+const ALL: [Cmd; 32] = [
+    Cmd::Attributes,
+    Cmd::Properties,
+    Cmd::CalcSpace,
+    Cmd::Quit,
+    Cmd::SelectGroup,
+    Cmd::UnselectGroup,
+    Cmd::SelectAll,
+    Cmd::UnselectAll,
+    Cmd::InvertSelection,
+    Cmd::SelectSameExt,
+    Cmd::CopyNames,
+    Cmd::CopyPaths,
+    Cmd::Search,
+    Cmd::GoBack,
+    Cmd::GoForward,
+    Cmd::NewTab,
+    Cmd::CloseTab,
+    Cmd::CommandPrompt,
+    Cmd::Desktop,
+    Cmd::SwapPanels,
+    Cmd::TargetEqualsSource,
+    Cmd::SortName,
+    Cmd::SortExt,
+    Cmd::SortDate,
+    Cmd::SortSize,
+    Cmd::SortReverse,
+    Cmd::HiddenFiles,
+    Cmd::Refresh,
+    Cmd::Options,
+    Cmd::DarkMode,
+    Cmd::SaveSettings,
+    Cmd::About,
+];
+
+impl Cmd {
+    pub fn from_id(id: u16) -> Option<Cmd> {
+        ALL.iter().copied().find(|c| *c as u16 == id)
+    }
+
+    pub fn id(self) -> u32 {
+        self as u16 as u32
+    }
+}
+
+enum Item {
+    Cmd(Cmd, &'static str),
+    Sep,
+}
+use Item::{Cmd as C, Sep};
+
+/// Menu layout: top-level title and items. `\t` separates the shortcut shown on the right.
+const MENUS: &[(&str, &[Item])] = &[
+    (
+        "&Files",
+        &[
+            C(Cmd::Attributes, "Change &Attributes..."),
+            C(Cmd::Properties, "&Properties...\tAlt+Enter"),
+            C(Cmd::CalcSpace, "Calculate &Occupied Space\tCtrl+L"),
+            Sep,
+            C(Cmd::Quit, "&Quit\tAlt+F4"),
+        ],
+    ),
+    (
+        "&Mark",
+        &[
+            C(Cmd::SelectGroup, "Select &Group...\tNum +"),
+            C(Cmd::UnselectGroup, "&Unselect Group...\tNum -"),
+            C(Cmd::SelectAll, "Select &All\tCtrl+A"),
+            C(Cmd::UnselectAll, "U&nselect All\tCtrl+Num -"),
+            C(Cmd::InvertSelection, "&Invert Selection\tNum *"),
+            C(
+                Cmd::SelectSameExt,
+                "Select All with Same &Extension\tAlt+Num +",
+            ),
+            Sep,
+            C(Cmd::CopyNames, "&Copy Selected Names to Clipboard"),
+            C(Cmd::CopyPaths, "Copy Names with &Path to Clipboard"),
+        ],
+    ),
+    (
+        "&Commands",
+        &[
+            C(Cmd::Search, "&Search...\tAlt+F7"),
+            C(Cmd::GoBack, "Go &Back\tAlt+Left"),
+            C(Cmd::GoForward, "Go &Forward\tAlt+Right"),
+            Sep,
+            C(Cmd::NewTab, "New &Tab\tCtrl+T"),
+            C(Cmd::CloseTab, "&Close Tab\tCtrl+W"),
+            Sep,
+            C(Cmd::CommandPrompt, "Open Command &Prompt Window\tF11"),
+            C(Cmd::Desktop, "Open &Desktop Folder"),
+            Sep,
+            C(Cmd::SwapPanels, "Source <-> Tar&get\tCtrl+U"),
+            C(Cmd::TargetEqualsSource, "Target = Sou&rce"),
+        ],
+    ),
+    (
+        "&Show",
+        &[
+            C(Cmd::SortName, "Sort by &Name\tCtrl+F3"),
+            C(Cmd::SortExt, "Sort by &Extension\tCtrl+F4"),
+            C(Cmd::SortDate, "Sort by &Date/Time\tCtrl+F5"),
+            C(Cmd::SortSize, "Sort by &Size\tCtrl+F6"),
+            C(Cmd::SortReverse, "&Reverse Order"),
+            Sep,
+            C(Cmd::HiddenFiles, "&Hidden/System Files\tCtrl+H"),
+            Sep,
+            C(Cmd::Refresh, "Re&fresh\tCtrl+R"),
+        ],
+    ),
+    (
+        "C&onfiguration",
+        &[
+            C(Cmd::Options, "&Options...\tCtrl+,"),
+            C(Cmd::DarkMode, "&Dark <-> Normal"),
+            Sep,
+            C(Cmd::SaveSettings, "&Save Settings"),
+        ],
+    ),
+    ("&Help", &[C(Cmd::About, "&About\tF1")]),
+];
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(Some(0)).collect()
+}
+
+/// Builds the menu bar. The caller attaches it with SetMenu (the window then owns it).
+pub fn build() -> Result<HMENU> {
+    // SAFETY: plain menu construction; strings are copied by the menu.
+    unsafe {
+        let bar = CreateMenu()?;
+        for (title, items) in MENUS {
+            let popup = CreatePopupMenu()?;
+            for item in *items {
+                match item {
+                    C(cmd, text) => {
+                        let t = wide(text);
+                        AppendMenuW(popup, MF_STRING, cmd.id() as usize, PCWSTR(t.as_ptr()))?;
+                    }
+                    Sep => AppendMenuW(popup, MF_SEPARATOR, 0, PCWSTR::null())?,
+                }
+            }
+            let t = wide(title);
+            AppendMenuW(bar, MF_POPUP, popup.0 as usize, PCWSTR(t.as_ptr()))?;
+        }
+        Ok(bar)
+    }
+}
+
+pub fn set_checked(menu: HMENU, cmd: Cmd, checked: bool) {
+    let flags = if checked { MF_CHECKED } else { MF_UNCHECKED };
+    // SAFETY: valid menu; by-command lookup also searches the popups.
+    unsafe {
+        CheckMenuItem(menu, cmd.id(), (MF_BYCOMMAND | flags).0);
+    }
+}
+
+// ----- dark bar painting (undocumented UAH messages) -----------------------------------
+
+#[repr(C)]
+struct UahMenu {
+    hmenu: HMENU,
+    hdc: HDC,
+    flags: u32,
+}
+
+#[repr(C)]
+struct UahMenuItem {
+    position: i32,
+    /// UAHMENUITEMMETRICS (a union of size arrays) and UAHMENUPOPUPMETRICS; unused here.
+    metrics: [u32; 8],
+    popup_metrics: [u32; 5],
+}
+
+#[repr(C)]
+struct UahDrawMenuItem {
+    dis: DRAWITEMSTRUCT,
+    um: UahMenu,
+    umi: UahMenuItem,
+}
+
+fn has(
+    state: windows::Win32::UI::Controls::ODS_FLAGS,
+    flag: windows::Win32::UI::Controls::ODS_FLAGS,
+) -> bool {
+    state.0 & flag.0 != 0
+}
+
+/// Menu bar rectangle in window coordinates.
+fn bar_rect(hwnd: HWND) -> Option<RECT> {
+    let mut mbi = MENUBARINFO {
+        cbSize: size_of::<MENUBARINFO>() as u32,
+        ..Default::default()
+    };
+    let mut rw = RECT::default();
+    // SAFETY: valid HWND and out pointers.
+    unsafe {
+        GetMenuBarInfo(hwnd, OBJID_MENU, 0, &mut mbi).ok()?;
+        GetWindowRect(hwnd, &mut rw).ok()?;
+        let mut rc = mbi.rcBar;
+        let _ = OffsetRect(&mut rc, -rw.left, -rw.top);
+        Some(rc)
+    }
+}
+
+/// Handles the UAH messages when the dark bar is wanted. Returns None to let Windows draw.
+pub fn handle_uah(hwnd: HWND, msg: u32, lparam: LPARAM, theme: &Theme) -> Option<isize> {
+    match msg {
+        WM_UAHDRAWMENU => {
+            // SAFETY: for this message lparam points to a UAHMENU valid during the call.
+            let um = unsafe { &*(lparam.0 as *const UahMenu) };
+            let rc = bar_rect(hwnd)?;
+            // SAFETY: um.hdc is the window DC Windows paints the bar with.
+            unsafe {
+                FillRect(um.hdc, &rc, theme.brushes.status_bg);
+            }
+            Some(1)
+        }
+        WM_UAHDRAWMENUITEM => {
+            // SAFETY: for this message lparam points to a UAHDRAWMENUITEM valid during the call.
+            let it = unsafe { &*(lparam.0 as *const UahDrawMenuItem) };
+            let mut buf = [0u16; 128];
+            let mut mii = MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_STRING,
+                dwTypeData: PWSTR(buf.as_mut_ptr()),
+                cch: (buf.len() - 1) as u32,
+                ..Default::default()
+            };
+            // SAFETY: valid menu handle from Windows; buf outlives the call.
+            unsafe {
+                GetMenuItemInfoW(it.um.hmenu, it.umi.position as u32, true, &mut mii).ok()?;
+            }
+            let len = (mii.cch as usize).min(buf.len() - 1);
+            let mut text: Vec<u16> = buf[..len].to_vec();
+            let state = it.dis.itemState;
+            let pal = &theme.palette;
+            let (bg, fg) = if has(state, ODS_SELECTED) {
+                (Some(theme.brushes.active_bg), pal.active_text)
+            } else if has(state, ODS_HOTLIGHT) {
+                (Some(theme.brushes.splitter), pal.text)
+            } else {
+                (None, pal.text)
+            };
+            let fg =
+                if has(state, ODS_INACTIVE) || has(state, ODS_GRAYED) || has(state, ODS_DISABLED) {
+                    pal.text_dim
+                } else {
+                    fg
+                };
+            let mut format = DT_CENTER | DT_SINGLELINE | DT_VCENTER;
+            if has(state, ODS_NOACCEL) {
+                format |= DT_HIDEPREFIX;
+            }
+            let mut rc = it.dis.rcItem;
+            // SAFETY: um.hdc is the DC Windows paints the item with; the font selected by
+            // Windows (the menu font) is kept.
+            unsafe {
+                FillRect(it.um.hdc, &rc, bg.unwrap_or(theme.brushes.status_bg));
+                SetBkMode(it.um.hdc, TRANSPARENT);
+                SetTextColor(it.um.hdc, fg);
+                DrawTextW(it.um.hdc, &mut text, &mut rc, format);
+            }
+            Some(1)
+        }
+        _ => None,
+    }
+}
+
+/// Paints over the light line Windows draws between the menu bar and the client area.
+/// Call after DefWindowProc for WM_NCPAINT and WM_NCACTIVATE.
+pub fn paint_bar_line(hwnd: HWND, theme: &Theme) {
+    let mut client = RECT::default();
+    let mut rw = RECT::default();
+    let mut origin = POINT::default();
+    // SAFETY: valid HWND and out pointers; the window DC is released below.
+    unsafe {
+        if GetClientRect(hwnd, &mut client).is_err() || GetWindowRect(hwnd, &mut rw).is_err() {
+            return;
+        }
+        let _ = ClientToScreen(hwnd, &mut origin);
+        let left = origin.x - rw.left;
+        let top = origin.y - rw.top;
+        let line = RECT {
+            left,
+            top: top - 1,
+            right: left + client.right,
+            bottom: top,
+        };
+        let hdc = GetWindowDC(Some(hwnd));
+        if hdc.is_invalid() {
+            return;
+        }
+        let old = SelectObject(hdc, HGDIOBJ(theme.brushes.status_bg.0));
+        FillRect(hdc, &line, theme.brushes.status_bg);
+        SelectObject(hdc, old);
+        ReleaseDC(Some(hwnd), hdc);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_roundtrip_and_unique() {
+        for (i, c) in ALL.iter().enumerate() {
+            assert_eq!(Cmd::from_id(*c as u16), Some(*c));
+            assert_eq!(*c as u16, 1000 + i as u16, "ALL must follow the enum order");
+        }
+        assert_eq!(Cmd::from_id(999), None);
+    }
+
+    #[test]
+    fn every_command_is_in_a_menu() {
+        for c in ALL {
+            let found = MENUS
+                .iter()
+                .flat_map(|(_, items)| items.iter())
+                .any(|it| matches!(it, C(x, _) if *x == c));
+            assert!(found, "{c:?} has no menu item");
+        }
+    }
+}

@@ -1,0 +1,246 @@
+//! Copy, move, delete, rename and new folder through `IFileOperation`.
+//!
+//! Each operation runs on its own STA thread, so the shell's progress, conflict and
+//! elevation dialogs never block our UI thread. The result comes back through a callback.
+
+use crate::ComApartment;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+use windows::Win32::UI::Shell::{
+    FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR,
+    FOF_WANTNUKEWARNING, FOFX_RECYCLEONDELETE, FileOperation, IFileOperation, IShellItem,
+    SHCreateItemFromParsingName,
+};
+use windows::core::PCWSTR;
+
+/// Paths are plain display paths (`C:\dir\file`), NUL-free UTF-16.
+#[derive(Debug, Clone)]
+pub enum FileOp {
+    /// Copies `sources` into the folder `dest`. With `new_name` (single source only) the
+    /// copy gets that name.
+    Copy {
+        sources: Vec<Vec<u16>>,
+        dest: Vec<u16>,
+        new_name: Option<Vec<u16>>,
+    },
+    /// Moves `sources` into the folder `dest`, optionally renaming a single source.
+    Move {
+        sources: Vec<Vec<u16>>,
+        dest: Vec<u16>,
+        new_name: Option<Vec<u16>>,
+    },
+    /// Deletes to the Recycle Bin (`recycle`) or permanently (the shell then confirms).
+    Delete {
+        sources: Vec<Vec<u16>>,
+        recycle: bool,
+    },
+    Rename {
+        source: Vec<u16>,
+        new_name: Vec<u16>,
+    },
+    NewFolder {
+        parent: Vec<u16>,
+        name: Vec<u16>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpOutcome {
+    Done,
+    /// The user cancelled at least part of the operation in a shell dialog.
+    Aborted,
+    /// HRESULT of the failure.
+    Failed(i32),
+}
+
+/// Runs `op` on a new STA thread. `owner` (an HWND as isize) parents the shell dialogs.
+/// `done` is called on that thread when the operation has finished.
+pub fn spawn<F>(op: FileOp, owner: isize, done: F)
+where
+    F: FnOnce(OpOutcome) + Send + 'static,
+{
+    let spawned = std::thread::Builder::new()
+        .name("sc-fileop".into())
+        .spawn(move || {
+            let outcome = match ComApartment::init_sta() {
+                Ok(_com) => match perform(&op, HWND(owner as _)) {
+                    Ok(true) => OpOutcome::Aborted,
+                    Ok(false) => OpOutcome::Done,
+                    Err(e) => OpOutcome::Failed(e.code().0),
+                },
+                Err(e) => OpOutcome::Failed(e.code().0),
+            };
+            done(outcome);
+        });
+    if let Err(e) = spawned {
+        eprintln!("failed to spawn file operation thread: {e}");
+    }
+}
+
+fn nul(s: &[u16]) -> Vec<u16> {
+    s.iter().copied().chain(Some(0)).collect()
+}
+
+fn item(path: &[u16]) -> windows::core::Result<IShellItem> {
+    let p = nul(path);
+    // SAFETY: p is NUL-terminated and outlives the call.
+    unsafe { SHCreateItemFromParsingName(PCWSTR(p.as_ptr()), None) }
+}
+
+/// Returns Ok(true) if any part was aborted by the user.
+fn perform(op: &FileOp, owner: HWND) -> windows::core::Result<bool> {
+    // SAFETY: COM is initialized on this thread (STA); FileOperation is a system CLSID.
+    let fo: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) }?;
+    let flags = match op {
+        FileOp::Delete { recycle: true, .. } => {
+            // We confirmed in our own UI already; warn if an item cannot be recycled.
+            FOF_ALLOWUNDO.0 | FOFX_RECYCLEONDELETE.0 | FOF_NOCONFIRMATION.0 | FOF_WANTNUKEWARNING.0
+        }
+        // No undo flag: permanent. The shell shows its own confirmation.
+        FileOp::Delete { recycle: false, .. } => 0,
+        _ => FOF_ALLOWUNDO.0 | FOF_NOCONFIRMMKDIR.0,
+    };
+    // SAFETY: all calls below are plain COM method calls on a live interface; string
+    // arguments are NUL-terminated buffers that outlive each call.
+    unsafe {
+        fo.SetOperationFlags(FILEOPERATION_FLAGS(flags))?;
+        if !owner.is_invalid() {
+            fo.SetOwnerWindow(owner)?;
+        }
+        match op {
+            FileOp::Copy {
+                sources,
+                dest,
+                new_name,
+            }
+            | FileOp::Move {
+                sources,
+                dest,
+                new_name,
+            } => {
+                let dest = item(dest)?;
+                let name = new_name.as_deref().map(nul);
+                let name_ptr = name.as_ref().map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr()));
+                let is_copy = matches!(op, FileOp::Copy { .. });
+                for s in sources {
+                    let src = item(s)?;
+                    if is_copy {
+                        fo.CopyItem(&src, &dest, name_ptr, None)?;
+                    } else {
+                        fo.MoveItem(&src, &dest, name_ptr, None)?;
+                    }
+                }
+            }
+            FileOp::Delete { sources, .. } => {
+                for s in sources {
+                    fo.DeleteItem(&item(s)?, None)?;
+                }
+            }
+            FileOp::Rename { source, new_name } => {
+                let name = nul(new_name);
+                fo.RenameItem(&item(source)?, PCWSTR(name.as_ptr()), None)?;
+            }
+            FileOp::NewFolder { parent, name } => {
+                let name = nul(name);
+                fo.NewItem(
+                    &item(parent)?,
+                    FILE_ATTRIBUTE_DIRECTORY.0,
+                    PCWSTR(name.as_ptr()),
+                    PCWSTR::null(),
+                    None,
+                )?;
+            }
+        }
+        // PerformOperations reports a user cancel as an error code too.
+        if let Err(e) = fo.PerformOperations() {
+            if fo
+                .GetAnyOperationsAborted()
+                .map(|b| b.as_bool())
+                .unwrap_or(false)
+            {
+                return Ok(true);
+            }
+            return Err(e);
+        }
+        Ok(fo
+            .GetAnyOperationsAborted()
+            .map(|b| b.as_bool())
+            .unwrap_or(false))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    fn w(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    fn run(op: FileOp) -> OpOutcome {
+        let (tx, rx) = channel();
+        spawn(op, 0, move |o| {
+            let _ = tx.send(o);
+        });
+        rx.recv_timeout(Duration::from_secs(60))
+            .expect("operation finished")
+    }
+
+    /// Copy, rename, move and new folder in a private temp folder. Delete is not tested
+    /// here: recycling would litter the user's Recycle Bin and permanent delete shows a
+    /// confirmation dialog.
+    #[test]
+    fn operations_in_temp_dir() {
+        let base = std::env::temp_dir().join(format!("sc-fileop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("src")).unwrap();
+        std::fs::create_dir_all(base.join("dst")).unwrap();
+        std::fs::write(base.join("src").join("a.txt"), b"hello").unwrap();
+        let p = |rel: &str| w(&base.join(rel).to_string_lossy());
+
+        let r = run(FileOp::Copy {
+            sources: vec![p(r"src\a.txt")],
+            dest: p("dst"),
+            new_name: None,
+        });
+        assert_eq!(r, OpOutcome::Done);
+        assert!(base.join(r"dst\a.txt").exists());
+
+        let r = run(FileOp::Rename {
+            source: p(r"dst\a.txt"),
+            new_name: w("b.txt"),
+        });
+        assert_eq!(r, OpOutcome::Done);
+        assert!(base.join(r"dst\b.txt").exists());
+
+        let r = run(FileOp::Move {
+            sources: vec![p(r"dst\b.txt")],
+            dest: p("src"),
+            new_name: Some(w("c.txt")),
+        });
+        assert_eq!(r, OpOutcome::Done);
+        assert!(base.join(r"src\c.txt").exists());
+        assert!(!base.join(r"dst\b.txt").exists());
+
+        let r = run(FileOp::NewFolder {
+            parent: p("dst"),
+            name: w("New folder"),
+        });
+        assert_eq!(r, OpOutcome::Done);
+        assert!(base.join(r"dst\New folder").is_dir());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn missing_source_fails() {
+        let r = run(FileOp::Rename {
+            source: w(r"C:\definitely\not\here\sc-x.txt"),
+            new_name: w("y.txt"),
+        });
+        assert!(matches!(r, OpOutcome::Failed(_)), "{r:?}");
+    }
+}

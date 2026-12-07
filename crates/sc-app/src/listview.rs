@@ -1,0 +1,281 @@
+//! Thin helpers around a virtual (LVS_OWNERDATA) report-mode ListView.
+//!
+//! The control never stores items: it asks for text through LVN_GETDISPINFOW, and the
+//! native "selected" item is used only as the cursor. Marks live in the panel model and
+//! are shown through custom draw.
+
+use crate::darkmode::DarkMode;
+use crate::theme::Theme;
+use crate::util::scale;
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Gdi::InvalidateRect;
+use windows::Win32::UI::Controls::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{PCWSTR, PWSTR, Result, w};
+
+pub const COL_NAME: usize = 0;
+pub const COL_EXT: usize = 1;
+pub const COL_SIZE: usize = 2;
+pub const COL_DATE: usize = 3;
+pub const COL_ATTR: usize = 4;
+
+/// Column title, fixed width at 96 DPI (0 = takes the remaining width), right-aligned.
+pub type Column = (&'static str, i32, bool);
+
+/// Panel columns. The Name column takes the remaining width.
+pub const COLUMNS: [Column; 5] = [
+    ("Name", 0, false),
+    ("Ext", 56, false),
+    ("Size", 96, true),
+    ("Date", 128, false),
+    ("Attr", 48, false),
+];
+const NAME_MIN_WIDTH: i32 = 80;
+
+fn send(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize {
+    // SAFETY: callers pass messages whose wparam/lparam are plain values or pointers to
+    // locals that outlive this synchronous call.
+    unsafe { SendMessageW(hwnd, msg, Some(WPARAM(wparam)), Some(LPARAM(lparam))).0 }
+}
+
+pub fn create(parent: HWND, id: usize, hinstance: HINSTANCE, theme: &Theme) -> Result<HWND> {
+    create_with(parent, id, hinstance, theme, &COLUMNS)
+}
+
+pub fn create_with(
+    parent: HWND,
+    id: usize,
+    hinstance: HINSTANCE,
+    theme: &Theme,
+    columns: &[Column],
+) -> Result<HWND> {
+    let style = WS_CHILD
+        | WS_VISIBLE
+        | WS_TABSTOP
+        | WS_CLIPSIBLINGS
+        | WINDOW_STYLE(
+            LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS,
+        );
+    // SAFETY: parent is a valid window of this thread; the class is registered by
+    // InitCommonControlsEx. The control id is passed through the HMENU parameter.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            WC_LISTVIEWW,
+            PCWSTR::null(),
+            style,
+            0,
+            0,
+            0,
+            0,
+            Some(parent),
+            Some(HMENU(id as _)),
+            Some(hinstance),
+            None,
+        )
+    }?;
+    let ex = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
+    send(hwnd, LVM_SETEXTENDEDLISTVIEWSTYLE, ex as usize, ex as isize);
+    // Hide the dotted focus rectangle; the cursor row is already highlighted.
+    send(
+        hwnd,
+        WM_CHANGEUISTATE,
+        ((UISF_HIDEFOCUS << 16) | UIS_SET) as usize,
+        0,
+    );
+    // Colors before the first paint: no white flash in dark mode.
+    set_colors(hwnd, theme);
+    insert_columns(hwnd, theme.dpi, columns);
+    Ok(hwnd)
+}
+
+fn insert_columns(hwnd: HWND, dpi: u32, columns: &[Column]) {
+    for (i, (title, width, right)) in columns.iter().enumerate() {
+        let mut text: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+        let col = LVCOLUMNW {
+            mask: LVCF_TEXT | LVCF_WIDTH | LVCF_FMT | LVCF_SUBITEM,
+            fmt: if *right { LVCFMT_RIGHT } else { LVCFMT_LEFT },
+            cx: scale(if *width == 0 { NAME_MIN_WIDTH } else { *width }, dpi),
+            pszText: PWSTR(text.as_mut_ptr()),
+            iSubItem: i as i32,
+            ..Default::default()
+        };
+        send(hwnd, LVM_INSERTCOLUMNW, i, &col as *const _ as isize);
+    }
+}
+
+/// Fixed columns follow the DPI; Name fills what is left of the client width.
+pub fn fit_columns(hwnd: HWND, dpi: u32) {
+    fit_columns_with(hwnd, dpi, &COLUMNS);
+}
+
+/// Fixed columns follow the DPI; the column with width 0 fills the rest.
+pub fn fit_columns_with(hwnd: HWND, dpi: u32, columns: &[Column]) {
+    let mut rc = Default::default();
+    // SAFETY: valid HWND and out RECT.
+    if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() {
+        return;
+    }
+    let mut fixed = 0;
+    let mut fill = None;
+    for (i, (_, width, _)) in columns.iter().enumerate() {
+        if *width == 0 {
+            fill = Some(i);
+            continue;
+        }
+        let w = scale(*width, dpi);
+        fixed += w;
+        send(hwnd, LVM_SETCOLUMNWIDTH, i, w as isize);
+    }
+    if let Some(i) = fill {
+        let w = (rc.right - rc.left - fixed).max(scale(NAME_MIN_WIDTH, dpi));
+        send(hwnd, LVM_SETCOLUMNWIDTH, i, w as isize);
+    }
+}
+
+pub fn header(hwnd: HWND) -> HWND {
+    HWND(send(hwnd, LVM_GETHEADER, 0, 0) as _)
+}
+
+fn set_colors(hwnd: HWND, theme: &Theme) {
+    let p = &theme.palette;
+    send(hwnd, LVM_SETBKCOLOR, 0, p.list_bg.0 as isize);
+    send(hwnd, LVM_SETTEXTBKCOLOR, 0, p.list_bg.0 as isize);
+    send(hwnd, LVM_SETTEXTCOLOR, 0, p.list_text.0 as isize);
+}
+
+/// Applies colors, visual theme (dark scrollbars and header where available) and font.
+pub fn apply_theme(hwnd: HWND, theme: &Theme, dark: &DarkMode) {
+    set_colors(hwnd, theme);
+    let hdr = header(hwnd);
+    let use_dark = theme.is_dark && dark.undoc_active();
+    dark.allow_dark_for_window(hwnd, use_dark);
+    dark.allow_dark_for_window(hdr, use_dark);
+    // SAFETY: valid HWNDs; theme names are static strings. Failures leave the default
+    // (light) theme, which is the documented fallback.
+    unsafe {
+        if use_dark {
+            let _ = SetWindowTheme(hwnd, w!("DarkMode_Explorer"), PCWSTR::null());
+            let _ = SetWindowTheme(hdr, w!("DarkMode_ItemsView"), PCWSTR::null());
+        } else {
+            let _ = SetWindowTheme(hwnd, w!("Explorer"), PCWSTR::null());
+            let _ = SetWindowTheme(hdr, PCWSTR::null(), PCWSTR::null());
+        }
+    }
+    send(hwnd, WM_SETFONT, theme.font.0 as usize, 1);
+    // SAFETY: valid HWNDs.
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, true);
+        let _ = InvalidateRect(Some(hdr), None, true);
+    }
+}
+
+pub fn set_image_list(hwnd: HWND, himl: HIMAGELIST) {
+    send(hwnd, LVM_SETIMAGELIST, LVSIL_SMALL as usize, himl.0);
+}
+
+/// Sets the virtual item count. `keep_scroll` keeps the scroll position (used while a
+/// listing streams in); otherwise the list scrolls back to the top.
+pub fn set_count(hwnd: HWND, count: usize, keep_scroll: bool) {
+    let flags = if keep_scroll {
+        LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL
+    } else {
+        0
+    };
+    send(hwnd, LVM_SETITEMCOUNT, count, flags as isize);
+    invalidate(hwnd);
+}
+
+pub fn invalidate(hwnd: HWND) {
+    // SAFETY: valid HWND. No erase: the double-buffered list paints every pixel.
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+pub fn redraw_row(hwnd: HWND, row: usize) {
+    send(hwnd, LVM_REDRAWITEMS, row, row as isize);
+}
+
+pub fn cursor(hwnd: HWND) -> Option<usize> {
+    let r = send(hwnd, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize);
+    (r >= 0).then_some(r as usize)
+}
+
+/// Moves the cursor (focused + selected item) to `row` and scrolls it into view.
+pub fn set_cursor(hwnd: HWND, row: usize) {
+    let state = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_FOCUSED.0 | LVIS_SELECTED.0);
+    let item = LVITEMW {
+        stateMask: state,
+        state,
+        ..Default::default()
+    };
+    send(hwnd, LVM_SETITEMSTATE, row, &item as *const _ as isize);
+    send(hwnd, LVM_ENSUREVISIBLE, row, 0);
+}
+
+/// Shows the sort arrow on `column` (and clears it elsewhere).
+pub fn set_sort_arrow(hwnd: HWND, column: usize, descending: bool) {
+    let hdr = header(hwnd);
+    let count = send(hdr, HDM_GETITEMCOUNT, 0, 0).max(0) as usize;
+    for i in 0..count {
+        let mut item = HDITEMW {
+            mask: HDI_FORMAT,
+            ..Default::default()
+        };
+        send(hdr, HDM_GETITEMW, i, &mut item as *mut _ as isize);
+        let mut fmt = item.fmt.0 & !(HDF_SORTUP.0 | HDF_SORTDOWN.0);
+        if i == column {
+            fmt |= if descending {
+                HDF_SORTDOWN.0
+            } else {
+                HDF_SORTUP.0
+            };
+        }
+        item.fmt = HEADER_CONTROL_FORMAT_FLAGS(fmt);
+        send(hdr, HDM_SETITEMW, i, &item as *const _ as isize);
+    }
+}
+
+/// Screen point at the left-bottom area of `row` (used to open a context menu from the
+/// keyboard). Falls back to the list's top-left corner.
+pub fn row_screen_point(hwnd: HWND, row: usize) -> windows::Win32::Foundation::POINT {
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    // LVM_GETITEMRECT: rect.left carries the portion code on input (LVIR_BOUNDS = 0).
+    let mut rc = RECT::default();
+    let ok = send(hwnd, LVM_GETITEMRECT, row, &mut rc as *mut _ as isize) != 0;
+    let mut pt = if ok {
+        POINT {
+            x: rc.left + (rc.bottom - rc.top),
+            y: rc.bottom,
+        }
+    } else {
+        POINT::default()
+    };
+    // SAFETY: valid HWND and out point.
+    unsafe {
+        let _ = ClientToScreen(hwnd, &mut pt);
+    }
+    pt
+}
+
+pub fn top_index(hwnd: HWND) -> usize {
+    send(hwnd, LVM_GETTOPINDEX, 0, 0).max(0) as usize
+}
+
+/// Scrolls so that `top` becomes the first visible row (as far as possible).
+pub fn scroll_to_top(hwnd: HWND, top: usize) {
+    use windows::Win32::Foundation::RECT;
+    let current = top_index(hwnd);
+    if current == top {
+        return;
+    }
+    let mut rc = RECT::default();
+    if send(hwnd, LVM_GETITEMRECT, current, &mut rc as *mut _ as isize) == 0 {
+        return;
+    }
+    let row_h = (rc.bottom - rc.top).max(1) as isize;
+    let dy = (top as isize - current as isize) * row_h;
+    send(hwnd, LVM_SCROLL, 0, dy);
+}
