@@ -86,6 +86,20 @@ The UI smoke tests in `scripts\` start a build from `target\m4\release`
 (`cargo build --release --target-dir target\m4`) and drive it with window messages. They work
 only in `%TEMP%`, and they back up and restore the INI file.
 
+## Releases
+
+Every push to `main` (normally a merged pull request) runs the
+[Build and release](.github/workflows/release.yml) workflow: clippy, tests, a static-CRT release
+build, then a new tag and a GitHub Release with `StasevCommander-vX.Y.Z-windows-x64.zip`
+(exe, README, LICENSE) and its SHA-256 checksum. Download builds from the
+[Releases](../../releases) page.
+
+The version is bumped automatically: the patch number of the latest `vX.Y.Z` tag plus one.
+To bump the minor or major version, raise `version` in `[workspace.package]` of the root
+`Cargo.toml` in a pull request; a higher Cargo.toml version wins. Nothing is committed back
+to the branch, so the version in the repository is the floor, and the tags are the record.
+Pull requests get the same checks and build, with the exe attached to the run as an artifact.
+
 ## Keyboard shortcuts
 
 | Key | Action |
@@ -140,6 +154,7 @@ crates/
 resources/    Application manifest (Common Controls v6, Per-Monitor V2 DPI, long paths)
               and resource script
 scripts/      Check and UI smoke test scripts (PowerShell)
+.github/      CI and release workflow
 docs/         Implementation plan and design decisions (PLAN.md), measurements (metrics.md)
 ```
 
