@@ -20,6 +20,10 @@ use windows::core::PCWSTR;
 pub const E_ABORTED: i32 = 0x8007_04D3u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_PRIVILEGE_NOT_HELD)`: no right to create a symbolic link.
 const E_PRIVILEGE_NOT_HELD: i32 = 0x8007_0522u32 as i32;
+/// `HRESULT_FROM_WIN32(ERROR_FILE_EXISTS)`: the target exists (FAIL_IF_EXISTS).
+const E_FILE_EXISTS: i32 = 0x8007_0050u32 as i32;
+/// `HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)`: the target exists.
+const E_ALREADY_EXISTS: i32 = 0x8007_00B7u32 as i32;
 
 /// Files this large are copied without the system cache.
 const NO_BUFFERING_FROM: u64 = 256 << 20;
@@ -72,9 +76,10 @@ impl Control {
 /// Progress of one lane, read by the job on a timer.
 #[derive(Debug, Default)]
 pub struct Counters {
-    /// Bytes copied by this lane over all its files.
+    /// Bytes copied by this lane over all its files. A file that fails or is cancelled
+    /// counts nothing: its bytes are taken back out when `copy_file` returns `Err`.
     pub bytes_done: AtomicU64,
-    /// Bytes copied of the current file.
+    /// Bytes copied of the current file; reset to 0 when `copy_file` returns `Err`.
     pub file_done: AtomicU64,
     /// Size of the current file.
     pub file_total: AtomicU64,
@@ -89,7 +94,8 @@ struct Context<'a> {
 /// `link` marks a file symbolic link, copied as a link when the privilege allows it.
 ///
 /// Returns the failure HRESULT; a cancel gives [`E_ABORTED`]. A failed or cancelled copy
-/// leaves no target behind.
+/// leaves no target behind and adds nothing to `counters.bytes_done`; a target that was
+/// already there (or that CopyFile2 reports as existing) is never deleted.
 pub fn copy_file(
     src: &WPath,
     dst: &WPath,
@@ -113,14 +119,29 @@ pub fn copy_file(
     if res == Err(E_PRIVILEGE_NOT_HELD) && link && !dst_existed {
         // No right to create a link: copy the data it points to instead.
         cleanup(&dst_w);
-        let credited = counters.file_done.swap(0, Ordering::Relaxed);
-        counters.bytes_done.fetch_sub(credited, Ordering::Relaxed);
+        uncount(counters);
         res = run(&src_w, &dst_w, flags & !COPY_FILE_COPY_SYMLINK, &ctx);
     }
-    if res.is_err() && !dst_existed {
-        cleanup(&dst_w);
+    if let Err(hr) = res {
+        uncount(counters);
+        if should_clean_up(hr, dst_existed) {
+            cleanup(&dst_w);
+        }
     }
     res
+}
+
+/// Takes the bytes credited for the current file back out of the lane's total.
+fn uncount(counters: &Counters) {
+    let credited = counters.file_done.swap(0, Ordering::Relaxed);
+    counters.bytes_done.fetch_sub(credited, Ordering::Relaxed);
+}
+
+/// Whether a failed copy may have left a partial target of ours. Not when the target
+/// was there before the call, nor when CopyFile2 says it exists: then CopyFile2 did not
+/// create it (someone else may have, after our check), and it must not be deleted.
+fn should_clean_up(hr: i32, dst_existed: bool) -> bool {
+    !dst_existed && hr != E_FILE_EXISTS && hr != E_ALREADY_EXISTS
 }
 
 fn run(
@@ -258,6 +279,8 @@ mod tests {
     }
 
     const BIG: usize = 300 << 20;
+    /// Just over one chunk.
+    const SMALL: usize = 8 << 20;
 
     #[test]
     fn copies_data_attrs_and_times() {
@@ -346,21 +369,37 @@ mod tests {
     #[test]
     fn cancel_leaves_no_target() {
         let t = Tmp::new("cancel");
-        let src = t.data_file("src.bin", BIG);
+        let src = t.data_file("src.bin", SMALL);
         let dst = t.path("dst.bin");
         let (ctl, counters) = (Control::default(), Counters::default());
         // Set up front, so the first finished chunk sees it: the target is part-written
-        // when the copy is cancelled, whatever the disk speed.
+        // when the copy is cancelled, whatever the disk speed. Cancel is only checked
+        // there, so `Err(ABORTED)` itself shows that a chunk was copied.
         ctl.cancel();
 
-        let res = copy_file(&wp(&src), &wp(&dst), BIG as u64, false, &ctl, &counters);
+        let res = copy_file(&wp(&src), &wp(&dst), SMALL as u64, false, &ctl, &counters);
 
         assert_eq!(res, Err(ABORTED));
-        assert!(
-            counters.bytes_done.load(Ordering::Relaxed) > 0,
-            "no chunk was copied"
-        );
         assert!(!dst.exists(), "partial target left behind");
+        assert_eq!(
+            counters.bytes_done.load(Ordering::Relaxed),
+            0,
+            "cancelled bytes counted"
+        );
+        assert_eq!(counters.file_done.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn existing_target_is_never_cleaned_up() {
+        let other = 0x8007_0005u32 as i32; // E_ACCESSDENIED
+        assert!(should_clean_up(ABORTED, false));
+        assert!(should_clean_up(other, false));
+        // CopyFile2 did not create it: someone else may have, after our check.
+        assert!(!should_clean_up(FILE_EXISTS, false));
+        assert!(!should_clean_up(0x8007_00B7u32 as i32, false));
+        // It was there before the call.
+        assert!(!should_clean_up(ABORTED, true));
+        assert!(!should_clean_up(other, true));
     }
 
     #[test]
@@ -388,6 +427,12 @@ mod tests {
         });
 
         assert!(!dst.exists(), "partial target left behind");
+        assert_eq!(
+            counters.bytes_done.load(Ordering::Relaxed),
+            0,
+            "cancelled bytes counted"
+        );
+        assert_eq!(counters.file_done.load(Ordering::Relaxed), 0);
     }
 
     #[test]
