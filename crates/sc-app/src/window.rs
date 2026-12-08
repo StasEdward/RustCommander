@@ -4244,11 +4244,10 @@ impl MainWindow {
         if (col != COL_NAME && col != COL_EXT) || listview::cursor(list) != Some(row) {
             return None;
         }
-        matches!(
-            self.panels[idx].try_st()?.model.row(row),
-            Some(Row::Entry(..))
-        )
-        .then_some(row)
+        let st = self.panels[idx].try_st()?;
+        // Inside an archive nothing can be renamed: the click just stays a click (no
+        // "read-only" message for something the user did not ask for).
+        (st.archive.is_none() && matches!(st.model.row(row), Some(Row::Entry(..)))).then_some(row)
     }
 
     /// Starts the rename only after the double-click time, so a double click still opens.
