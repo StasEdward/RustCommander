@@ -119,7 +119,7 @@ pub enum ErrorAnswer {
     Skip,
     SkipAll,
     Cancel,
-    /// Ends the job; the top-level items not started yet go to `Summary::windows_copy`.
+    /// Ends the job; every top-level item with work left goes to `Summary::windows_copy`.
     UseWindowsCopy,
 }
 
@@ -425,15 +425,16 @@ struct Job<'a> {
     dir_parent: Vec<Option<usize>>,
     dir_created: Vec<AtomicBool>,
     dir_skipped: Vec<AtomicBool>,
-    /// Per top-level item: something of it was written to the target.
-    started: Vec<AtomicBool>,
+    /// Per top-level item: its planned folders and files not processed yet. Processed
+    /// means created or merged, copied, or skipped (by an answer or the mode).
+    remaining: Vec<AtomicU64>,
     queues: Mutex<Queues>,
     /// Held by the lane whose question is on screen.
     question: Mutex<()>,
     mode: Mutex<OverwriteMode>,
     skip_all_errors: AtomicBool,
-    /// Set by "Use Windows copy": the top-level item whose error led to it, if any.
-    windows_copy: Mutex<Option<Option<usize>>>,
+    /// Set by "Use Windows copy".
+    hand_over: AtomicBool,
     totals: Mutex<Totals>,
 }
 
@@ -478,6 +479,11 @@ impl<'a> Job<'a> {
             })
             .collect();
         let flags = |n: usize| (0..n).map(|_| AtomicBool::new(false)).collect::<Vec<_>>();
+        let remaining: Vec<AtomicU64> =
+            (0..spec.sources.len()).map(|_| AtomicU64::new(0)).collect();
+        for k in dir_top.iter().chain(&file_top).flatten() {
+            remaining[*k].fetch_add(1, Ordering::Relaxed);
+        }
         Job {
             id,
             spec,
@@ -490,12 +496,12 @@ impl<'a> Job<'a> {
             dir_parent,
             dir_created: flags(plan.dirs.len()),
             dir_skipped: flags(plan.dirs.len()),
-            started: flags(spec.sources.len()),
+            remaining,
             queues: Mutex::new(Queues::default()),
             question: Mutex::new(()),
             mode: Mutex::new(spec.mode),
             skip_all_errors: AtomicBool::new(false),
-            windows_copy: Mutex::new(None),
+            hand_over: AtomicBool::new(false),
             totals: Mutex::new(Totals::default()),
         }
     }
@@ -504,9 +510,10 @@ impl<'a> Job<'a> {
         &self.sh.ctl
     }
 
-    fn mark_started(&self, top: Option<usize>) {
+    /// One planned folder or file of a top-level item is processed.
+    fn processed(&self, top: Option<usize>) {
         if let Some(k) = top {
-            self.started[k].store(true, Ordering::Relaxed);
+            self.remaining[k].fetch_sub(1, Ordering::Relaxed);
         }
     }
 
@@ -525,7 +532,7 @@ impl<'a> Job<'a> {
             let Err((path, hr)) = create_dir_all(root) else {
                 return true;
             };
-            match self.on_error(&path, hr, hr == E_ACCESSDENIED, None) {
+            match self.on_error(&path, hr, hr == E_ACCESSDENIED) {
                 Choice::Retry => continue,
                 // Nothing can be copied without the target folder.
                 Choice::Skip | Choice::SkipSilently | Choice::Stop => {
@@ -545,6 +552,7 @@ impl<'a> Job<'a> {
             }
             if self.dir_parent[i].is_some_and(|p| self.dir_skipped[p].load(Ordering::Relaxed)) {
                 self.dir_skipped[i].store(true, Ordering::Relaxed);
+                self.processed(self.dir_top[i]);
                 continue;
             }
             loop {
@@ -553,12 +561,12 @@ impl<'a> Job<'a> {
                         if created {
                             set_attrs(&d.target, d.attrs & SETTABLE_ATTRS);
                             self.dir_created[i].store(true, Ordering::Relaxed);
-                            self.mark_started(self.dir_top[i]);
                         }
+                        self.processed(self.dir_top[i]);
                         break;
                     }
                     Err(hr) => {
-                        match self.on_error(&d.target, hr, hr == E_ACCESSDENIED, self.dir_top[i]) {
+                        match self.on_error(&d.target, hr, hr == E_ACCESSDENIED) {
                             Choice::Retry => continue,
                             Choice::Skip => lock(&self.totals).skipped.push(d.source.clone()),
                             Choice::SkipSilently => {
@@ -567,6 +575,7 @@ impl<'a> Job<'a> {
                             Choice::Stop => return,
                         }
                         self.dir_skipped[i].store(true, Ordering::Relaxed);
+                        self.processed(self.dir_top[i]);
                         break;
                     }
                 }
@@ -646,6 +655,7 @@ impl<'a> Job<'a> {
             .is_some_and(|d| self.dir_skipped[d].load(Ordering::Relaxed))
         {
             self.pass(f.size);
+            self.processed(self.file_top[i]);
             return;
         }
         *lock(&lane.current) = Some((f.source.clone(), f.target.clone()));
@@ -653,19 +663,22 @@ impl<'a> Job<'a> {
         lane.counters.file_total.store(f.size, Ordering::Relaxed);
         lane.busy.store(true, Ordering::Relaxed);
         self.sh.last_lane.store(index, Ordering::Relaxed);
-        match self.copy_one(f, self.file_top[i], lane) {
+        match self.copy_one(f, lane) {
             Outcome::Copied => {
                 lock(&self.totals).files_copied += 1;
-                self.mark_started(self.file_top[i]);
                 self.sh.files_done.fetch_add(1, Ordering::Relaxed);
+                self.processed(self.file_top[i]);
             }
-            Outcome::NotCopied => self.pass(f.size),
+            Outcome::NotCopied => {
+                self.pass(f.size);
+                self.processed(self.file_top[i]);
+            }
             Outcome::Stopped => {}
         }
         lane.busy.store(false, Ordering::Relaxed);
     }
 
-    fn copy_one(&self, f: &PlanFile, top: Option<usize>, lane: &Lane) -> Outcome {
+    fn copy_one(&self, f: &PlanFile, lane: &Lane) -> Outcome {
         // A target that appears between our look and the copy sends us back to decide
         // again; a few rounds at most, then it is reported as an error.
         let mut exists_rounds = 0;
@@ -702,7 +715,7 @@ impl<'a> Job<'a> {
                 exists_rounds += 1;
                 continue;
             }
-            match self.on_error(&fail.path, fail.hr, fail.target_denied, top) {
+            match self.on_error(&fail.path, fail.hr, fail.target_denied) {
                 Choice::Retry => continue,
                 Choice::Skip => {
                     lock(&self.totals).skipped.push(f.source.clone());
@@ -823,7 +836,7 @@ impl<'a> Job<'a> {
     }
 
     /// Asks the user about an error, unless "Skip all" or a cancel already decided.
-    fn on_error(&self, path: &WPath, hr: i32, needs_admin: bool, top: Option<usize>) -> Choice {
+    fn on_error(&self, path: &WPath, hr: i32, needs_admin: bool) -> Choice {
         let settled = || {
             if self.ctl().is_cancelled() {
                 Some(Choice::Stop)
@@ -864,7 +877,7 @@ impl<'a> Job<'a> {
             }
             ErrorAnswer::UseWindowsCopy => {
                 if windows_copy_allowed {
-                    *lock(&self.windows_copy) = Some(top);
+                    self.hand_over.store(true, Ordering::Relaxed);
                 }
                 self.ctl().cancel();
                 Choice::Stop
@@ -915,14 +928,16 @@ impl<'a> Job<'a> {
         summary.files_copied = totals.files_copied;
         summary.skipped = totals.skipped;
         summary.failed = totals.failed;
-        if let Some(failing) = *lock(&self.windows_copy) {
+        if self.hand_over.load(Ordering::Relaxed) {
+            // Every item with work left goes, partly copied ones included: Explorer asks
+            // its own questions about the files already there.
             summary.windows_copy = self
                 .spec
                 .sources
                 .iter()
-                .enumerate()
-                .filter(|&(k, _)| !self.started[k].load(Ordering::Relaxed) || Some(k) == failing)
-                .map(|(_, s)| s.clone())
+                .zip(&self.remaining)
+                .filter(|(_, left)| left.load(Ordering::Relaxed) > 0)
+                .map(|(s, _)| s.clone())
                 .collect();
         }
         summary.state = if self.ctl().is_cancelled() {
@@ -1707,6 +1722,81 @@ mod tests {
             vec![t.w("src\\a.txt"), t.w("src\\b.txt")]
         );
         assert_eq!(out.summary.files_copied, 0);
+    }
+
+    #[test]
+    fn windows_copy_hands_over_untouched_folders() {
+        let t = Tmp::new("handover");
+        // More files in A than lanes: every lane fails on an A file and waits its turn to
+        // ask, so no lane reaches B before the answer.
+        for i in 0..20 {
+            t.file(&format!("src\\A\\a{i:02}.txt"), b"a");
+        }
+        for i in 0..5 {
+            t.file(&format!("src\\B\\b{i}.txt"), b"b");
+        }
+        let denied = t.dir("dst\\A");
+        let Some(_deny) = DenyCreate::new(&denied) else {
+            eprintln!("skipped: icacls could not set a deny entry here");
+            return;
+        };
+
+        let out = run(
+            spec(
+                vec![t.w("src\\A"), t.w("src\\B")],
+                t.w("dst"),
+                OverwriteMode::Ask,
+            ),
+            |h, ev| {
+                if let JobEvent::Error(_) = ev {
+                    h.answer_error(ErrorAnswer::UseWindowsCopy);
+                }
+            },
+        );
+
+        assert_eq!(out.errors.len(), 1, "{:?}", out.errors);
+        assert!(out.errors[0].needs_admin && out.errors[0].windows_copy_allowed);
+        assert_eq!(out.summary.state, JobState::Cancelled);
+        assert_eq!(out.summary.files_copied, 0);
+        // B's folder was created up front, yet none of its files were copied: it goes too.
+        assert_eq!(out.summary.windows_copy, vec![t.w("src\\A"), t.w("src\\B")]);
+    }
+
+    #[test]
+    fn windows_copy_includes_partly_copied_item() {
+        let t = Tmp::new("partly");
+        t.file("src\\d.txt", b"d");
+        t.file("src\\C\\x.txt", b"x");
+        t.file("src\\C\\sub\\y.txt", b"y");
+        let denied = t.dir("dst\\C\\sub");
+        let Some(_deny) = DenyCreate::new(&denied) else {
+            eprintln!("skipped: icacls could not set a deny entry here");
+            return;
+        };
+
+        // d.txt and x.txt come before y.txt in the plan, so even a single lane copies
+        // them before it fails on y.txt; the answer waits until both are done.
+        let out = run(
+            spec(
+                vec![t.w("src\\d.txt"), t.w("src\\C")],
+                t.w("dst"),
+                OverwriteMode::Ask,
+            ),
+            |h, ev| {
+                if let JobEvent::Error(_) = ev {
+                    wait_until("d.txt and x.txt copied", || h.progress().files_done >= 2);
+                    h.answer_error(ErrorAnswer::UseWindowsCopy);
+                }
+            },
+        );
+
+        assert_eq!(out.errors.len(), 1, "{:?}", out.errors);
+        assert!(out.errors[0].needs_admin);
+        assert_eq!(out.summary.state, JobState::Cancelled);
+        assert_eq!(out.summary.files_copied, 2);
+        assert_eq!(std::fs::read(t.path("dst\\C\\x.txt")).unwrap(), b"x");
+        // d.txt is finished and stays; C was partly copied and goes.
+        assert_eq!(out.summary.windows_copy, vec![t.w("src\\C")]);
     }
 
     #[test]
