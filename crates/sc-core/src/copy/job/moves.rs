@@ -512,7 +512,23 @@ enum LinkStep {
 
 /// Volume serial and file index of whatever is at `path` (a link not followed).
 pub(super) fn file_id(path: &WPath) -> Option<(u32, u32, u32)> {
+    open_id(path, false)
+}
+
+/// Whether the file link `link`, followed to the end, is the file at `path` (not
+/// followed). False when either cannot be opened.
+pub(super) fn link_points_to(link: &WPath, path: &WPath) -> bool {
+    matches!((open_id(link, true), file_id(path)), (Some(x), Some(y)) if x == y)
+}
+
+/// Volume serial and file index of `path`, or of what a link at it points to (`follow`).
+fn open_id(path: &WPath, follow: bool) -> Option<(u32, u32, u32)> {
     let w = path.to_extended();
+    let flags = if follow {
+        FILE_FLAG_BACKUP_SEMANTICS
+    } else {
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+    };
     // SAFETY: `w` is a NUL-terminated UTF-16 path that outlives the call. Access 0 only
     // reads metadata; backup semantics let folders open too.
     let h = unsafe {
@@ -522,7 +538,7 @@ pub(super) fn file_id(path: &WPath) -> Option<(u32, u32, u32)> {
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             None,
             OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            flags,
             None,
         )
     }

@@ -18,7 +18,9 @@ use super::{ConflictAnswer, Kind, OverwriteMode, Target};
 use crate::mask::MaskSet;
 use crate::path::WPath;
 use crate::storage::has_seek_penalty;
-use moves::{E_NOT_SAME_DEVICE, E_SAME_FILE, Method, is_folder_link, same_file, scan_move};
+use moves::{
+    E_NOT_SAME_DEVICE, E_SAME_FILE, Method, is_folder_link, link_points_to, same_file, scan_move,
+};
 #[cfg(test)]
 use moves::{file_id, same_volume};
 use std::collections::{HashMap, VecDeque};
@@ -936,6 +938,12 @@ impl<'a> Job<'a> {
             return Action::Copy(f.target.clone());
         };
         if self.spec.kind == Kind::Move && same_file(&f.source, &f.target) {
+            return Action::Refuse(E_SAME_FILE);
+        }
+        // A file link put onto the very file it points to would replace that file with a
+        // link to itself (copy, or a move across volumes) or rename the link over it (a
+        // move on one volume): refused for both kinds, whatever the mode says.
+        if f.is_link && link_points_to(&f.source, &f.target) {
             return Action::Refuse(E_SAME_FILE);
         }
         let info = ConflictInfo {
@@ -2241,6 +2249,69 @@ mod tests {
         assert!(is_link(&t.path("src\\J")));
         assert_eq!(tree_files(&real), before, "the link's target changed");
         assert!(real.join("empty").is_dir());
+    }
+
+    #[test]
+    fn link_points_to_follows_only_the_link() {
+        // A junction needs no privilege; the file case below may be skipped.
+        let t = Tmp::new("pointsto");
+        let real = t.dir("real");
+        t.dir("other");
+        junction(&t.path("j"), &real);
+        assert!(moves::link_points_to(&t.w("j"), &t.w("real")));
+        assert!(
+            !same_file(&t.w("j"), &t.w("real")),
+            "the link itself is not it"
+        );
+        assert!(!moves::link_points_to(&t.w("j"), &t.w("other")));
+        assert!(!moves::link_points_to(&t.w("real"), &t.w("j")));
+    }
+
+    #[test]
+    fn file_link_onto_the_file_it_points_to_is_refused() {
+        let t = Tmp::new("flinkself");
+        let real = t.file("b\\r.txt", b"real");
+        t.dir("src");
+        if std::os::windows::fs::symlink_file(&real, t.path("src\\r.txt")).is_err() {
+            eprintln!("skipped: no privilege to create a file symbolic link here");
+            return;
+        }
+        let other = OtherDrive::new("flinkself");
+        if let Some(o) = &other {
+            std::fs::create_dir_all(&o.0).unwrap();
+            std::os::windows::fs::symlink_file(&real, o.path("r.txt")).unwrap();
+        }
+        // Copy, a same-volume move (rename) and a cross-volume move (copy, then delete).
+        let mut cases = vec![
+            (Kind::Copy, t.w("src\\r.txt")),
+            (Kind::Move, t.w("src\\r.txt")),
+        ];
+        if let Some(o) = &other {
+            cases.push((Kind::Move, wp(&o.path("r.txt"))));
+        }
+        for (kind, link) in cases {
+            let mut s = spec(vec![link.clone()], t.w("b"), OverwriteMode::OverwriteAll);
+            s.kind = kind;
+            let out = run(s, no_questions);
+            let what = format!("{kind:?} {link}");
+            assert_eq!(out.summary.state, JobState::Done, "{what}");
+            assert_eq!(
+                out.summary.failed,
+                vec![(link.clone(), E_SAME_FILE)],
+                "{what}"
+            );
+            assert_eq!(out.summary.files_copied, 0, "{what}");
+            assert!(!is_link(&real), "{what}: the file became a link");
+            assert_eq!(std::fs::read(&real).unwrap(), b"real", "{what}");
+            assert!(
+                is_link(Path::new(&link.to_string_lossy())),
+                "{what}: the link went"
+            );
+            assert_no_tmp(&t.path("b"));
+        }
+        if other.is_none() {
+            eprintln!("note: no second fixed drive; cross-volume case not run");
+        }
     }
 
     #[test]
