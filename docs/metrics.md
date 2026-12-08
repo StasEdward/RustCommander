@@ -93,3 +93,20 @@ Dev PC: 32 logical CPUs, all drives SSD (2× NVMe, 1× SATA), warm cache, releas
 - **EcoQoS opt-out** (`SetProcessInformation(ProcessPowerThrottling)`): read back from outside as control=1 state=0. No measurable effect on this desktop; it matters for background windows on battery / efficiency power modes.
 - **Seek-penalty detection** (`IOCTL_STORAGE_QUERY_PROPERTY`, no admin): reports false for all three SSDs here, None for network paths. On an HDD name search and folder sizes use 2 threads and content search 1. Not measured (no HDD on this PC).
 - Release exe: 912,384 bytes.
+
+## Copy engine vs IFileOperation (2026-12-08)
+Dev PC: 32 logical CPUs (available_parallelism); C: Corsair MP700 PRO XT NVMe, D: Samsung 990 PRO NVMe, E: Samsung 870 EVO SATA. Release build, warm cache, `examples/copy_bench.rs` (median of 3, targets deleted between runs, data written with real bytes). Small set = one folder of 2,000 x 4 KiB files (one top-level item); large = one 2 GiB file. IFileOperation runs with owner 0 and the flags `fileop` already uses.
+
+| set | path | engine | median |
+|---|---|---|---|
+| 2,000 x 4 KiB folder | C: -> C: | new engine | 506 ms |
+| 2,000 x 4 KiB folder | C: -> C: | IFileOperation | 3,800 ms |
+| 2,000 x 4 KiB folder | C: -> D: | new engine | 158 ms |
+| 2,000 x 4 KiB folder | C: -> D: | IFileOperation | 3,477 ms |
+| 2 GiB file | C: -> C: | new engine | 436 ms |
+| 2 GiB file | C: -> C: | IFileOperation | 613 ms |
+| 2 GiB file | C: -> D: | new engine | 474 ms |
+| 2 GiB file | C: -> D: | IFileOperation | 607 ms |
+
+- Small files: the new engine is 7.5x (same disk) and 22x (C: -> D:) faster, as expected.
+- Large file: the expected "within +/-10%" did not hold as stated; the new engine was 29% (same disk) and 22% (C: -> D:) faster. Not tuned. Its first run was slow (768 and 964 ms) and later runs were 420-474 ms; 2 GiB in under a second is far above the drives' sustained write speed, so these are page-cache/write-behind numbers and mostly show the difference in copy method and buffering, not raw disk speed.
