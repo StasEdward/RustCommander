@@ -28,6 +28,9 @@ const ID_L_MODE: i32 = 404;
 const ID_MODE: i32 = 405;
 const ID_QUEUE: i32 = 406;
 
+const SS_NOPREFIX: u32 = 0x0080;
+const SS_ENDELLIPSIS: u32 = 0x4000;
+
 /// Default "Only files of this type" mask.
 pub const DEFAULT_MASK: &str = "*.*";
 
@@ -186,7 +189,13 @@ fn build_template(title: &str) -> Vec<u32> {
     let combo_list = CBS_DROPDOWNLIST as u32 | WS_TABSTOP.0 | WS_VSCROLL.0;
     let edit = ES_AUTOHSCROLL as u32 | WS_BORDER.0 | WS_TABSTOP.0;
     let items: &[TemplateItem] = &[
-        (0, [7, 7, 286, 10], ID_PROMPT, STATIC),
+        // The prompt holds a file name: no '&' mnemonics, and an ellipsis when too long.
+        (
+            SS_NOPREFIX | SS_ENDELLIPSIS,
+            [7, 7, 286, 10],
+            ID_PROMPT,
+            STATIC,
+        ),
         (combo_edit, [7, 19, 286, 120], ID_TARGET, COMBO),
         (0, [7, 41, 90, 10], ID_L_MASK, STATIC),
         (edit, [100, 39, 193, 12], ID_MASK, EDIT),
