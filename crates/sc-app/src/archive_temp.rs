@@ -14,13 +14,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 /// What must match for an earlier extraction to be reused: the archive (upper-cased path,
-/// size, mtime) and the entry (upper-cased inner path).
+/// size, mtime) and the entry (upper-cased inner path). A decrypted copy of an encrypted
+/// entry is reused only for a request that has the password.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Key {
     pub archive: String,
     pub size: u64,
     pub mtime: SystemTime,
     pub inner: String,
+    pub encrypted: bool,
 }
 
 /// Size and modified time of a temp file: a copy edited since (F4) is not reused.
@@ -79,7 +81,10 @@ impl TempArea {
 
     /// The file of an earlier extraction with the same key, if it is still there as it
     /// was extracted.
-    pub fn cached(&self, key: &Key) -> Option<PathBuf> {
+    pub fn cached(&self, key: &Key, has_password: bool) -> Option<PathBuf> {
+        if key.encrypted && !has_password {
+            return None;
+        }
         let reuse = self.reuse.lock().unwrap_or_else(|e| e.into_inner());
         let (file, was) = reuse.get(key)?;
         (stamp(file).as_ref() == Some(was)).then(|| file.clone())
@@ -91,6 +96,19 @@ impl TempArea {
         };
         let mut reuse = self.reuse.lock().unwrap_or_else(|e| e.into_inner());
         reuse.insert(key, (file, now));
+    }
+
+    /// Deletes the decrypted copies of `archive`'s encrypted entries (its password was
+    /// forgotten) and forgets them. `archive` is the upper-cased path, as in `Key`.
+    pub fn forget_encrypted(&self, archive: &str) {
+        let mut reuse = self.reuse.lock().unwrap_or_else(|e| e.into_inner());
+        reuse.retain(|key, (file, _)| {
+            let drop = key.encrypted && key.archive == archive;
+            if drop {
+                let _ = std::fs::remove_file(file);
+            }
+            !drop
+        });
     }
 
     /// Removes this process's folder (best effort: a file still open stays).
@@ -132,6 +150,11 @@ fn process_alive(pid: u32) -> bool {
     }
 }
 
+/// The password of `archive` was forgotten: its decrypted temp copies go.
+pub fn forget(archive: &WPath) {
+    TempArea::global().forget_encrypted(&archive.to_string_lossy().to_uppercase());
+}
+
 pub fn cleanup_on_exit() {
     TempArea::global().cleanup_own();
 }
@@ -152,12 +175,21 @@ const E_DISK_FULL: i32 = 0x8007_0070_u32 as i32;
 pub fn extract_for_open(
     archive: WPath,
     inner: Vec<u16>,
+    password: Option<sc_core::archive::Password>,
     ctl: std::sync::Arc<Control>,
     done: impl FnOnce(Result<WPath, i32>) + Send + 'static,
 ) {
     let spawned = std::thread::Builder::new()
         .name("sc-archive-open".into())
-        .spawn(move || done(extract_now_in(TempArea::global(), &archive, &inner, &ctl)));
+        .spawn(move || {
+            done(extract_now_in(
+                TempArea::global(),
+                &archive,
+                &inner,
+                password.as_ref(),
+                &ctl,
+            ))
+        });
     if let Err(e) = spawned {
         eprintln!("failed to spawn archive extraction thread: {e}");
     }
@@ -167,14 +199,15 @@ fn extract_now_in(
     area: &TempArea,
     archive: &WPath,
     inner: &[u16],
+    password: Option<&sc_core::archive::Password>,
     ctl: &Control,
 ) -> Result<WPath, i32> {
-    use sc_core::archive::extract::{extract_entry, free_space_ok};
+    use sc_core::archive::extract::{ZipPool, extract_entry_with, free_space_ok};
     use sc_core::copy::file::{Counters, E_ABORTED};
     if ctl.is_cancelled() {
         return Err(E_ABORTED);
     }
-    let index = sc_core::archive::index_for(archive, None, &ctl.cancel)?;
+    let index = sc_core::archive::index_for(archive, password, &ctl.cancel)?;
     if ctl.is_cancelled() {
         return Err(E_ABORTED);
     }
@@ -192,8 +225,9 @@ fn extract_now_in(
         size: md.len(),
         mtime: md.modified().unwrap_or(SystemTime::UNIX_EPOCH),
         inner: String::from_utf16_lossy(inner).to_uppercase(),
+        encrypted: entry.encrypted,
     };
-    if let Some(file) = area.cached(&key) {
+    if let Some(file) = area.cached(&key, password.is_some()) {
         return WPath::parse(&file.to_string_lossy()).ok_or(0x8000_4005_u32 as i32);
     }
     let dir = area.fresh_dir().map_err(|e| {
@@ -205,7 +239,16 @@ fn extract_now_in(
         return Err(E_DISK_FULL);
     }
     let dst = dir_w.join(&entry.entry.name);
-    extract_entry(archive, &index, inner, &dst, ctl, &Counters::default())?;
+    extract_entry_with(
+        archive,
+        &index,
+        inner,
+        &dst,
+        ctl,
+        &Counters::default(),
+        &ZipPool::default(),
+        password,
+    )?;
     let file = PathBuf::from(dst.to_string_lossy());
     make_writable(&file);
     area.remember(key, file);
@@ -267,7 +310,52 @@ mod tests {
             size: 10,
             mtime: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(mtime_secs),
             inner: "SUB\\F.TXT".into(),
+            encrypted: false,
         }
+    }
+
+    #[test]
+    fn encrypted_copy_needs_password_to_reuse() {
+        let r = Root::new("enc-reuse");
+        let area = TempArea::new(r.0.clone(), 4242);
+        let file = area.fresh_dir().unwrap().join("s.txt");
+        std::fs::write(&file, "secret").unwrap();
+        let k = Key {
+            encrypted: true,
+            ..key(100)
+        };
+        area.remember(k.clone(), file.clone());
+        assert_eq!(
+            area.cached(&k, false),
+            None,
+            "no password: extract (and ask) again"
+        );
+        assert_eq!(area.cached(&k, true), Some(file));
+    }
+
+    #[test]
+    fn forget_deletes_encrypted_copies() {
+        let r = Root::new("enc-forget");
+        let area = TempArea::new(r.0.clone(), 4242);
+        let plain = area.fresh_dir().unwrap().join("p.txt");
+        let secret = area.fresh_dir().unwrap().join("s.txt");
+        std::fs::write(&plain, "p").unwrap();
+        std::fs::write(&secret, "s").unwrap();
+        area.remember(key(100), plain.clone());
+        let enc = Key {
+            encrypted: true,
+            inner: "S.TXT".into(),
+            ..key(100)
+        };
+        area.remember(enc.clone(), secret.clone());
+        area.forget_encrypted("C:\\X\\A.ZIP");
+        assert!(plain.exists(), "plain copies keep the reuse rule");
+        assert!(
+            !secret.exists(),
+            "decrypted copies go when the password is forgotten"
+        );
+        assert_eq!(area.cached(&enc, true), None);
+        assert_eq!(area.cached(&key(100), false), Some(plain));
     }
 
     #[test]
@@ -289,14 +377,18 @@ mod tests {
         let file = dir.join("f.txt");
         std::fs::write(&file, "x").unwrap();
         area.remember(key(100), file.clone());
-        assert_eq!(area.cached(&key(100)), Some(file.clone()));
+        assert_eq!(area.cached(&key(100), false), Some(file.clone()));
         assert_eq!(
-            area.cached(&key(200)),
+            area.cached(&key(200), false),
             None,
             "archive changed: extract again"
         );
         std::fs::remove_file(&file).unwrap();
-        assert_eq!(area.cached(&key(100)), None, "file gone: extract again");
+        assert_eq!(
+            area.cached(&key(100), false),
+            None,
+            "file gone: extract again"
+        );
     }
 
     #[test]
@@ -307,9 +399,9 @@ mod tests {
         let file = area.fresh_dir().unwrap().join("f.txt");
         std::fs::write(&file, "from the archive").unwrap();
         area.remember(key(100), file.clone());
-        assert_eq!(area.cached(&key(100)), Some(file.clone()));
+        assert_eq!(area.cached(&key(100), false), Some(file.clone()));
         std::fs::write(&file, "edited by the user").unwrap();
-        assert_eq!(area.cached(&key(100)), None);
+        assert_eq!(area.cached(&key(100), false), None);
     }
 
     #[test]
@@ -332,7 +424,7 @@ mod tests {
         let ctl = Control::default();
         ctl.cancel();
         let archive = WPath::parse(&r.0.join("none.zip").to_string_lossy()).unwrap();
-        let got = extract_now_in(&area, &archive, &[u16::from(b'f')], &ctl);
+        let got = extract_now_in(&area, &archive, &[u16::from(b'f')], None, &ctl);
         assert_eq!(got, Err(sc_core::copy::file::E_ABORTED));
         assert!(!r.0.join("4242").exists(), "no temp folder made");
     }

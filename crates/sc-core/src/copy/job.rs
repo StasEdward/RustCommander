@@ -1363,11 +1363,20 @@ impl<'a> Job<'a> {
             && (0..self.spec.sources.len()).any(|k| {
                 !self.is_link_item(Some(k)) && self.remaining[k].load(Ordering::Relaxed) > 0
             });
-        let detail = (hr == crate::archive::E_VOLUME_MISSING)
-            .then_some(self.archive.as_ref())
-            .flatten()
-            .and_then(|(_, ix)| ix.missing_volume.as_ref())
-            .and_then(|v| v.parent().map(|(_, name)| String::from_utf16_lossy(&name)));
+        // The missing volume's name, or for password errors the archive's (for the prompt).
+        let file_name = |p: &WPath| p.parent().map(|(_, name)| String::from_utf16_lossy(&name));
+        let detail = match (&self.archive, hr) {
+            (Some((_, ix)), crate::archive::E_VOLUME_MISSING) => {
+                ix.missing_volume.as_ref().and_then(file_name)
+            }
+            (
+                Some((a, _)),
+                crate::archive::E_PASSWORD_REQUIRED
+                | crate::archive::E_WRONG_PASSWORD
+                | crate::archive::E_WRONG_PASSWORD_OR_DAMAGED,
+            ) => file_name(a),
+            _ => None,
+        };
         let info = ErrorInfo {
             path: path.clone(),
             hresult: hr,
@@ -3393,6 +3402,11 @@ mod tests {
         assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
         assert_eq!(out.summary.files_copied, 4);
         assert_eq!(out.errors.len(), 1, "the new password is used for the rest");
+        assert_eq!(
+            out.errors[0].detail.as_deref(),
+            Some("encrypted_members_multivol.part1.rar"),
+            "the archive's name, for the password prompt"
+        );
     }
 
     #[test]

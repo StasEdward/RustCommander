@@ -261,6 +261,8 @@ struct Extracted {
     kind: OpenKind,
     result: std::result::Result<WPath, i32>,
     name: Vec<u16>,
+    /// The entry's path inside the archive, to start again with a password.
+    inner: Vec<u16>,
 }
 
 /// The cancel flag of a tab's archive listing: a new listing (or closing the tab) cancels
@@ -2112,6 +2114,52 @@ impl MainWindow {
             inner.push(u16::from(b'\\'));
         }
         inner.extend_from_slice(&name);
+        // An encrypted file: the password first (Cancel: nothing happens).
+        let encrypted = self.panels[idx]
+            .st()
+            .archive_index
+            .as_ref()
+            .and_then(|ix| ix.get(&inner).map(|e| e.encrypted))
+            .unwrap_or(false);
+        if encrypted
+            && self.passwords.borrow().get(&loc.archive).is_none()
+            && !self.ask_password(&loc.archive, false)
+        {
+            return;
+        }
+        self.start_open(idx, kind, loc.archive, inner, name);
+    }
+
+    /// Asks for the password of `archive` and keeps it; false on Cancel (and then the
+    /// password, if any, is forgotten).
+    fn ask_password(&self, archive: &WPath, wrong: bool) -> bool {
+        let name = archive.parent().map_or_else(
+            || archive.to_string(),
+            |(_, n)| String::from_utf16_lossy(&n),
+        );
+        match dialog::password(self.hwnd(), &self.dark, self.dialog_colors(), &name, wrong) {
+            Some(text) => {
+                self.passwords
+                    .borrow_mut()
+                    .set(archive.clone(), sc_core::archive::Password::new(&text));
+                true
+            }
+            None => {
+                self.passwords.borrow_mut().forget(archive);
+                false
+            }
+        }
+    }
+
+    /// Extracts `inner` of `archive` on a worker thread for Enter/F3/F4 (`on_extracted`).
+    fn start_open(
+        &self,
+        idx: usize,
+        kind: OpenKind,
+        archive: WPath,
+        inner: Vec<u16>,
+        name: Vec<u16>,
+    ) {
         // A new request replaces a waiting one (F3 pressed again, or on another file).
         self.cancel_opening(idx);
         self.set_error(
@@ -2130,13 +2178,16 @@ impl MainWindow {
         });
         let tx = self.extract_tx.clone();
         let hwnd_raw = self.hwnd().0 as isize;
-        archive_temp::extract_for_open(loc.archive, inner, ctl, move |result| {
+        let password = self.passwords.borrow().get(&archive);
+        let inner_back = inner.clone();
+        archive_temp::extract_for_open(archive, inner, password, ctl, move |result| {
             let _ = tx.send(Extracted {
                 panel: idx,
                 token,
                 kind,
                 result,
                 name,
+                inner: inner_back,
             });
             post(hwnd_raw, WM_APP_EXTRACTED, 0, 0);
         });
@@ -2195,6 +2246,13 @@ impl MainWindow {
         true
     }
 
+    /// The file name of the first missing volume of the archive panel `idx` shows.
+    fn missing_volume_name(&self, idx: usize) -> Option<String> {
+        let st = self.panels[idx].st();
+        let missing = st.archive_index.as_ref()?.missing_volume.as_ref()?;
+        missing.parent().map(|(_, n)| String::from_utf16_lossy(&n))
+    }
+
     /// Forgets the passwords of archives no tab shows or is about to show.
     fn prune_passwords(&self) {
         let mut shown = Vec::new();
@@ -2213,7 +2271,9 @@ impl MainWindow {
             }
         }
         let gone = self.passwords.borrow_mut().prune(&shown);
-        drop(gone);
+        for archive in &gone {
+            archive_temp::forget(archive);
+        }
     }
 
     /// Cancels the panel's waiting open-from-archive, if any; true if there was one.
@@ -2249,6 +2309,34 @@ impl MainWindow {
             let path = match done.result {
                 Ok(path) => path,
                 Err(sc_core::copy::file::E_ABORTED) => continue,
+                Err(
+                    hr @ (sc_core::archive::E_PASSWORD_REQUIRED
+                    | sc_core::archive::E_WRONG_PASSWORD
+                    | sc_core::archive::E_WRONG_PASSWORD_OR_DAMAGED),
+                ) => {
+                    // Ask (again) and start over; Cancel ends it here.
+                    let archive = self.panels[idx]
+                        .st()
+                        .archive
+                        .as_ref()
+                        .map(|l| l.archive.clone());
+                    if let Some(archive) = archive
+                        && self.ask_password(&archive, hr != sc_core::archive::E_PASSWORD_REQUIRED)
+                    {
+                        self.start_open(idx, done.kind, archive, done.inner, done.name);
+                    }
+                    continue;
+                }
+                Err(sc_core::archive::E_VOLUME_MISSING)
+                    if self.missing_volume_name(idx).is_some() =>
+                {
+                    let missing = self.missing_volume_name(idx).unwrap_or_default();
+                    self.set_error(
+                        idx,
+                        format!("Cannot open {shown}: Volume missing: {missing}"),
+                    );
+                    continue;
+                }
                 Err(hr) => {
                     let text = sc_core::archive::error_text(hr).map_or_else(
                         || windows::core::Error::from_hresult(HRESULT(hr)).message(),
@@ -3896,12 +3984,39 @@ impl MainWindow {
             Target::Into(dir) => folder_text(&dir.to_string()),
             Target::As(path) => path.to_string(),
         });
+        // Encrypted names or files in the selection: the password before the job starts.
+        if let Some(loc) = &in_archive {
+            let needs = self.panels[idx]
+                .st()
+                .archive_index
+                .as_ref()
+                .is_some_and(|ix| {
+                    ix.headers_encrypted
+                        || names.iter().any(|n| {
+                            let mut inner = loc.inner.clone();
+                            if !inner.is_empty() {
+                                inner.push(u16::from(b'\\'));
+                            }
+                            inner.extend_from_slice(n);
+                            ix.subtree(&inner).iter().any(|(_, e)| e.encrypted)
+                        })
+                });
+            if needs
+                && self.passwords.borrow().get(&loc.archive).is_none()
+                && !self.ask_password(&loc.archive, false)
+            {
+                return;
+            }
+        }
+        let password = in_archive
+            .as_ref()
+            .and_then(|l| self.passwords.borrow().get(&l.archive));
         // The engine creates a missing target folder on its own thread.
         let spec = JobSpec {
             kind: if is_move { Kind::Move } else { Kind::Copy },
             sources,
             source_archive: in_archive.map(|l| l.archive),
-            password: None,
+            password,
             target,
             mask: MaskSet::parse(&choice.mask),
             mode: choice.mode,
