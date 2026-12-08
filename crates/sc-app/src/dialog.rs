@@ -152,7 +152,7 @@ fn build_template() -> Vec<u32> {
         .collect()
 }
 
-fn item_hwnd(dlg: HWND, id: i32) -> HWND {
+pub(crate) fn item_hwnd(dlg: HWND, id: i32) -> HWND {
     // SAFETY: valid dialog HWND.
     unsafe { GetDlgItem(Some(dlg), id) }.unwrap_or_default()
 }
@@ -297,7 +297,19 @@ pub fn settings(
     state.result
 }
 
-fn settings_template() -> Vec<u32> {
+/// One control of an in-memory dialog template: style (WS_CHILD | WS_VISIBLE are added),
+/// rectangle in dialog units, id, and predefined class atom.
+pub(crate) type TemplateItem = (u32, [i16; 4], i32, u16);
+pub(crate) const BUTTON: u16 = 0x0080;
+pub(crate) const EDIT: u16 = 0x0081;
+pub(crate) const STATIC: u16 = 0x0082;
+pub(crate) const COMBO: u16 = 0x0085;
+pub(crate) const SS_NOTIFY: u32 = 0x0100;
+
+/// In-memory modal dialog template (centered, Segoe UI 9, caption and close box). Units are
+/// dialog units, so the layout follows the font and the monitor DPI. The result is u32
+/// storage, so the template start is DWORD-aligned as DialogBoxIndirectParamW requires.
+pub(crate) fn template(title: &str, size: (i16, i16), items: &[TemplateItem]) -> Vec<u32> {
     let mut t: Vec<u16> = Vec::new();
     let push_u32 = |t: &mut Vec<u16>, v: u32| {
         t.push(v as u16);
@@ -307,12 +319,42 @@ fn settings_template() -> Vec<u32> {
         t.extend(s.encode_utf16());
         t.push(0);
     };
-    const BUTTON: u16 = 0x0080;
-    const EDIT: u16 = 0x0081;
-    const STATIC: u16 = 0x0082;
-    const COMBO: u16 = 0x0085;
-    const SS_NOTIFY: u32 = 0x0100;
-    let items: &[(u32, [i16; 4], i32, u16)] = &[
+    let style =
+        (WS_POPUP | WS_CAPTION | WS_SYSMENU).0 | (DS_MODALFRAME | DS_SETFONT | DS_CENTER) as u32;
+    push_u32(&mut t, style);
+    push_u32(&mut t, 0);
+    t.push(items.len() as u16);
+    for v in [0i16, 0, size.0, size.1] {
+        t.push(v as u16);
+    }
+    t.push(0);
+    t.push(0);
+    push_str(&mut t, title);
+    t.push(9);
+    push_str(&mut t, "Segoe UI");
+    for &(style, rect, id, class) in items {
+        if t.len() % 2 == 1 {
+            t.push(0);
+        }
+        push_u32(&mut t, style | (WS_CHILD | WS_VISIBLE).0);
+        push_u32(&mut t, 0);
+        t.extend(rect.map(|v| v as u16));
+        t.push(id as u16);
+        t.push(0xFFFF);
+        t.push(class);
+        t.push(0);
+        t.push(0);
+    }
+    if t.len() % 2 == 1 {
+        t.push(0);
+    }
+    t.chunks(2)
+        .map(|c| c[0] as u32 | (c.get(1).copied().unwrap_or(0) as u32) << 16)
+        .collect()
+}
+
+fn settings_template() -> Vec<u32> {
+    let items: &[TemplateItem] = &[
         (0, [7, 9, 60, 10], ID_L_THEME, STATIC),
         (
             (CBS_DROPDOWNLIST as u32) | WS_TABSTOP.0 | WS_VSCROLL.0,
@@ -343,41 +385,10 @@ fn settings_template() -> Vec<u32> {
         ),
         (WS_TABSTOP.0, [223, 86, 50, 14], IDCANCEL.0, BUTTON),
     ];
-    let style =
-        (WS_POPUP | WS_CAPTION | WS_SYSMENU).0 | (DS_MODALFRAME | DS_SETFONT | DS_CENTER) as u32;
-    push_u32(&mut t, style);
-    push_u32(&mut t, 0);
-    t.push(items.len() as u16);
-    for v in [0i16, 0, 280, 107] {
-        t.push(v as u16);
-    }
-    t.push(0);
-    t.push(0);
-    push_str(&mut t, "Settings");
-    t.push(9);
-    push_str(&mut t, "Segoe UI");
-    for &(style, rect, id, class) in items {
-        if t.len() % 2 == 1 {
-            t.push(0);
-        }
-        push_u32(&mut t, style | (WS_CHILD | WS_VISIBLE).0);
-        push_u32(&mut t, 0);
-        t.extend(rect.map(|v| v as u16));
-        t.push(id as u16);
-        t.push(0xFFFF);
-        t.push(class);
-        t.push(0);
-        t.push(0);
-    }
-    if t.len() % 2 == 1 {
-        t.push(0);
-    }
-    t.chunks(2)
-        .map(|c| c[0] as u32 | (c.get(1).copied().unwrap_or(0) as u32) << 16)
-        .collect()
+    template("Settings", (280, 107), items)
 }
 
-fn set_item_text(dlg: HWND, id: i32, text: &str) {
+pub(crate) fn set_item_text(dlg: HWND, id: i32, text: &str) {
     let w: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
     // SAFETY: NUL-terminated text for the duration of the call.
     unsafe {
@@ -582,20 +593,7 @@ pub fn attributes(
 }
 
 fn attr_template() -> Vec<u32> {
-    let mut t: Vec<u16> = Vec::new();
-    let push_u32 = |t: &mut Vec<u16>, v: u32| {
-        t.push(v as u16);
-        t.push((v >> 16) as u16);
-    };
-    let push_str = |t: &mut Vec<u16>, s: &str| {
-        t.extend(s.encode_utf16());
-        t.push(0);
-    };
-    const BUTTON: u16 = 0x0080;
-    const STATIC: u16 = 0x0082;
-    const SS_NOTIFY: u32 = 0x0100;
-    let mut items: Vec<(u32, [i16; 4], i32, u16)> =
-        vec![(0, [7, 7, 186, 18], ID_ATTR_INFO, STATIC)];
+    let mut items: Vec<TemplateItem> = vec![(0, [7, 7, 186, 18], ID_ATTR_INFO, STATIC)];
     for i in 0..4i16 {
         let y = 30 + i * 14;
         items.push((
@@ -618,38 +616,7 @@ fn attr_template() -> Vec<u32> {
         BUTTON,
     ));
     items.push((WS_TABSTOP.0, [143, 92, 50, 14], IDCANCEL.0, BUTTON));
-    let style =
-        (WS_POPUP | WS_CAPTION | WS_SYSMENU).0 | (DS_MODALFRAME | DS_SETFONT | DS_CENTER) as u32;
-    push_u32(&mut t, style);
-    push_u32(&mut t, 0);
-    t.push(items.len() as u16);
-    for v in [0i16, 0, 200, 113] {
-        t.push(v as u16);
-    }
-    t.push(0);
-    t.push(0);
-    push_str(&mut t, "Change Attributes");
-    t.push(9);
-    push_str(&mut t, "Segoe UI");
-    for &(style, rect, id, class) in &items {
-        if t.len() % 2 == 1 {
-            t.push(0);
-        }
-        push_u32(&mut t, style | (WS_CHILD | WS_VISIBLE).0);
-        push_u32(&mut t, 0);
-        t.extend(rect.map(|v| v as u16));
-        t.push(id as u16);
-        t.push(0xFFFF);
-        t.push(class);
-        t.push(0);
-        t.push(0);
-    }
-    if t.len() % 2 == 1 {
-        t.push(0);
-    }
-    t.chunks(2)
-        .map(|c| c[0] as u32 | (c.get(1).copied().unwrap_or(0) as u32) << 16)
-        .collect()
+    template("Change Attributes", (200, 113), &items)
 }
 
 unsafe extern "system" fn attr_proc(dlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {

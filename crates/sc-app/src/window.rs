@@ -13,6 +13,7 @@
 //! `try_borrow` and fall back to harmless defaults instead of panicking.
 
 use crate::cmdbar::{self, BUTTONS, BarAction};
+use crate::copy_dialog;
 use crate::darkmode::{self, DarkMode, TitleBarStatus, UndocStatus};
 use crate::dialog::{self, DialogColors};
 use crate::drivebar::{self, Drive, DriveInfo, DriveSlot, IconCache, InfoButton};
@@ -26,6 +27,7 @@ use crate::theme::Theme;
 use crate::util::{app_icons, copy_str, copy_text, format_filetime, hiword, loword, scale, wide};
 use crate::viewer;
 use sc_core::command::{self, Command};
+use sc_core::copy::{OverwriteMode, Target, names};
 use sc_core::dirsize::{SizeEvent, SizeRequest, spawn_sizes};
 use sc_core::entry::Entry;
 use sc_core::format::{attr_string, group_thousands, short_size};
@@ -34,7 +36,9 @@ use sc_core::mask::MaskSet;
 use sc_core::panel::{PanelModel, Row};
 use sc_core::path::WPath;
 use sc_core::portable::{self, LocationKind, SettingsLocation};
-use sc_core::settings::{PanelSession, Settings, TabSession, ThemeMode, WindowPlacement};
+use sc_core::settings::{
+    PanelSession, Settings, TabSession, ThemeMode, WindowPlacement, push_copy_history,
+};
 use sc_core::sort::{SortKey, SortSpec, starts_with_ignore_case};
 use sc_core::watcher::{self, Watcher};
 use sc_shell::ComApartment;
@@ -3260,8 +3264,22 @@ impl MainWindow {
         }
     }
 
-    /// F5 / F6: copy or move to the other panel (the target can be edited; a plain name
-    /// for a single item copies/renames it within the same folder).
+    /// Files and folders among `names` (entries of panel `idx`), for the F5/F6 prompt.
+    fn count_kinds(&self, idx: usize, names: &[Vec<u16>]) -> (usize, usize) {
+        let st = self.panels[idx].st();
+        let wanted: HashSet<&[u16]> = names.iter().map(Vec::as_slice).collect();
+        let folders = st
+            .model
+            .entries()
+            .iter()
+            .filter(|e| e.is_dir() && wanted.contains(&*e.name))
+            .count();
+        (names.len().saturating_sub(folders), folders)
+    }
+
+    /// F5 / F6: copy or move to the other panel. The TC-style dialog edits the target (with
+    /// history), the file mask and the overwrite mode; a plain name for a single item
+    /// copies/renames it within the same folder, a relative path goes under the source folder.
     fn copy_or_move(&self, idx: usize, is_move: bool) {
         let Some((base, names)) = self.selection(idx) else {
             return;
@@ -3273,32 +3291,75 @@ impl MainWindow {
             .map(|p| p.to_string())
             .unwrap_or_default();
         let verb = if is_move { "Move" } else { "Copy" };
-        let prompt = format!("{verb} {} to:", Self::describe(&names));
-        let Some(target) = self.ask(verb, &prompt, &other, None) else {
+        let (files, folders) = self.count_kinds(idx, &names);
+        let single = match names.as_slice() {
+            [one] => Some(String::from_utf16_lossy(one)),
+            _ => None,
+        };
+        let prompt = copy_dialog::prompt_text(verb, single.as_deref(), files, folders);
+        let history = self.settings.borrow().copy_history.clone();
+        let colors = self.dialog_colors();
+        // No borrow is held: the dialog's modal loop re-enters our window procedure.
+        let Some(choice) = copy_dialog::show(
+            self.hwnd(),
+            &self.dark,
+            colors,
+            &copy_dialog::CopyDialogInit {
+                title: verb,
+                prompt: &prompt,
+                target: &other,
+                history: &history,
+                mask: copy_dialog::DEFAULT_MASK,
+                mode: OverwriteMode::default(),
+            },
+        ) else {
             return;
         };
-        let (dest, new_name) = if let Some(abs) = WPath::parse(&target) {
-            (abs, None)
-        } else if names.len() == 1 && !target.contains(['\\', '/']) {
-            (
-                base.clone(),
-                Some(target.encode_utf16().collect::<Vec<u16>>()),
-            )
-        } else {
-            self.set_error(idx, format!("{verb}: \"{target}\" is not a full path"));
-            return;
-        };
-        if new_name.is_none() && dest == base {
-            self.set_error(
-                idx,
-                format!("{verb}: source and target folder are the same"),
-            );
+        if choice.target.is_empty() {
             return;
         }
-        let sources = names
-            .iter()
-            .map(|n| base.join(n).as_wide().to_vec())
-            .collect();
+        // F6 to the same name in another case renames in place (TC); for F5 the copy would
+        // be the file itself, so resolve_target refuses it below.
+        if is_move && let Some(new_name) = copy_dialog::case_only_rename(&choice.target, &names) {
+            self.remember_copy_target(&choice.target);
+            let op = FileOp::Rename {
+                source: base.join(&names[0]).as_wide().to_vec(),
+                new_name: new_name.clone(),
+            };
+            self.run_op(idx, op, Some(new_name), false);
+            return;
+        }
+        let sources: Vec<WPath> = names.iter().map(|n| base.join(n)).collect();
+        let input = copy_dialog::absolutize(&choice.target, &base);
+        let target = match names::resolve_target(&input, &base, &sources, &wpath_is_dir) {
+            Ok(t) => t,
+            Err(e) => {
+                self.set_error(idx, format!("{verb}: {e}"));
+                return;
+            }
+        };
+        self.remember_copy_target(&choice.target);
+        // Task 9: hand JobSpec { kind, sources, target, mask: choice.mask, mode: choice.mode }
+        // to start_copy_job(spec, choice.queue). Until then the shell copy runs every job at
+        // once and cannot honor the mask or the overwrite mode.
+        let (dest, new_name) = match target {
+            Target::Into(dir) => (dir, None),
+            Target::As(path) => match path.parent() {
+                Some((parent, leaf)) => (parent, Some(leaf)),
+                None => {
+                    self.set_error(idx, format!("{verb}: invalid target path"));
+                    return;
+                }
+            },
+        };
+        // IFileOperation needs an existing destination folder; TC creates missing ones.
+        if !wpath_is_dir(&dest)
+            && let Err(e) = std::fs::create_dir_all(wpath_os(&dest))
+        {
+            self.set_error(idx, format!("{verb}: cannot create {dest}: {e}"));
+            return;
+        }
+        let sources = sources.iter().map(|p| p.as_wide().to_vec()).collect();
         let dest = dest.as_wide().to_vec();
         let op = if is_move {
             FileOp::Move {
@@ -3314,6 +3375,13 @@ impl MainWindow {
             }
         };
         self.run_op(idx, op, None, true);
+    }
+
+    /// Puts an F5/F6 target first in the history and saves it at once (like the command
+    /// line history), so it survives a crash.
+    fn remember_copy_target(&self, target: &str) {
+        push_copy_history(&mut self.settings.borrow_mut().copy_history, target);
+        self.save_settings();
     }
 
     /// Shift+F6, or a slow second click on the cursor row: rename the item under the
@@ -5118,6 +5186,24 @@ fn path_exists(path: &WPath) -> bool {
     let p = path.to_extended();
     // SAFETY: NUL-terminated path.
     unsafe { GetFileAttributesW(PCWSTR(p.as_ptr())) != INVALID_FILE_ATTRIBUTES }
+}
+
+fn wpath_is_dir(path: &WPath) -> bool {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+    };
+    let p = path.to_extended();
+    // SAFETY: NUL-terminated path.
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(p.as_ptr())) };
+    attrs != INVALID_FILE_ATTRIBUTES && attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+}
+
+/// The `\\?\` form of a path for std::fs, so long paths work.
+fn wpath_os(path: &WPath) -> std::ffi::OsString {
+    use std::os::windows::ffi::OsStringExt;
+    let mut p = path.to_extended();
+    p.pop(); // NUL
+    std::ffi::OsString::from_wide(&p)
 }
 
 fn draw_text(hdc: HDC, text: &str, rc: &mut RECT, format: DRAW_TEXT_FORMAT) {

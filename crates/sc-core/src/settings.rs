@@ -124,6 +124,8 @@ pub struct Settings {
     pub editor: String,
     /// Command line history, most recent first.
     pub cmd_history: Vec<String>,
+    /// F5/F6 target history, most recent first, at most [`MAX_COPY_HISTORY`] entries.
+    pub copy_history: Vec<String>,
     /// Show entries with the hidden or system attribute.
     pub show_hidden: bool,
     /// Last main window position; None: let Windows place it (first start, corrupt values).
@@ -144,6 +146,7 @@ impl Default for Settings {
             right_tabs: PanelSession::default(),
             editor: DEFAULT_EDITOR.to_string(),
             cmd_history: Vec::new(),
+            copy_history: Vec::new(),
             show_hidden: true,
             window: None,
         }
@@ -160,6 +163,7 @@ const KEY_SHOW_HIDDEN: &str = "ShowHidden";
 const SEC_TOOLS: &str = "Tools";
 const KEY_EDITOR: &str = "Editor";
 const SEC_CMD_HISTORY: &str = "CommandHistory";
+const SEC_COPY_HISTORY: &str = "CopyHistory";
 const SEC_WINDOW: &str = "Window";
 const SEC_LEFT_TABS: &str = "LeftTabs";
 const SEC_RIGHT_TABS: &str = "RightTabs";
@@ -258,6 +262,52 @@ fn write_cmd_history(ini: &mut Ini, history: &[String]) {
     }
 }
 
+/// Most F5/F6 targets kept in the history.
+pub const MAX_COPY_HISTORY: usize = 20;
+
+fn same_target(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+/// Puts `target` first in the F5/F6 history: trimmed, deduplicated ignoring case (Windows
+/// paths are case-insensitive), at most [`MAX_COPY_HISTORY`] entries.
+pub fn push_copy_history(history: &mut Vec<String>, target: &str) {
+    let target = target.trim();
+    if target.is_empty() {
+        return;
+    }
+    history.retain(|h| !same_target(h, target));
+    history.insert(0, target.to_string());
+    history.truncate(MAX_COPY_HISTORY);
+}
+
+fn read_copy_history(ini: &Ini) -> Vec<String> {
+    let count = ini
+        .get(SEC_COPY_HISTORY, "Count")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(MAX_COPY_HISTORY);
+    let mut out: Vec<String> = Vec::new();
+    for i in 0..count {
+        if let Some(item) = ini.get(SEC_COPY_HISTORY, &format!("Item{i}")) {
+            let item = item.trim();
+            if !item.is_empty() && !out.iter().any(|h| same_target(h, item)) {
+                out.push(item.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn write_copy_history(ini: &mut Ini, history: &[String]) {
+    ini.clear_section(SEC_COPY_HISTORY);
+    let history = &history[..history.len().min(MAX_COPY_HISTORY)];
+    ini.set(SEC_COPY_HISTORY, "Count", &history.len().to_string());
+    for (i, item) in history.iter().enumerate() {
+        ini.set(SEC_COPY_HISTORY, &format!("Item{i}"), item);
+    }
+}
+
 fn write_panel_session(ini: &mut Ini, sec: &str, s: &PanelSession) {
     ini.clear_section(sec);
     ini.set(sec, "Count", &s.tabs.len().to_string());
@@ -300,6 +350,7 @@ impl Settings {
                 .unwrap_or(DEFAULT_EDITOR)
                 .to_string(),
             cmd_history: read_cmd_history(ini),
+            copy_history: read_copy_history(ini),
             show_hidden: ini
                 .get(SEC_PANELS, KEY_SHOW_HIDDEN)
                 .and_then(parse_bool)
@@ -329,6 +380,7 @@ impl Settings {
         );
         ini.set(SEC_TOOLS, KEY_EDITOR, &self.editor);
         write_cmd_history(ini, &self.cmd_history);
+        write_copy_history(ini, &self.copy_history);
         write_panel_session(ini, SEC_LEFT_TABS, &self.left_tabs);
         write_panel_session(ini, SEC_RIGHT_TABS, &self.right_tabs);
         if let Some(p) = &self.window {
@@ -410,6 +462,52 @@ mod tests {
         s.write_to(&mut ini);
         assert!(ini.get("CommandHistory", "Cmd1").is_none());
         assert_eq!(Settings::from_ini(&ini).cmd_history, s.cmd_history);
+    }
+
+    #[test]
+    fn copy_history_roundtrip() {
+        let mut s = Settings {
+            copy_history: vec![r"D:\Backup".into(), r"\\srv\share\x".into(), "sub\\".into()],
+            ..Settings::default()
+        };
+        let mut ini = Ini::default();
+        s.write_to(&mut ini);
+        let back = Settings::from_ini(&Ini::parse(&ini.to_string()));
+        assert_eq!(back.copy_history, s.copy_history);
+        // More than the maximum is capped, keeping the most recent (first) items.
+        s.copy_history = (0..25).map(|i| format!(r"C:\t{i}")).collect();
+        s.write_to(&mut ini);
+        let back = Settings::from_ini(&Ini::parse(&ini.to_string()));
+        assert_eq!(back.copy_history.len(), MAX_COPY_HISTORY);
+        assert_eq!(back.copy_history, s.copy_history[..MAX_COPY_HISTORY]);
+        // A hand-edited Count above the maximum is capped when reading, too.
+        let mut big = String::from("[CopyHistory]\nCount=25\n");
+        for i in 0..25 {
+            big.push_str(&format!("Item{i}=C:\\t{i}\n"));
+        }
+        assert_eq!(
+            Settings::from_ini(&Ini::parse(&big)).copy_history.len(),
+            MAX_COPY_HISTORY
+        );
+        // Shrinking clears stale keys.
+        s.copy_history.truncate(1);
+        s.write_to(&mut ini);
+        assert!(ini.get("CopyHistory", "Item1").is_none());
+        assert_eq!(Settings::from_ini(&ini).copy_history, s.copy_history);
+    }
+
+    #[test]
+    fn push_copy_history_dedups_ignoring_case() {
+        let mut h: Vec<String> = vec![r"D:\Backup".into(), r"E:\x".into()];
+        push_copy_history(&mut h, r"  e:\X ");
+        assert_eq!(h, vec![r"e:\X".to_string(), r"D:\Backup".to_string()]);
+        push_copy_history(&mut h, "   ");
+        assert_eq!(h.len(), 2);
+        for i in 0..30 {
+            push_copy_history(&mut h, &format!(r"C:\t{i}"));
+        }
+        assert_eq!(h.len(), MAX_COPY_HISTORY);
+        assert_eq!(h[0], r"C:\t29");
     }
 
     #[test]
