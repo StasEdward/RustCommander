@@ -39,6 +39,46 @@ pub enum Target {
     Into(WPath),
     /// The full new path of a single item.
     As(WPath),
+    /// Each source (under `from`) goes to the same relative path under `to`: synchronizing
+    /// two trees with an exact list of items.
+    Mirror { from: WPath, to: WPath },
+}
+
+impl Target {
+    /// Where `source` goes.
+    pub fn dest_of(&self, source: &WPath) -> WPath {
+        let leaf = || plan::leaf_name(source);
+        match self {
+            Target::Into(dir) => dir.join(&leaf()),
+            Target::As(path) => path.clone(),
+            Target::Mirror { from, to } => {
+                let (s, f) = (source.as_wide(), from.as_wide());
+                const SEP: u16 = b'\\' as u16;
+                let start = if f.last() == Some(&SEP) {
+                    f.len()
+                } else {
+                    f.len() + 1
+                };
+                let under = s.len() > start
+                    && (f.last() == Some(&SEP) || s[f.len()] == SEP)
+                    && crate::sort::cmp_ignore_case(&s[..f.len()], f).is_eq();
+                if under {
+                    to.join(&s[start..])
+                } else {
+                    to.join(&leaf())
+                }
+            }
+        }
+    }
+
+    /// The folder the items go into (free space, refresh).
+    pub fn folder(&self) -> WPath {
+        match self {
+            Target::Into(d) => d.clone(),
+            Target::As(p) => p.parent().map_or_else(|| p.clone(), |(d, _)| d),
+            Target::Mirror { to, .. } => to.clone(),
+        }
+    }
 }
 
 /// The user's answer to a conflict prompt.

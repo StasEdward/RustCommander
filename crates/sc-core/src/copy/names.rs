@@ -58,6 +58,7 @@ pub fn resolve_target(
                 return Err(ERR_INSIDE.to_string());
             }
         }
+        Target::Mirror { .. } => {}
         Target::As(full) => {
             if sources
                 .iter()

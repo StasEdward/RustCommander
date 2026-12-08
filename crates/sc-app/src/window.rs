@@ -4423,10 +4423,7 @@ impl MainWindow {
             }
         };
         // Into an archive: zip only (the job refuses others), never from another archive.
-        let target_dir = match &target {
-            Target::Into(dir) => dir.clone(),
-            Target::As(path) => path.parent().map_or_else(|| path.clone(), |(d, _)| d),
-        };
+        let target_dir = target.folder();
         let target_archive = self.archive_location(&target_dir).map(|l| l.archive);
         if let (Some(t), Some(s)) = (&target_archive, &in_archive)
             && sc_core::archive::set_key(t) != sc_core::archive::set_key(&s.archive)
@@ -4436,8 +4433,8 @@ impl MainWindow {
         }
         // The resolved absolute target goes to the history, not the text as typed.
         self.remember_copy_target(&match &target {
-            Target::Into(dir) => folder_text(&dir.to_string()),
             Target::As(path) => path.to_string(),
+            other => folder_text(&other.folder().to_string()),
         });
         // Encrypted names or files in the selection: the password before the job starts.
         if let Some(loc) = &in_archive {
@@ -4495,7 +4492,7 @@ impl MainWindow {
             (None, Kind::Move) => "Move",
         };
         let (dest, new_name) = match &spec.target {
-            Target::Into(dir) => (dir.clone(), None),
+            Target::Into(dir) | Target::Mirror { to: dir, .. } => (dir.clone(), None),
             Target::As(path) => match path.parent() {
                 Some((parent, leaf)) => (parent, Some(leaf)),
                 None => {
@@ -4510,8 +4507,8 @@ impl MainWindow {
             (None, many) => format!("{} items in {base}", many.len()),
         };
         let to = match &spec.target {
-            Target::Into(dir) => folder_text(&dir.to_string()),
             Target::As(path) => path.to_string(),
+            other => folder_text(&other.folder().to_string()),
         };
         let kind = spec.kind;
         let hwnd_raw = self.hwnd().0 as isize;

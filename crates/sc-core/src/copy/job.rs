@@ -45,10 +45,7 @@ pub const E_DISK_FULL: i32 = 0x8007_0070_u32 as i32;
 
 /// The folder the items go into.
 fn target_folder(target: &Target) -> WPath {
-    match target {
-        Target::Into(d) => d.clone(),
-        Target::As(p) => p.parent().map_or_else(|| p.clone(), |(d, _)| d),
-    }
+    target.folder()
 }
 
 /// Free-space check for an extraction; tests force a refusal with `__nospace__` in the path.
@@ -1456,10 +1453,7 @@ impl<'a> Job<'a> {
 
     /// The folder the items go into.
     fn target_dir(&self) -> WPath {
-        match &self.spec.target {
-            Target::Into(d) => d.clone(),
-            Target::As(p) => p.parent().map_or_else(|| p.clone(), |(d, _)| d),
-        }
+        self.spec.target.folder()
     }
 
     /// Lane 0 takes large files first, then helps with small ones; the others take only
@@ -2200,6 +2194,30 @@ mod tests {
             mask: MaskSet::parse("*.*"),
             mode,
         }
+    }
+
+    #[test]
+    fn mirror_copies_to_relative_paths() {
+        let t = Tmp::new("mirror");
+        t.file(r"L\a.txt", b"new a");
+        t.file(r"L\b\c\y.txt", b"new y");
+        t.file(r"L\newdir\z.txt", b"z");
+        t.file(r"R\b\c\y.txt", b"old");
+        let mut s = spec(
+            vec![t.w(r"L\a.txt"), t.w(r"L\b\c\y.txt"), t.w(r"L\newdir")],
+            t.w("R"),
+            OverwriteMode::OverwriteAll,
+        );
+        s.target = Target::Mirror {
+            from: t.w("L"),
+            to: t.w("R"),
+        };
+        let out = run(s, no_questions);
+        assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        assert_eq!(std::fs::read(t.path(r"R\a.txt")).unwrap(), b"new a");
+        assert_eq!(std::fs::read(t.path(r"R\b\c\y.txt")).unwrap(), b"new y");
+        assert_eq!(std::fs::read(t.path(r"R\newdir\z.txt")).unwrap(), b"z");
+        assert!(!t.path(r"R\y.txt").exists());
     }
 
     fn launch(spec: JobSpec) -> (JobHandle, Receiver<(u64, JobEvent)>) {

@@ -66,10 +66,7 @@ pub fn scan(sources: &[WPath], target: &Target, mask: &MaskSet, cancel: &AtomicB
         };
         let attrs = md.file_attributes();
         let mtime = md.last_write_time();
-        let dest = match target {
-            Target::As(path) => path.clone(),
-            Target::Into(dir) => dir.join(&leaf_name(source)),
-        };
+        let dest = target.dest_of(source);
         if attrs & ATTR_DIRECTORY == 0 {
             if mask.matches(&leaf_name(source)) {
                 let is_link = attrs & ATTR_REPARSE_POINT != 0 && md.file_type().is_symlink();
@@ -172,10 +169,7 @@ pub fn plan_from_archive(
             plan.unreadable.push((item.clone(), E_NOT_FOUND));
             continue;
         }
-        let top_target = match target {
-            Target::Into(dir) => dir.join(&leaf_name(item)),
-            Target::As(p) => p.clone(),
-        };
+        let top_target = target.dest_of(item);
         // Inner path → index in plan.dirs, for the files' parents.
         let mut dir_of: HashMap<Vec<u16>, usize> = HashMap::new();
         for (path, e) in subtree {
@@ -257,7 +251,7 @@ fn finish(plan: &mut Plan, parents: &[Option<usize>], keep_empty: bool) {
     }
 }
 
-fn leaf_name(p: &WPath) -> Vec<u16> {
+pub(crate) fn leaf_name(p: &WPath) -> Vec<u16> {
     match p.parent() {
         Some((_, name)) => name,
         // A drive root: use the drive letter as the folder name.
