@@ -202,8 +202,40 @@ fn extract_now_in(
     }
     let dst = dir_w.join(&entry.entry.name);
     extract_entry(archive, &index, inner, &dst, ctl, &Counters::default())?;
-    area.remember(key, PathBuf::from(dst.to_string_lossy()));
+    let file = PathBuf::from(dst.to_string_lossy());
+    make_writable(&file);
+    area.remember(key, file);
     Ok(dst)
+}
+
+/// Clears the read-only attribute of a temp copy, so the editor (F4) can save it. The
+/// other attributes (hidden, system) stay. Best effort.
+fn make_writable(file: &std::path::Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_FLAGS_AND_ATTRIBUTES,
+        SetFileAttributesW,
+    };
+    let Ok(md) = std::fs::metadata(file) else {
+        return;
+    };
+    let attrs = md.file_attributes();
+    if attrs & FILE_ATTRIBUTE_READONLY.0 == 0 {
+        return;
+    }
+    let mut rest = attrs & !FILE_ATTRIBUTE_READONLY.0;
+    if rest == 0 {
+        rest = FILE_ATTRIBUTE_NORMAL.0; // "no attributes" must be said this way
+    }
+    let wide: Vec<u16> = file.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: wide is NUL-terminated and outlives the call.
+    let _ = unsafe {
+        SetFileAttributesW(
+            windows::core::PCWSTR(wide.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(rest),
+        )
+    };
 }
 
 #[cfg(test)]
@@ -274,6 +306,19 @@ mod tests {
         assert_eq!(area.cached(&key(100)), Some(file.clone()));
         std::fs::write(&file, "edited by the user").unwrap();
         assert_eq!(area.cached(&key(100)), None);
+    }
+
+    #[test]
+    fn temp_copy_is_made_writable() {
+        // Entries stored read-only (Go module zips, 0444 tarballs) could not be saved in F4.
+        let r = Root::new("writable");
+        let file = r.0.join("ro.txt");
+        std::fs::write(&file, "x").unwrap();
+        let mut perm = std::fs::metadata(&file).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&file, perm).unwrap();
+        make_writable(&file);
+        assert!(!std::fs::metadata(&file).unwrap().permissions().readonly());
     }
 
     #[test]
