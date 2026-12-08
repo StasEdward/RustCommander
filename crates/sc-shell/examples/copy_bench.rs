@@ -130,20 +130,34 @@ fn main() {
     let engines: [(&str, Engine); 2] = [("new engine", new_engine), ("IFileOperation", old_engine)];
     let mut rows = Vec::new();
     for (set_name, src) in sets {
-        for (eng_name, f) in engines {
-            let mut times = Vec::new();
-            for run in 1..=RUNS {
+        // Engines alternate within each run so neither always goes first. For the single big
+        // file the target is flushed (FlushFileBuffers) and that time is added for both.
+        let flush = src.is_file();
+        let mut times: Vec<Vec<Duration>> = vec![Vec::new(); engines.len()];
+        for run in 1..=RUNS {
+            for (i, (eng_name, f)) in engines.iter().enumerate() {
                 let out = dst_base.join("out");
                 let _ = std::fs::remove_dir_all(&out);
                 std::fs::create_dir_all(&out).expect("create out");
-                let el = f(src, &out);
+                let mut el = f(src, &out);
                 let copied = out.join(src.file_name().unwrap());
                 assert!(copied.exists(), "target missing: {}", copied.display());
+                if flush {
+                    let t = Instant::now();
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&copied)
+                        .and_then(|f| f.sync_all())
+                        .expect("flush target");
+                    el += t.elapsed();
+                }
                 println!("{set_name} | {eng_name} | run {run}: {el:?}");
-                times.push(el);
+                times[i].push(el);
                 let _ = std::fs::remove_dir_all(&out);
             }
-            rows.push((set_name, eng_name, median(&mut times)));
+        }
+        for (i, (eng_name, _)) in engines.iter().enumerate() {
+            rows.push((set_name, *eng_name, median(&mut times[i])));
         }
     }
     println!("\n| set | engine | median of {RUNS} |\n|---|---|---|");

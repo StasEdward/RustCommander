@@ -1,4 +1,4 @@
-# Metrics
+﻿# Metrics
 
 Recorded at the end of each milestone (see PLAN.md section 6).
 
@@ -95,18 +95,20 @@ Dev PC: 32 logical CPUs, all drives SSD (2× NVMe, 1× SATA), warm cache, releas
 - Release exe: 912,384 bytes.
 
 ## Copy engine vs IFileOperation (2026-12-08)
-Dev PC: 32 logical CPUs (available_parallelism); C: Corsair MP700 PRO XT NVMe, D: Samsung 990 PRO NVMe, E: Samsung 870 EVO SATA. Release build, warm cache, `examples/copy_bench.rs` (median of 3, targets deleted between runs, data written with real bytes). Small set = one folder of 2,000 x 4 KiB files (one top-level item); large = one 2 GiB file. IFileOperation runs with owner 0 and the flags `fileop` already uses.
+Dev PC: 32 logical CPUs (available_parallelism); C: Corsair MP700 PRO XT NVMe, D: Samsung 990 PRO NVMe, E: Samsung 870 EVO SATA. Release build of the committed `examples/copy_bench.rs`, median of 3, targets deleted between runs, sources written with real bytes. Small set = one folder of 2,000 x 4 KiB files (one top-level item); large = one 2 GiB file. IFileOperation runs with owner 0 and the flags `fileop` already uses. Within each run the two engines alternate (new, then IFileOperation); for the 2 GiB file the target is opened and flushed (`FlushFileBuffers`) after each copy and that time is added, for both engines.
 
 | set | path | engine | median |
 |---|---|---|---|
-| 2,000 x 4 KiB folder | C: -> C: | new engine | 506 ms |
-| 2,000 x 4 KiB folder | C: -> C: | IFileOperation | 3,800 ms |
-| 2,000 x 4 KiB folder | C: -> D: | new engine | 158 ms |
-| 2,000 x 4 KiB folder | C: -> D: | IFileOperation | 3,477 ms |
-| 2 GiB file | C: -> C: | new engine | 436 ms |
-| 2 GiB file | C: -> C: | IFileOperation | 613 ms |
-| 2 GiB file | C: -> D: | new engine | 474 ms |
-| 2 GiB file | C: -> D: | IFileOperation | 607 ms |
+| 2,000 x 4 KiB folder | C: -> C: | new engine | 522 ms |
+| 2,000 x 4 KiB folder | C: -> C: | IFileOperation | 3,852 ms |
+| 2,000 x 4 KiB folder | C: -> D: | new engine | 160 ms |
+| 2,000 x 4 KiB folder | C: -> D: | IFileOperation | 3,526 ms |
+| 2 GiB file | C: -> C: | new engine | 525 ms |
+| 2 GiB file | C: -> C: | IFileOperation | 957 ms |
+| 2 GiB file | C: -> D: | new engine | 538 ms |
+| 2 GiB file | C: -> D: | IFileOperation | 1,152 ms |
 
-- Small files: the new engine is 7.5x (same disk) and 22x (C: -> D:) faster, as expected.
-- Large file: the expected "within +/-10%" did not hold as stated; the new engine was 29% (same disk) and 22% (C: -> D:) faster. Not tuned. Its first run was slow (768 and 964 ms) and later runs were 420-474 ms; 2 GiB in under a second is far above the drives' sustained write speed, so these are page-cache/write-behind numbers and mostly show the difference in copy method and buffering, not raw disk speed.
+- Small files: the new engine is 7x (same disk) and 22x (C: -> D:) faster, as expected. Part of that gap is not engine speed: IFileOperation also builds its progress UI and undo records and runs shell hooks per item, and the new engine does none of that.
+- Large file: the expected "within +/-10%" did not hold; the new engine is 1.8x (same disk) and 2.1x (C: -> D:) faster after the flush step. Not tuned. Treat this as unreliable as a speed claim: a 2 GiB copy ending in under a second is mostly into the page cache, the flush only covers what is still dirty when it runs, and the first run of the new engine is slower (749 and 831 ms) than the rest. The difference may come from how much each engine leaves unwritten when it reports done, not from copy speed.
+- Warm cache only: source files were just written and are in the page cache; cold-cache reads are not measured.
+- Only 3 runs per cell, one machine.
