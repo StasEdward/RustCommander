@@ -103,6 +103,36 @@ pub fn question(s: &Session, archive_changed: bool) -> String {
     q
 }
 
+/// The exit question: `changed` copies not saved into their archives (Yes/No/Cancel), and
+/// `open` copies still open in an editor without a change yet (their temp folder goes at
+/// exit). None when there is nothing to ask.
+pub fn exit_text(changed: usize, open: usize) -> Option<String> {
+    let open_line = match open {
+        0 => None,
+        1 => Some("1 file opened with F4 is still open in an editor".to_string()),
+        n => Some(format!(
+            "{n} files opened with F4 are still open in an editor"
+        )),
+    };
+    let open_line = open_line
+        .map(|l| format!("{l}; what is saved there after exit does not reach the archive."));
+    match (changed, open_line) {
+        (0, None) => None,
+        (0, Some(l)) => Some(format!("{l}\n\nExit anyway?")),
+        (n, l) => {
+            let head = if n == 1 {
+                "1 edited file is not saved into its archive.".to_string()
+            } else {
+                format!("{n} edited files are not saved into their archives.")
+            };
+            let l = l.map_or_else(String::new, |l| format!("\n{l}"));
+            Some(format!(
+                "{head}{l}\n\nYes: update the archives, then exit.\nNo: exit without saving.\nCancel: keep working."
+            ))
+        }
+    }
+}
+
 /// Sessions whose edits may still need saving.
 pub fn pending(sessions: &[Session]) -> usize {
     sessions
@@ -241,6 +271,22 @@ mod tests {
         assert!(q.contains("The archive changed on disk since the file was opened."));
         s.encrypted = true;
         assert!(question(&s, false).contains("without a password"));
+    }
+
+    #[test]
+    fn exit_texts() {
+        assert_eq!(exit_text(0, 0), None);
+        let t = exit_text(2, 0).unwrap();
+        assert!(t.starts_with("2 edited files are not saved into their archives."));
+        assert!(t.contains("Yes: update the archives, then exit."));
+        assert!(!t.contains("still open"));
+        let t = exit_text(1, 1).unwrap();
+        assert!(t.starts_with("1 edited file is not saved into its archive."));
+        assert!(t.contains("1 file opened with F4 is still open in an editor"));
+        let t = exit_text(0, 3).unwrap();
+        assert!(t.starts_with("3 files opened with F4 are still open in an editor"));
+        assert!(t.ends_with("Exit anyway?"));
+        assert!(!t.contains("Yes:"));
     }
 
     #[test]

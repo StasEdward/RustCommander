@@ -7,7 +7,7 @@
 //! uses, so sanitized names still match. New names are stored with `/`.
 
 use super::extract::{CHUNK, free_space_ok};
-use super::{E_DAMAGED, io_hr, names};
+use super::{E_DAMAGED, E_DUPLICATE_NAMES, io_hr, names};
 use crate::copy::file::{Control, Counters, E_ABORTED};
 use crate::path::WPath;
 use std::collections::HashSet;
@@ -172,6 +172,71 @@ fn local_parts(_: u64) -> Option<(u16, u8, u8, u8, u8, u8)> {
 
 /// Rewrites `archive` with `changes` (see the module doc). The caller holds the archive's
 /// write gate and has settled conflicts.
+/// The entry count of the zip's end of central directory record (Zip64 one when needed),
+/// or None when it cannot be read.
+fn cd_entry_count(file: &std::fs::File, size: u64) -> Option<u64> {
+    use std::io::{Seek, SeekFrom};
+    const EOCD: [u8; 4] = [0x50, 0x4b, 5, 6];
+    const LOCATOR: [u8; 4] = [0x50, 0x4b, 6, 7];
+    const EOCD64: [u8; 4] = [0x50, 0x4b, 6, 6];
+    let mut f = file;
+    let tail_len = size.min(22 + 0xFFFF);
+    f.seek(SeekFrom::Start(size - tail_len)).ok()?;
+    let mut tail = vec![0u8; tail_len as usize];
+    f.read_exact(&mut tail).ok()?;
+    let pos = (0..=tail.len().checked_sub(22)?)
+        .rev()
+        .find(|&i| tail[i..i + 4] == EOCD)?;
+    let total = u16::from_le_bytes([tail[pos + 10], tail[pos + 11]]);
+    if total != 0xFFFF {
+        return Some(u64::from(total));
+    }
+    let loc = pos.checked_sub(20)?;
+    if tail[loc..loc + 4] != LOCATOR {
+        return None;
+    }
+    let offset = u64::from_le_bytes(tail[loc + 8..loc + 16].try_into().ok()?);
+    f.seek(SeekFrom::Start(offset)).ok()?;
+    let mut rec = [0u8; 56];
+    f.read_exact(&mut rec).ok()?;
+    if rec[0..4] != EOCD64 {
+        return None;
+    }
+    Some(u64::from_le_bytes(rec[32..40].try_into().ok()?))
+}
+
+/// `E_DUPLICATE_NAMES` when a change touches an entry whose name another entry also has,
+/// differing only in case (`readme.txt` and `README.TXT`): matching by name could not
+/// tell them apart, and the one the user did not pick would be changed too.
+fn refuse_case_clashes<R: Read + std::io::Seek>(
+    src: &mut zip::ZipArchive<R>,
+    changes: &[ZipChange],
+) -> Result<(), i32> {
+    let mut count: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for i in 0..src.len() {
+        let f = src.by_index_raw(i).map_err(|e| zip_err(&e))?;
+        if let Some(n) = norm(&f.name().map_err(|e| zip_err(&e))?) {
+            *count.entry(n).or_default() += 1;
+        }
+    }
+    let touched = |n: &String| {
+        changes.iter().any(|c| match c {
+            ZipChange::AddFile { inner, .. }
+            | ZipChange::AddDir { inner }
+            | ZipChange::Delete { inner } => *n == upper(inner),
+            ZipChange::Rename { from, .. } | ZipChange::Copy { from, .. } => *n == upper(from),
+            ZipChange::DeleteTree { inner } => in_tree(n, inner),
+            ZipChange::RenameTree { from, .. } | ZipChange::CopyTree { from, .. } => {
+                in_tree(n, from)
+            }
+        })
+    };
+    if count.iter().any(|(n, k)| *k > 1 && touched(n)) {
+        return Err(E_DUPLICATE_NAMES);
+    }
+    Ok(())
+}
+
 pub fn rewrite(
     archive: &WPath,
     changes: &[ZipChange],
@@ -203,7 +268,14 @@ pub fn rewrite(
     {
         return Err(E_DISK_FULL);
     }
+    let stored_count = cd_entry_count(&file, size);
     let mut src = zip::ZipArchive::new(BufReader::new(file)).map_err(|e| zip_err(&e))?;
+    // The reader keeps one of several entries with the same name: a rewrite would lose
+    // the others.
+    if stored_count.is_some_and(|n| n != src.len() as u64) {
+        return Err(E_DUPLICATE_NAMES);
+    }
+    refuse_case_clashes(&mut src, changes)?;
     let temp = temp_path(&path);
     let out = std::fs::OpenOptions::new()
         .write(true)
@@ -778,5 +850,61 @@ mod tests {
         assert_eq!(f.external_attributes() & 0x1, 0x1, "read-only kept");
         let dt = f.last_modified().unwrap();
         assert_eq!(dt.year(), 2023);
+    }
+
+    #[test]
+    fn names_differing_in_case_are_refused() {
+        let t = TempDir::new("zw-case");
+        let z = t.file("a.zip");
+        zip_of(
+            &z,
+            &[
+                ("readme.txt", b"lower"),
+                ("README.TXT", b"UPPER"),
+                ("x.txt", b"xxxxx"),
+            ],
+        );
+        let before = std::fs::read(&z).unwrap();
+        let r = go(
+            &z,
+            &[ZipChange::Delete {
+                inner: "readme.txt".into(),
+            }],
+        );
+        assert_eq!(r, Err(E_DUPLICATE_NAMES));
+        assert_eq!(std::fs::read(&z).unwrap(), before, "unchanged");
+        // A change that does not touch them still works.
+        go(
+            &z,
+            &[ZipChange::Delete {
+                inner: "x.txt".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(names(&z), ["readme.txt", "README.TXT"]);
+    }
+
+    #[test]
+    fn identical_names_are_refused() {
+        // Two entries named a.txt: the reader shows one, a rewrite would drop the other.
+        let t = TempDir::new("zw-dup");
+        let z = t.file("a.zip");
+        zip_of(&z, &[("a.txt", b"one"), ("b.txt", b"bbb")]);
+        // Rename b.txt to a.txt in place (same length) in both headers.
+        let mut bytes = std::fs::read(&z).unwrap();
+        for i in 0..bytes.len() - 5 {
+            if &bytes[i..i + 5] == b"b.txt" {
+                bytes[i] = b'a';
+            }
+        }
+        std::fs::write(&z, &bytes).unwrap();
+        let r = go(
+            &z,
+            &[ZipChange::AddDir {
+                inner: "New".into(),
+            }],
+        );
+        assert_eq!(r, Err(E_DUPLICATE_NAMES));
+        assert_eq!(std::fs::read(&z).unwrap(), bytes, "unchanged");
     }
 }

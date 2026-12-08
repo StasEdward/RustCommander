@@ -272,6 +272,21 @@ fn rename_change(
     }
 }
 
+/// Renaming `old` to `new` in the zip folder `loc` would land on another entry (names
+/// match case-insensitively, as in the panel); a change of case of `old` itself is fine.
+fn zip_rename_clash(
+    loc: &ArchiveLoc,
+    ix: &sc_core::archive::ArchiveIndex,
+    old: &[u16],
+    new: &str,
+) -> bool {
+    let same_entry = String::from_utf16_lossy(old).to_uppercase() == new.to_uppercase();
+    let target: Vec<u16> = inner_join(loc, &new.encode_utf16().collect::<Vec<u16>>())
+        .encode_utf16()
+        .collect();
+    !same_entry && ix.get(&target).is_some()
+}
+
 fn only_zip_text() -> String {
     "Only zip archives can be changed".to_string()
 }
@@ -2386,42 +2401,41 @@ impl MainWindow {
         if self.exiting.get() || edit_session::pending(&self.edit_sessions.borrow()) == 0 {
             return true;
         }
-        let unsaved: Vec<u64> = self
-            .edit_sessions
-            .borrow()
-            .iter()
-            .filter(|s| {
-                matches!(
+        let (unsaved, open): (Vec<u64>, usize) = {
+            let sessions = self.edit_sessions.borrow();
+            let mut unsaved = Vec::new();
+            let mut open = 0;
+            for s in sessions.iter() {
+                let live = matches!(
                     s.state,
                     EditState::Editing | EditState::WaitingDone | EditState::Changed
-                )
-            })
-            .filter(|s| edit_session::changed(s, edit_session::stamp(&s.temp)))
-            .map(|s| s.id)
-            .collect();
-        if unsaved.is_empty() {
+                );
+                if !live {
+                    continue;
+                }
+                if edit_session::changed(s, edit_session::stamp(&s.temp)) {
+                    unsaved.push(s.id);
+                } else if s.state != EditState::Changed {
+                    open += 1; // the editor (or its Done box) is still up
+                }
+            }
+            (unsaved, open)
+        };
+        let Some(text) = edit_session::exit_text(unsaved.len(), open) else {
+            return true;
+        };
+        let text = wide(&text);
+        let style = if unsaved.is_empty() {
+            MB_OKCANCEL | MB_ICONWARNING
+        } else {
+            MB_YESNOCANCEL | MB_ICONWARNING
+        };
+        // SAFETY: valid HWND and NUL-terminated strings; no borrow is held.
+        let answer =
+            unsafe { MessageBoxW(Some(self.hwnd()), PCWSTR(text.as_ptr()), APP_TITLE, style) };
+        if answer == IDOK {
             return true;
         }
-        let head = if unsaved.len() == 1 {
-            "1 edited file is not saved into its archive.".to_string()
-        } else {
-            format!(
-                "{} edited files are not saved into their archives.",
-                unsaved.len()
-            )
-        };
-        let text = wide(&format!(
-            "{head}\n\nYes: update the archives, then exit.\nNo: exit without saving.\nCancel: keep working."
-        ));
-        // SAFETY: valid HWND and NUL-terminated strings.
-        let answer = unsafe {
-            MessageBoxW(
-                Some(self.hwnd()),
-                PCWSTR(text.as_ptr()),
-                APP_TITLE,
-                MB_YESNOCANCEL | MB_ICONWARNING,
-            )
-        };
         if answer == IDNO {
             for s in self.edit_sessions.borrow_mut().iter_mut() {
                 if unsaved.contains(&s.id) {
@@ -4785,6 +4799,10 @@ impl MainWindow {
         if let Some((loc, ix)) = self.zip_panel(r.panel) {
             let old_inner: Vec<u16> = inner_join(&loc, &r.name).encode_utf16().collect();
             let is_dir = ix.get(&old_inner).is_some_and(|e| e.entry.is_dir());
+            if zip_rename_clash(&loc, &ix, &r.name, new) {
+                self.set_error(r.panel, format!("Rename: {new} already exists"));
+                return;
+            }
             self.start_archive_edit(
                 r.panel,
                 &loc,
@@ -6731,6 +6749,31 @@ mod tests {
         assert_eq!(p.get(&a), Some(sc_core::archive::Password::new("1")));
         p.forget(&a);
         assert!(p.get(&a).is_none());
+    }
+
+    #[test]
+    fn zip_rename_onto_existing_name_is_a_clash() {
+        let loc = ArchiveLoc {
+            archive: WPath::parse(r"C:\a.zip").unwrap(),
+            inner: "sub".encode_utf16().collect(),
+        };
+        let ix = sc_core::archive::index::from_raw_for_tests(&[
+            ("sub/f.txt", false),
+            ("sub/b.txt", false),
+            ("sub/d/", true),
+        ]);
+        let f: Vec<u16> = "f.txt".encode_utf16().collect();
+        assert!(zip_rename_clash(&loc, &ix, &f, "b.txt"), "exact name");
+        assert!(
+            zip_rename_clash(&loc, &ix, &f, "B.TXT"),
+            "same name in another case"
+        );
+        assert!(zip_rename_clash(&loc, &ix, &f, "d"), "a folder");
+        assert!(
+            !zip_rename_clash(&loc, &ix, &f, "F.TXT"),
+            "only its own case changes"
+        );
+        assert!(!zip_rename_clash(&loc, &ix, &f, "g.txt"));
     }
 
     #[test]

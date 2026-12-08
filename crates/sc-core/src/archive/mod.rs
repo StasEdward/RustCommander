@@ -43,6 +43,9 @@ pub const E_PASSWORD_REQUIRED: i32 = 0xA000_0017_u32 as i32;
 pub const E_WRONG_PASSWORD: i32 = 0xA000_0018_u32 as i32;
 /// The format cannot tell a wrong password from damaged data.
 pub const E_WRONG_PASSWORD_OR_DAMAGED: i32 = 0xA000_0019_u32 as i32;
+/// The zip has entries with one name (or names differing only in case) that a change
+/// would touch or lose: it is not changed.
+pub const E_DUPLICATE_NAMES: i32 = 0xA000_001C_u32 as i32;
 /// A volume of a multi-volume archive is not there (callers add its name when they know it).
 pub const E_VOLUME_MISSING: i32 = 0xA000_001A_u32 as i32;
 pub const E_MEMORY_LIMIT: i32 = 0xA000_001B_u32 as i32;
@@ -93,6 +96,9 @@ pub fn error_text(hr: i32) -> Option<&'static str> {
         E_DAMAGED => "The archive is damaged",
         E_READ_ONLY => "Archives are read-only",
         E_CHANGED => "The archive changed on disk; open it again",
+        E_DUPLICATE_NAMES => {
+            "The archive has several entries with this name (or names differing only in case); it was not changed"
+        }
         E_PASSWORD_REQUIRED => "Password required",
         E_WRONG_PASSWORD => "Wrong password",
         E_WRONG_PASSWORD_OR_DAMAGED => "Wrong password or the archive is damaged",
@@ -656,6 +662,7 @@ pub(crate) mod tests {
             E_DAMAGED,
             E_READ_ONLY,
             E_CHANGED,
+            E_DUPLICATE_NAMES,
             E_PASSWORD_REQUIRED,
             E_WRONG_PASSWORD,
             E_WRONG_PASSWORD_OR_DAMAGED,

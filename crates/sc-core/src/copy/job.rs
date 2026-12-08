@@ -980,19 +980,22 @@ fn move_out_of_zip(
             continue;
         };
         let files: Vec<&PlanFile> = plan.files.iter().filter(|f| under(&f.source, s)).collect();
+        // A link inside the archive is not extracted: it, and its folders, stay.
         let all_out = files.iter().all(|f| !not_done.contains(&up(&f.source)))
-            && !plan.unreadable.iter().any(|(p, _)| under(p, s));
+            && !plan.unreadable.iter().any(|(p, _)| under(p, s))
+            && !plan.links_skipped.iter().any(|p| under(p, s));
         let is_dir = index.get(&wide(&inner)).is_some_and(|e| e.entry.is_dir());
         if all_out && spec.mask.is_match_all() {
-            changes.push(if is_dir {
+            let change = if is_dir {
                 ZipChange::DeleteTree { inner }
             } else {
                 ZipChange::Delete { inner }
-            });
+            };
+            changes.push((s.clone(), change));
         } else {
             for f in files.iter().filter(|f| !not_done.contains(&up(&f.source))) {
                 if let Some(i) = inner_of(archive, &f.source) {
-                    changes.push(ZipChange::Delete { inner: i });
+                    changes.push((f.source.clone(), ZipChange::Delete { inner: i }));
                 }
             }
         }
@@ -1004,6 +1007,18 @@ fn move_out_of_zip(
         summary.state = JobState::Cancelled;
         return summary;
     };
+    // Written to meanwhile (a writer waiting while this extracted got the archive first):
+    // what was extracted may no longer be what is in it. Nothing is deleted; the items
+    // are listed as not moved.
+    if crate::archive::extract::check_unchanged(index).is_err() {
+        summary.failed.extend(
+            changes
+                .into_iter()
+                .map(|(p, _)| (p, crate::archive::E_CHANGED)),
+        );
+        return summary;
+    }
+    let changes: Vec<ZipChange> = changes.into_iter().map(|(_, c)| c).collect();
     let empty = Plan::default();
     let job = Job::new(id, spec, sh, events, wake, &empty);
     let lane = Arc::new(Lane::default());
@@ -3998,6 +4013,79 @@ mod tests {
             "skipped: stays in the zip"
         );
         assert_eq!(std::fs::read(t.path("dst\\b.txt")).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn move_out_keeps_entries_changed_during_extraction() {
+        use crate::archive::zip_write::{ZipChange, rewrite};
+        let t = Tmp::new("zw_move_changed");
+        let z = t.path("a.zip");
+        zip_with(&z, &[("a.txt", b"aaa"), ("b.txt", b"bbb")]);
+        t.file("dst\\b.txt", b"mine");
+        t.file("newer", b"NEWER");
+        let mut spec = archive_spec(&z, &["a.txt", "b.txt"], t.w("dst"), OverwriteMode::Ask);
+        spec.kind = Kind::Move;
+        let out = run(spec, |h, ev| {
+            if let JobEvent::Conflict(_) = ev {
+                // Someone saves a.txt into the zip while the move waits (an F4 save-back
+                // that got the archive right after the extraction let go of it).
+                let change = ZipChange::AddFile {
+                    inner: "a.txt".into(),
+                    source: t.w("newer"),
+                    mtime: 0,
+                    attrs: 0,
+                };
+                rewrite(
+                    &wp(&z),
+                    &[change],
+                    &Control::default(),
+                    &Counters::default(),
+                )
+                .unwrap();
+                h.answer_conflict(ConflictAnswer::Skip);
+            }
+        });
+        assert_ne!(out.summary.state, JobState::Running);
+        assert_eq!(
+            zip_read(&z, "a.txt").unwrap(),
+            b"NEWER",
+            "the write that came in meanwhile is not deleted"
+        );
+        assert_eq!(zip_read(&z, "b.txt").unwrap(), b"bbb");
+    }
+
+    #[test]
+    fn move_out_keeps_link_entries() {
+        let t = Tmp::new("zw_move_link");
+        let z = t.path("a.zip");
+        {
+            let mut w = zip::ZipWriter::new(std::fs::File::create(&z).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            w.add_directory("d/", o).unwrap();
+            w.start_file("d/x.txt", o).unwrap();
+            std::io::Write::write_all(&mut w, b"xx").unwrap();
+            w.add_symlink("d/l", "x.txt", o).unwrap();
+            w.add_symlink("top", "d/x.txt", o).unwrap();
+            w.finish().unwrap();
+        }
+        for item in ["d", "top"] {
+            let mut spec = archive_spec(&z, &[item], t.w("dst"), OverwriteMode::Ask);
+            spec.kind = Kind::Move;
+            let out = run(spec, no_questions);
+            assert_ne!(out.summary.state, JobState::Running);
+        }
+        assert_eq!(std::fs::read(t.path("dst\\d\\x.txt")).unwrap(), b"xx");
+        assert!(zip_read(&z, "d/x.txt").is_none(), "extracted: moved out");
+        let za = zip::ZipArchive::new(std::fs::File::open(&z).unwrap()).unwrap();
+        let names: Vec<String> = za.file_names().map(|n| n.unwrap().to_string()).collect();
+        assert!(
+            names.iter().any(|n| n == "d/l"),
+            "link not extracted: stays {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n == "top"),
+            "link not extracted: stays {names:?}"
+        );
     }
 
     #[test]
