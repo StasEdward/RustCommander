@@ -220,6 +220,58 @@ impl Passwords {
     }
 }
 
+/// `loc.inner` joined with `name` (`\`-separated inner path).
+fn inner_join(loc: &ArchiveLoc, name: &[u16]) -> String {
+    let mut inner = String::from_utf16_lossy(&loc.inner);
+    if !inner.is_empty() {
+        inner.push('\\');
+    }
+    inner.push_str(&String::from_utf16_lossy(name));
+    inner
+}
+
+/// F8 inside a zip: folders go with everything below them.
+fn zip_changes_for_delete(
+    loc: &ArchiveLoc,
+    names: &[Vec<u16>],
+    index: &sc_core::archive::ArchiveIndex,
+) -> Vec<sc_core::archive::zip_write::ZipChange> {
+    use sc_core::archive::zip_write::ZipChange;
+    names
+        .iter()
+        .map(|n| {
+            let inner = inner_join(loc, n);
+            let w: Vec<u16> = inner.encode_utf16().collect();
+            if index.get(&w).is_some_and(|e| e.entry.is_dir()) {
+                ZipChange::DeleteTree { inner }
+            } else {
+                ZipChange::Delete { inner }
+            }
+        })
+        .collect()
+}
+
+/// Rename inside a zip (a folder renames everything below it).
+fn rename_change(
+    loc: &ArchiveLoc,
+    old: &[u16],
+    new: &str,
+    is_dir: bool,
+) -> sc_core::archive::zip_write::ZipChange {
+    use sc_core::archive::zip_write::ZipChange;
+    let from = inner_join(loc, old);
+    let to = inner_join(loc, &new.encode_utf16().collect::<Vec<u16>>());
+    if is_dir {
+        ZipChange::RenameTree { from, to }
+    } else {
+        ZipChange::Rename { from, to }
+    }
+}
+
+fn only_zip_text() -> String {
+    "Only zip archives can be changed".to_string()
+}
+
 /// What a tab inside an archive is saved as: inside an archive with encrypted names, the
 /// archive's folder with the cursor on it (no inner name reaches the INI); else the path
 /// itself with the archive keys.
@@ -2088,6 +2140,66 @@ impl MainWindow {
         remember_in(&mut known, archive, &|a| in_use.contains(a));
     }
 
+    /// The zip archive panel `idx` shows, with its index; None outside archives and for
+    /// other formats.
+    fn zip_panel(&self, idx: usize) -> Option<(ArchiveLoc, Arc<sc_core::archive::ArchiveIndex>)> {
+        let st = self.panels[idx].st();
+        let loc = st.archive.clone()?;
+        let ix = st.archive_index.clone()?;
+        (ix.format == sc_core::archive::Format::Zip).then_some((loc, ix))
+    }
+
+    /// `p` is an archive's root or a folder inside it (from the cached index).
+    fn archive_dir_exists(&self, p: &WPath) -> bool {
+        let Some(loc) = self.archive_location(p) else {
+            return false;
+        };
+        if loc.inner.is_empty() {
+            return true;
+        }
+        let password = self.password_for(&loc.archive);
+        let no = std::sync::atomic::AtomicBool::new(false);
+        sc_core::archive::index_for(&loc.archive, password.as_ref(), &no)
+            .is_ok_and(|ix| ix.get(&loc.inner).is_some_and(|e| e.entry.is_dir()))
+    }
+
+    /// Inside an archive that is not a zip: says so and returns true (nothing is changed).
+    fn refuse_unless_zip(&self, idx: usize) -> bool {
+        if self.panels[idx].st().archive.is_none() || self.zip_panel(idx).is_some() {
+            return false;
+        }
+        self.set_error(idx, only_zip_text());
+        true
+    }
+
+    /// Runs `changes` on the zip panel `idx` shows, as a job (progress window, waits for
+    /// other work on the archive).
+    fn start_archive_edit(
+        &self,
+        idx: usize,
+        loc: &ArchiveLoc,
+        changes: Vec<sc_core::archive::zip_write::ZipChange>,
+    ) {
+        let Some(base) = self.panels[idx].st().model.path().cloned() else {
+            return;
+        };
+        let spec = JobSpec {
+            kind: Kind::Copy,
+            sources: Vec::new(),
+            source_archive: None,
+            password: None,
+            target_archive: None,
+            archive_edit: Some(sc_core::copy::ArchiveEdit {
+                archive: loc.archive.clone(),
+                changes,
+            }),
+            target: Target::Into(base.clone()),
+            mask: MaskSet::parse("*.*"),
+            mode: OverwriteMode::Ask,
+        };
+        self.start_copy_job(idx, base, spec, false);
+    }
+
     /// Shows "Archives are read-only" and returns true when panel `idx` is inside one.
     fn refuse_in_archive(&self, idx: usize) -> bool {
         if self.panels[idx].st().archive.is_none() {
@@ -3932,8 +4044,8 @@ impl MainWindow {
             return; // exit is waiting for the running jobs to stop
         }
         let in_archive = self.panels[idx].st().archive.clone();
-        if is_move && in_archive.is_some() {
-            self.set_error(idx, read_only_text());
+        if is_move && in_archive.is_some() && self.zip_panel(idx).is_none() {
+            self.set_error(idx, only_zip_text());
             return;
         }
         let Some((base, names)) = self.selection(idx) else {
@@ -3985,21 +4097,25 @@ impl MainWindow {
         }
         let sources: Vec<WPath> = names.iter().map(|n| base.join(n)).collect();
         let input = copy_dialog::absolutize(&choice.target, &base);
-        let target = match names::resolve_target(&input, &base, &sources, &wpath_is_dir) {
+        // A folder inside an archive counts as a folder (it is not one on disk).
+        let is_dir = |p: &WPath| wpath_is_dir(p) || self.archive_dir_exists(p);
+        let target = match names::resolve_target(&input, &base, &sources, &is_dir) {
             Ok(t) => t,
             Err(e) => {
                 self.set_error(idx, format!("{verb}: {e}"));
                 return;
             }
         };
-        // Nothing is ever written into an archive (F5 into the other panel's archive, or a
-        // plain name for an item inside one).
+        // Into an archive: zip only (the job refuses others), never from another archive.
         let target_dir = match &target {
             Target::Into(dir) => dir.clone(),
             Target::As(path) => path.parent().map_or_else(|| path.clone(), |(d, _)| d),
         };
-        if self.archive_location(&target_dir).is_some() {
-            self.set_error(idx, read_only_text());
+        let target_archive = self.archive_location(&target_dir).map(|l| l.archive);
+        if let (Some(t), Some(s)) = (&target_archive, &in_archive)
+            && sc_core::archive::set_key(t) != sc_core::archive::set_key(&s.archive)
+        {
+            self.set_error(idx, "Copying between archives is not supported yet".into());
             return;
         }
         // The resolved absolute target goes to the history, not the text as typed.
@@ -4040,7 +4156,7 @@ impl MainWindow {
             sources,
             source_archive: in_archive.map(|l| l.archive),
             password,
-            target_archive: None,
+            target_archive,
             archive_edit: None,
             target,
             mask: MaskSet::parse(&choice.mask),
@@ -4057,9 +4173,10 @@ impl MainWindow {
             // have been open when it began).
             return;
         }
-        let verb = match spec.kind {
-            Kind::Copy => "Copy",
-            Kind::Move => "Move",
+        let verb = match (&spec.archive_edit, spec.kind) {
+            (Some(_), _) => "Update",
+            (None, Kind::Copy) => "Copy",
+            (None, Kind::Move) => "Move",
         };
         let (dest, new_name) = match &spec.target {
             Target::Into(dir) => (dir.clone(), None),
@@ -4071,9 +4188,10 @@ impl MainWindow {
                 }
             },
         };
-        let from = match spec.sources.as_slice() {
-            [one] => one.to_string(),
-            many => format!("{} items in {base}", many.len()),
+        let from = match (&spec.archive_edit, spec.sources.as_slice()) {
+            (Some(e), _) => e.archive.to_string(),
+            (None, [one]) => one.to_string(),
+            (None, many) => format!("{} items in {base}", many.len()),
         };
         let to = match &spec.target {
             Target::Into(dir) => folder_text(&dir.to_string()),
@@ -4261,7 +4379,7 @@ impl MainWindow {
     /// cursor in place (TC style). The box covers the name and extension columns and
     /// starts with the name without its extension selected.
     fn rename(&self, idx: usize) {
-        if self.refuse_in_archive(idx) {
+        if self.refuse_unless_zip(idx) {
             return;
         }
         // Only one box at a time: a box still open elsewhere is accepted first.
@@ -4380,6 +4498,16 @@ impl MainWindow {
             return;
         }
         let new_w: Vec<u16> = new.encode_utf16().collect();
+        if let Some((loc, ix)) = self.zip_panel(r.panel) {
+            let old_inner: Vec<u16> = inner_join(&loc, &r.name).encode_utf16().collect();
+            let is_dir = ix.get(&old_inner).is_some_and(|e| e.entry.is_dir());
+            self.start_archive_edit(
+                r.panel,
+                &loc,
+                vec![rename_change(&loc, &r.name, new, is_dir)],
+            );
+            return;
+        }
         let op = FileOp::Rename {
             source: r.base.join(&r.name).as_wide().to_vec(),
             new_name: new_w.clone(),
@@ -4571,9 +4699,14 @@ impl MainWindow {
             return None;
         }
         let st = self.panels[idx].try_st()?;
-        // Inside an archive nothing can be renamed: the click just stays a click (no
+        // Inside an archive only zips can be renamed; elsewhere the click stays a click (no
         // "read-only" message for something the user did not ask for).
-        (st.archive.is_none() && matches!(st.model.row(row), Some(Row::Entry(..)))).then_some(row)
+        let writable = st.archive.is_none()
+            || st
+                .archive_index
+                .as_ref()
+                .is_some_and(|ix| ix.format == sc_core::archive::Format::Zip);
+        (writable && matches!(st.model.row(row), Some(Row::Entry(..)))).then_some(row)
     }
 
     /// Starts the rename only after the double-click time, so a double click still opens.
@@ -4615,7 +4748,27 @@ impl MainWindow {
 
     /// F7: new folder in the active panel.
     fn new_folder(&self, idx: usize) {
-        if self.refuse_in_archive(idx) {
+        if self.refuse_unless_zip(idx) {
+            return;
+        }
+        if let Some((loc, _)) = self.zip_panel(idx) {
+            let Some(name) = self.ask("New folder", "Folder name:", "", None) else {
+                return;
+            };
+            let name = name.trim().to_string();
+            if name.is_empty() || !inline_edit::is_valid_name(&name) {
+                self.set_error(
+                    idx,
+                    "New folder: a name cannot contain \\ / : * ? \" < > |".into(),
+                );
+                return;
+            }
+            let inner = inner_join(&loc, &name.encode_utf16().collect::<Vec<u16>>());
+            self.start_archive_edit(
+                idx,
+                &loc,
+                vec![sc_core::archive::zip_write::ZipChange::AddDir { inner }],
+            );
             return;
         }
         let Some(base) = self.panels[idx].st().model.path().cloned() else {
@@ -4639,7 +4792,33 @@ impl MainWindow {
     /// F8 / Del: to the Recycle Bin after our confirmation. Shift: permanently (the
     /// shell asks for confirmation itself).
     fn delete(&self, idx: usize, permanent: bool) {
-        if self.refuse_in_archive(idx) {
+        if self.refuse_unless_zip(idx) {
+            return;
+        }
+        if let Some((loc, ix)) = self.zip_panel(idx) {
+            let Some((_, names)) = self.selection(idx) else {
+                return;
+            };
+            let archive_name = loc.archive.parent().map_or_else(
+                || loc.archive.to_string(),
+                |(_, n)| String::from_utf16_lossy(&n),
+            );
+            let text = wide(&format!(
+                "Delete {} from {archive_name}? It cannot be restored.",
+                Self::describe(&names)
+            ));
+            // SAFETY: valid owner and NUL-terminated strings; no borrow is held.
+            let answer = unsafe {
+                MessageBoxW(
+                    Some(self.hwnd()),
+                    PCWSTR(text.as_ptr()),
+                    w!("Delete"),
+                    MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON1,
+                )
+            };
+            if answer == IDOK {
+                self.start_archive_edit(idx, &loc, zip_changes_for_delete(&loc, &names, &ix));
+            }
             return;
         }
         let Some((base, names)) = self.selection(idx) else {
@@ -6268,6 +6447,55 @@ mod tests {
         assert_eq!(p.get(&a), Some(sc_core::archive::Password::new("1")));
         p.forget(&a);
         assert!(p.get(&a).is_none());
+    }
+
+    #[test]
+    fn zip_delete_and_rename_changes() {
+        use sc_core::archive::zip_write::ZipChange;
+        let loc = ArchiveLoc {
+            archive: WPath::parse(r"C:\a.zip").unwrap(),
+            inner: "sub".encode_utf16().collect(),
+        };
+        let ix =
+            sc_core::archive::index::from_raw_for_tests(&[("sub/f.txt", false), ("sub/d/", true)]);
+        let names: Vec<Vec<u16>> = ["f.txt", "d"]
+            .iter()
+            .map(|n| n.encode_utf16().collect())
+            .collect();
+        assert_eq!(
+            zip_changes_for_delete(&loc, &names, &ix),
+            vec![
+                ZipChange::Delete {
+                    inner: r"sub\f.txt".into()
+                },
+                ZipChange::DeleteTree {
+                    inner: r"sub\d".into()
+                },
+            ]
+        );
+        assert_eq!(
+            rename_change(
+                &loc,
+                &"f.txt".encode_utf16().collect::<Vec<u16>>(),
+                "g.txt",
+                false
+            ),
+            ZipChange::Rename {
+                from: r"sub\f.txt".into(),
+                to: r"sub\g.txt".into()
+            }
+        );
+        let root = ArchiveLoc {
+            inner: Vec::new(),
+            ..loc
+        };
+        assert_eq!(
+            rename_change(&root, &"d".encode_utf16().collect::<Vec<u16>>(), "e", true),
+            ZipChange::RenameTree {
+                from: "d".into(),
+                to: "e".into()
+            }
+        );
     }
 
     #[test]

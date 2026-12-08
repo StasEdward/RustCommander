@@ -348,6 +348,25 @@ pub(crate) fn from_raw(format: Format, raw: Vec<RawEntry>) -> ArchiveIndex {
     }
 }
 
+/// An index of a zip with these entries (name, is a folder), for tests of other crates.
+#[doc(hidden)]
+pub fn from_raw_for_tests(entries: &[(&str, bool)]) -> ArchiveIndex {
+    let raw = entries
+        .iter()
+        .enumerate()
+        .map(|(i, (name, dir))| RawEntry {
+            name: (*name).to_string(),
+            kind: if *dir { RawKind::Dir } else { RawKind::File },
+            size: 1,
+            mtime: 0,
+            attrs: 0,
+            locator: Locator::Zip(i),
+            encrypted: false,
+        })
+        .collect();
+    from_raw(Format::Zip, raw)
+}
+
 /// Names given so far in one folder (upper-cased), and for each duplicated name the next
 /// counter to try, so many duplicates are named in linear time.
 #[derive(Default)]
