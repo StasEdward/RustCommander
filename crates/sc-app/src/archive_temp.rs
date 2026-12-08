@@ -174,7 +174,7 @@ fn extract_now_in(
     if ctl.is_cancelled() {
         return Err(E_ABORTED);
     }
-    let index = sc_core::archive::index_for(archive, &ctl.cancel)?;
+    let index = sc_core::archive::index_for(archive, None, &ctl.cancel)?;
     if ctl.is_cancelled() {
         return Err(E_ABORTED);
     }

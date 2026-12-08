@@ -76,7 +76,7 @@ pub fn extract_entry_with(
 ) -> Result<(), i32> {
     let entry = index.get(inner).ok_or(E_NOT_FOUND)?;
     check_extractable(entry)?;
-    check_unchanged(archive, index)?;
+    check_unchanged(index)?;
     match entry.locator {
         Locator::Zip(i) => {
             let mut za = match zips.take() {
@@ -135,13 +135,13 @@ pub fn extract_entry_with(
 }
 
 /// `E_CHANGED` when the archive file is no longer the one `index` was built from.
-fn check_unchanged(archive: &WPath, index: &ArchiveIndex) -> Result<(), i32> {
-    match index.stamp.first() {
-        Some((_, size, mtime)) if super::file_stamp(archive)? != (*size, *mtime) => {
-            Err(super::E_CHANGED)
-        }
-        _ => Ok(()),
-    }
+fn check_unchanged(index: &ArchiveIndex) -> Result<(), i32> {
+    // A volume that is gone or different: the index no longer describes the archive.
+    let same = index
+        .stamp
+        .iter()
+        .all(|(path, size, mtime)| super::file_stamp(path).is_ok_and(|now| now == (*size, *mtime)));
+    if same { Ok(()) } else { Err(super::E_CHANGED) }
 }
 
 /// HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND): no such entry in the archive.
@@ -402,7 +402,7 @@ pub fn for_each_in_order(
     stop: &dyn Fn() -> bool,
     f: &mut dyn FnMut(usize, &mut dyn Read) -> Result<bool, i32>,
 ) -> Result<(), i32> {
-    check_unchanged(archive, index)?;
+    check_unchanged(index)?;
     match index.format {
         Format::SevenZ => for_each_7z(archive, wanted, stop, f),
         Format::Zip => {
@@ -938,6 +938,37 @@ mod tests {
             panic!("must not read a replaced archive")
         });
         assert_eq!(r, Err(crate::archive::E_CHANGED));
+    }
+
+    #[test]
+    fn volume_replaced_after_indexing_is_refused() {
+        let t = TempDir::new("x-vol-changed");
+        for n in [
+            "multivol.part1.rar",
+            "multivol.part2.rar",
+            "multivol.part3.rar",
+        ] {
+            std::fs::copy(crate::archive::tests::rar_fixture(n), t.file(n)).unwrap();
+        }
+        let ix = index_of(&t.file("multivol.part1.rar"));
+        let f = std::fs::File::options()
+            .write(true)
+            .open(t.file("multivol.part3.rar"))
+            .unwrap();
+        f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10))
+            .unwrap();
+        drop(f);
+        let dst = t.file("out.bin");
+        let r = extract_entry(
+            &wpath(&t.file("multivol.part1.rar")),
+            &ix,
+            &w("random_4k.bin"),
+            &wpath(&dst),
+            &Control::default(),
+            &Counters::default(),
+        );
+        assert_eq!(r, Err(crate::archive::E_CHANGED));
+        assert!(!dst.exists());
     }
 
     #[test]

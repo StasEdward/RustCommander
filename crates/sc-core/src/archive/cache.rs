@@ -1,7 +1,9 @@
 //! Process-wide cache of archive indexes, so going in and out of folders inside an
-//! archive does not re-read it. Keyed by the full path, valid while the file keeps its
-//! size and modification time.
+//! archive does not re-read it. Keyed by the full path, valid while every file it was
+//! read from (all volumes of a RAR set) keeps its size and modification time. An index
+//! of an archive with encrypted names is served only to a request with the same password.
 
+use super::Password;
 use super::index::{ArchiveIndex, build_index};
 use crate::path::WPath;
 use std::sync::atomic::AtomicBool;
@@ -10,22 +12,31 @@ use std::sync::{Arc, Mutex};
 /// How many archives stay indexed at once.
 pub const CAPACITY: usize = 8;
 
-/// The index of the archive at `path`: cached if the file is unchanged, else built (on the
-/// caller's thread, outside the cache lock).
-pub fn index_for(path: &WPath, cancel: &AtomicBool) -> Result<Arc<ArchiveIndex>, i32> {
+/// The index of the archive at `path`: cached if its files are unchanged (and, for
+/// encrypted names, the password is the same), else built on the caller's thread,
+/// outside the cache lock. `password` matters only for RAR.
+pub fn index_for(
+    path: &WPath,
+    password: Option<&Password>,
+    cancel: &AtomicBool,
+) -> Result<Arc<ArchiveIndex>, i32> {
     static GLOBAL: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
     GLOBAL
         .get_or_init(|| Cache::new(CAPACITY))
-        .get(path, cancel)
+        .get(path, password, cancel)
 }
 
-/// (size, last write time) of a file: what must not change for a cached index to stay valid.
-fn stamp(path: &WPath) -> Result<(u64, std::time::SystemTime), i32> {
-    super::file_stamp(path)
+/// True while every file the index was read from is as it was.
+fn unchanged(index: &ArchiveIndex) -> bool {
+    !index.stamp.is_empty()
+        && index
+            .stamp
+            .iter()
+            .all(|(p, size, mtime)| super::file_stamp(p).is_ok_and(|now| now == (*size, *mtime)))
 }
 
-/// (upper-cased path, (size, mtime) when indexed, the index).
-type Slot = (Vec<u16>, (u64, std::time::SystemTime), Arc<ArchiveIndex>);
+/// (upper-cased path, the password it was built with, the index).
+type Slot = (Vec<u16>, Option<Password>, Arc<ArchiveIndex>);
 
 /// A small LRU of indexes; the most recently used entry is last.
 pub struct Cache {
@@ -41,29 +52,49 @@ impl Cache {
         }
     }
 
-    pub fn get(&self, path: &WPath, cancel: &AtomicBool) -> Result<Arc<ArchiveIndex>, i32> {
+    pub fn get(
+        &self,
+        path: &WPath,
+        password: Option<&Password>,
+        cancel: &AtomicBool,
+    ) -> Result<Arc<ArchiveIndex>, i32> {
         let key: Vec<u16> = path
             .to_string_lossy()
             .to_uppercase()
             .encode_utf16()
             .collect();
-        let now = stamp(path)?;
-        {
+        // A missing or locked file reports its own error.
+        super::file_stamp(path)?;
+        let hit = {
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(i) = entries.iter().position(|(k, _, _)| *k == key) {
-                let entry = entries.remove(i);
-                if entry.1 == now {
-                    let index = entry.2.clone();
-                    entries.push(entry);
-                    return Ok(index);
-                }
+            entries
+                .iter()
+                .position(|(k, _, _)| *k == key)
+                .map(|i| entries.remove(i))
+        };
+        if let Some(slot) = hit {
+            let same_password = !slot.2.headers_encrypted || slot.1.as_ref() == password;
+            // Checked outside the lock: a volume set means one stat per volume.
+            if same_password && unchanged(&slot.2) {
+                let index = slot.2.clone();
+                let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                entries.retain(|(k, _, _)| *k != key);
+                entries.push(slot);
+                return Ok(index);
+            }
+            if !same_password && unchanged(&slot.2) {
+                // Keep the good index for requests with its password.
+                let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                entries.retain(|(k, _, _)| *k != key);
+                entries.push(slot);
+                return build_index(path, password, cancel).map(Arc::new);
             }
         }
         // Built outside the lock: other archives stay available meanwhile.
-        let index = Arc::new(build_index(path, None, cancel)?);
+        let index = Arc::new(build_index(path, password, cancel)?);
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries.retain(|(k, _, _)| *k != key);
-        entries.push((key, now, index.clone()));
+        entries.push((key, password.cloned(), index.clone()));
         while entries.len() > self.capacity {
             entries.remove(0);
         }
@@ -91,8 +122,12 @@ mod tests {
         let cache = Cache::new(CAPACITY);
         let p = t.file("a.zip");
         make_zip(&p);
-        let a = cache.get(&wpath(&p), &AtomicBool::new(false)).unwrap();
-        let b = cache.get(&wpath(&p), &AtomicBool::new(false)).unwrap();
+        let a = cache
+            .get(&wpath(&p), None, &AtomicBool::new(false))
+            .unwrap();
+        let b = cache
+            .get(&wpath(&p), None, &AtomicBool::new(false))
+            .unwrap();
         assert!(Arc::ptr_eq(&a, &b));
     }
 
@@ -102,17 +137,79 @@ mod tests {
         let cache = Cache::new(CAPACITY);
         let p = t.file("a.zip");
         zip_with(&p, "old.txt");
-        let a = cache.get(&wpath(&p), &AtomicBool::new(false)).unwrap();
+        let a = cache
+            .get(&wpath(&p), None, &AtomicBool::new(false))
+            .unwrap();
         assert!(a.get(&w("old.txt")).is_some());
         zip_with(&p, "new-and-longer.txt");
         let f = std::fs::File::options().write(true).open(&p).unwrap();
         f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
             .unwrap();
         drop(f);
-        let b = cache.get(&wpath(&p), &AtomicBool::new(false)).unwrap();
+        let b = cache
+            .get(&wpath(&p), None, &AtomicBool::new(false))
+            .unwrap();
         assert!(!Arc::ptr_eq(&a, &b));
         assert!(b.get(&w("new-and-longer.txt")).is_some());
         assert!(b.get(&w("old.txt")).is_none());
+    }
+
+    fn rar(name: &str) -> WPath {
+        wpath(&crate::archive::tests::rar_fixture(name))
+    }
+
+    #[test]
+    fn encrypted_index_not_served_without_password() {
+        let cache = Cache::new(CAPACITY);
+        let p = rar("header_encrypted.rar");
+        let pw = crate::archive::Password::new("password");
+        let no = AtomicBool::new(false);
+        let a = cache.get(&p, Some(&pw), &no).unwrap();
+        assert_eq!(
+            cache.get(&p, None, &no).err(),
+            Some(crate::archive::E_PASSWORD_REQUIRED),
+            "an index built with a password is not served without it"
+        );
+        let wrong = crate::archive::Password::new("nope");
+        assert!(cache.get(&p, Some(&wrong), &no).is_err());
+        let b = cache.get(&p, Some(&pw), &no).unwrap();
+        assert!(Arc::ptr_eq(&a, &b), "same password: a hit");
+    }
+
+    #[test]
+    fn plain_index_served_regardless_of_password() {
+        let cache = Cache::new(CAPACITY);
+        let p = rar("stored.rar");
+        let no = AtomicBool::new(false);
+        let a = cache.get(&p, None, &no).unwrap();
+        let pw = crate::archive::Password::new("whatever");
+        let b = cache.get(&p, Some(&pw), &no).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+    }
+
+    #[test]
+    fn volume_change_rebuilds() {
+        let t = TempDir::new("cache-vol");
+        for n in [
+            "multivol.part1.rar",
+            "multivol.part2.rar",
+            "multivol.part3.rar",
+        ] {
+            std::fs::copy(crate::archive::tests::rar_fixture(n), t.file(n)).unwrap();
+        }
+        let cache = Cache::new(CAPACITY);
+        let p = wpath(&t.file("multivol.part1.rar"));
+        let no = AtomicBool::new(false);
+        let a = cache.get(&p, None, &no).unwrap();
+        let f = std::fs::File::options()
+            .write(true)
+            .open(t.file("multivol.part3.rar"))
+            .unwrap();
+        f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10))
+            .unwrap();
+        drop(f);
+        let b = cache.get(&p, None, &no).unwrap();
+        assert!(!Arc::ptr_eq(&a, &b), "a later volume changed: rebuilt");
     }
 
     #[test]
@@ -127,13 +224,13 @@ mod tests {
             })
             .collect();
         let first = cache
-            .get(&wpath(&paths[0]), &AtomicBool::new(false))
+            .get(&wpath(&paths[0]), None, &AtomicBool::new(false))
             .unwrap();
         for p in &paths[1..] {
-            cache.get(&wpath(p), &AtomicBool::new(false)).unwrap();
+            cache.get(&wpath(p), None, &AtomicBool::new(false)).unwrap();
         }
         let again = cache
-            .get(&wpath(&paths[0]), &AtomicBool::new(false))
+            .get(&wpath(&paths[0]), None, &AtomicBool::new(false))
             .unwrap();
         assert!(!Arc::ptr_eq(&first, &again), "the oldest entry was evicted");
     }

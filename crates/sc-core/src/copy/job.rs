@@ -525,7 +525,7 @@ fn run_job(
                 .push((a.clone(), crate::archive::E_READ_ONLY));
             return summary;
         }
-        Some(a) => match crate::archive::index_for(a, &sh.ctl.cancel) {
+        Some(a) => match crate::archive::index_for(a, None, &sh.ctl.cancel) {
             Ok(index) => Some((a.clone(), index)),
             Err(hr) => {
                 summary.state = JobState::Failed;

@@ -5480,7 +5480,7 @@ fn spawn_archive_listing(
     let spawned = std::thread::Builder::new()
         .name("sc-archive-list".into())
         .spawn(move || {
-            let events = match sc_core::archive::index_for(&loc.archive, &cancel) {
+            let events = match sc_core::archive::index_for(&loc.archive, None, &cancel) {
                 Ok(index) => match index.list(&loc.inner) {
                     Some(list) => vec![
                         ListEvent::Batch {
