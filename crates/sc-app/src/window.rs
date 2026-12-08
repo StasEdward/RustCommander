@@ -3723,6 +3723,7 @@ impl MainWindow {
             kind: if is_move { Kind::Move } else { Kind::Copy },
             sources,
             source_archive: in_archive.map(|l| l.archive),
+            password: None,
             target,
             mask: MaskSet::parse(&choice.mask),
             mode: choice.mode,

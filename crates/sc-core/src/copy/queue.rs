@@ -152,6 +152,7 @@ mod tests {
             kind: Kind::Copy,
             sources: vec![wp(src)],
             source_archive: None,
+            password: None,
             target: Target::Into(wp(into)),
             mask: MaskSet::parse("*.*"),
             mode: OverwriteMode::Ask,

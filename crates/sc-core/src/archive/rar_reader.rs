@@ -144,8 +144,19 @@ pub(crate) fn open_set(
     cancel: &AtomicBool,
 ) -> Result<RarSet, i32> {
     with_cancel(cancel, |token| {
-        let opts = || read_options(password).with_cancellation(token);
-        let open = |p: &Path| rars::ArchiveReader::read_path_with_options(p, opts());
+        // The password only for encrypted names: rars also checks it against encrypted
+        // files while parsing, and a wrong one must not hide a listing it is not needed for
+        // (it is checked again when a file is extracted).
+        let open = |p: &Path| {
+            let plain = read_options(None).with_cancellation(token);
+            match rars::ArchiveReader::read_path_with_options(p, plain) {
+                Err(e) if e.kind() == rars::ErrorKind::PasswordRequired && password.is_some() => {
+                    let opts = read_options(password).with_cancellation(token);
+                    rars::ArchiveReader::read_path_with_options(p, opts)
+                }
+                other => other,
+            }
+        };
         let entered_p = std_path(entered);
         let first = first_volume(&entered_p);
         let mut missing = None;
@@ -454,6 +465,15 @@ mod tests {
             Some(E_WRONG_PASSWORD),
             "RAR5 has a password check value"
         );
+    }
+
+    #[test]
+    fn plain_names_ignore_the_password() {
+        // Only the data is encrypted: a wrong password must not stop the listing (it is
+        // checked when a file is extracted).
+        let (raw, info) = list("encrypted_members_multivol.part1.rar", Some("wrong")).unwrap();
+        assert!(!info.headers_encrypted);
+        assert_eq!(files(&raw).len(), 4);
     }
 
     #[test]

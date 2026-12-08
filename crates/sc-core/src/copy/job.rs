@@ -102,6 +102,8 @@ pub struct JobSpec {
     /// The archive the sources live in, for F5 from inside an archive (read-only: a move
     /// is refused).
     pub source_archive: Option<WPath>,
+    /// The password for `source_archive` (encrypted RAR names or files).
+    pub password: Option<crate::archive::Password>,
     pub target: Target,
     pub mask: MaskSet,
     pub mode: OverwriteMode,
@@ -156,11 +158,16 @@ pub struct ErrorInfo {
     pub needs_admin: bool,
     /// "Use Windows copy" may be offered: `needs_admin` and the mask copies everything.
     pub windows_copy_allowed: bool,
+    /// More about the error when the job knows it: the missing volume's file name for
+    /// `E_VOLUME_MISSING`.
+    pub detail: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorAnswer {
     Retry,
+    /// Retry with this password from now on (a wrong or missing archive password).
+    RetryWith(crate::archive::Password),
     Skip,
     SkipAll,
     Cancel,
@@ -192,7 +199,7 @@ pub enum JobEvent {
     Finished(Summary),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Answer {
     Conflict(ConflictAnswer),
     Error(ErrorAnswer),
@@ -492,6 +499,15 @@ fn empty_summary() -> Summary {
     }
 }
 
+/// RAR members with dictionaries above this run on one lane: several decoders each holding
+/// up to 4 GiB would add up.
+const RAR_BIG_DICTIONARY: u64 = 256 << 20;
+
+/// An F5 job from this archive runs on one lane (large RAR5/7 dictionaries).
+fn rar_needs_one_lane(index: &crate::archive::ArchiveIndex) -> bool {
+    index.format == crate::archive::Format::Rar && index.max_dictionary > RAR_BIG_DICTIONARY
+}
+
 fn run_job(
     id: u64,
     spec: &JobSpec,
@@ -525,7 +541,7 @@ fn run_job(
                 .push((a.clone(), crate::archive::E_READ_ONLY));
             return summary;
         }
-        Some(a) => match crate::archive::index_for(a, None, &sh.ctl.cancel) {
+        Some(a) => match crate::archive::index_for(a, spec.password.as_ref(), &sh.ctl.cancel) {
             Ok(index) => Some((a.clone(), index)),
             Err(hr) => {
                 summary.state = JobState::Failed;
@@ -675,6 +691,8 @@ struct Job<'a> {
     totals: Mutex<Totals>,
     /// The archive the sources are extracted from, with its index.
     archive: Option<(WPath, Arc<crate::archive::ArchiveIndex>)>,
+    /// The archive's password; "Retry with password" replaces it.
+    password: Mutex<Option<crate::archive::Password>>,
     /// Parsed zip directories of `archive`, shared by the lanes.
     zips: crate::archive::extract::ZipPool,
 }
@@ -757,6 +775,7 @@ impl<'a> Job<'a> {
             hand_over: AtomicBool::new(false),
             totals: Mutex::new(Totals::default()),
             archive: None,
+            password: Mutex::new(spec.password.clone()),
             zips: crate::archive::extract::ZipPool::default(),
         }
     }
@@ -906,15 +925,21 @@ impl<'a> Job<'a> {
         });
     }
 
-    /// Compressed tar and solid 7z can only be read front to back.
+    /// Compressed tar, solid 7z, solid RAR and RAR volume sets can only be read front to
+    /// back.
     fn archive_is_sequential(&self) -> bool {
         use crate::archive::Format;
         self.archive.as_ref().is_some_and(|(_, ix)| {
             matches!(
                 ix.format,
                 Format::SevenZ | Format::TarGz | Format::TarBz2 | Format::TarXz
-            )
+            ) || (ix.format == Format::Rar && (ix.solid || !ix.volumes.is_empty()))
         })
+    }
+
+    /// The archive password now (it can change with "Retry with password").
+    fn password(&self) -> Option<crate::archive::Password> {
+        lock(&self.password).clone()
     }
 
     /// One lane, one pass over the archive in its stored order, with one decoder. Entries
@@ -951,7 +976,7 @@ impl<'a> Job<'a> {
             index,
             &|l| first.get(l).copied(),
             &|| !self.ctl().wait_if_paused() || self.ctl().is_cancelled(),
-            None,
+            self.password().as_ref(),
             &mut |i, r| {
                 if !self.ctl().wait_if_paused() {
                     return Ok(false);
@@ -987,6 +1012,13 @@ impl<'a> Job<'a> {
             }
         }
         if folders.iter().any(|f| has_seek_penalty(f) == Some(true)) {
+            return 1;
+        }
+        if self
+            .archive
+            .as_ref()
+            .is_some_and(|(_, ix)| rar_needs_one_lane(ix))
+        {
             return 1;
         }
         let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -1097,7 +1129,7 @@ impl<'a> Job<'a> {
                     self.ctl(),
                     &lane.counters,
                     &self.zips,
-                    None,
+                    self.password().as_ref(),
                 )
             }
         }
@@ -1331,11 +1363,17 @@ impl<'a> Job<'a> {
             && (0..self.spec.sources.len()).any(|k| {
                 !self.is_link_item(Some(k)) && self.remaining[k].load(Ordering::Relaxed) > 0
             });
+        let detail = (hr == crate::archive::E_VOLUME_MISSING)
+            .then_some(self.archive.as_ref())
+            .flatten()
+            .and_then(|(_, ix)| ix.missing_volume.as_ref())
+            .and_then(|v| v.parent().map(|(_, name)| String::from_utf16_lossy(&name)));
         let info = ErrorInfo {
             path: path.clone(),
             hresult: hr,
             needs_admin,
             windows_copy_allowed,
+            detail,
         };
         let answer = match self.ask(JobEvent::Error(info)) {
             Some(Answer::Error(a)) => a,
@@ -1343,6 +1381,10 @@ impl<'a> Job<'a> {
         };
         match answer {
             ErrorAnswer::Retry => Choice::Retry,
+            ErrorAnswer::RetryWith(pw) => {
+                *lock(&self.password) = Some(pw);
+                Choice::Retry
+            }
             ErrorAnswer::Skip => Choice::Skip,
             ErrorAnswer::SkipAll => {
                 self.skip_all_errors.store(true, Ordering::Relaxed);
@@ -1723,6 +1765,7 @@ mod tests {
             kind: Kind::Copy,
             sources,
             source_archive: None,
+            password: None,
             target: Target::Into(into),
             mask: MaskSet::parse("*.*"),
             mode,
@@ -2430,6 +2473,7 @@ mod tests {
             kind: Kind::Move,
             sources,
             source_archive: None,
+            password: None,
             target: Target::Into(into),
             mask: MaskSet::parse(mask),
             mode,
@@ -3245,6 +3289,7 @@ mod tests {
                 .map(|i| WPath::parse(&format!("{}\\{i}", a.to_string_lossy())).unwrap())
                 .collect(),
             source_archive: Some(a),
+            password: None,
             target: Target::Into(into),
             mask: MaskSet::parse("*.*"),
             mode,
@@ -3274,6 +3319,138 @@ mod tests {
         );
         assert_eq!(std::fs::read(t.path("dst\\d.txt")).unwrap(), b"dd");
         assert!(t.path("dst\\e").is_dir());
+    }
+
+    // ----- RAR sources: passwords, volumes, lanes -----
+
+    fn rar_copies(t: &Tmp, names: &[&str]) {
+        for n in names {
+            std::fs::copy(crate::archive::tests::rar_fixture(n), t.path(n)).unwrap();
+        }
+    }
+
+    fn rar_spec(archive: &Path, items: &[&str], into: WPath, pw: Option<&str>) -> JobSpec {
+        let mut spec = archive_spec(archive, items, into, OverwriteMode::Ask);
+        spec.password = pw.map(crate::archive::Password::new);
+        spec
+    }
+
+    const ENC_SET: [&str; 4] = [
+        "encrypted_members_multivol.part1.rar",
+        "encrypted_members_multivol.part2.rar",
+        "encrypted_members_multivol.part3.rar",
+        "encrypted_members_multivol.part4.rar",
+    ];
+
+    fn crc(data: &[u8]) -> u32 {
+        let mut c = flate2::Crc::new();
+        c.update(data);
+        c.sum()
+    }
+
+    #[test]
+    fn rar_job_extracts_with_password() {
+        let t = Tmp::new("rar_pw");
+        rar_copies(&t, &ENC_SET);
+        t.dir("dst");
+        let items = ["m1.bin", "m2.bin", "m3.bin", "m4.bin"];
+        let out = run(
+            rar_spec(&t.path(ENC_SET[0]), &items, t.w("dst"), Some("password")),
+            no_questions,
+        );
+        assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        let crcs = [0x2d62_b28b, 0x9ac9_e626, 0xe804_5ecc, 0x64c8_dbc2];
+        for (n, c) in items.iter().zip(crcs) {
+            let got = std::fs::read(t.path(&format!("dst\\{n}"))).unwrap();
+            assert_eq!(crc(&got), c, "{n}");
+        }
+    }
+
+    #[test]
+    fn rar_job_wrong_password_retry_with_new() {
+        let t = Tmp::new("rar_retry");
+        rar_copies(&t, &ENC_SET);
+        t.dir("dst");
+        let items = ["m1.bin", "m2.bin", "m3.bin", "m4.bin"];
+        let mut first = None;
+        let out = run(
+            rar_spec(&t.path(ENC_SET[0]), &items, t.w("dst"), Some("wrong")),
+            |h, ev| {
+                if let JobEvent::Error(e) = ev {
+                    first.get_or_insert(e.hresult);
+                    h.answer_error(ErrorAnswer::RetryWith(crate::archive::Password::new(
+                        "password",
+                    )));
+                }
+            },
+        );
+        assert_eq!(
+            first,
+            Some(crate::archive::E_WRONG_PASSWORD),
+            "{:?}",
+            out.summary
+        );
+        assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        assert_eq!(out.summary.files_copied, 4);
+        assert_eq!(out.errors.len(), 1, "the new password is used for the rest");
+    }
+
+    #[test]
+    fn rar_job_names_encrypted_needs_password() {
+        let t = Tmp::new("rar_hdr");
+        rar_copies(&t, &["header_encrypted.rar"]);
+        t.dir("dst");
+        let out = run(
+            rar_spec(&t.path("header_encrypted.rar"), &["x"], t.w("dst"), None),
+            no_questions,
+        );
+        assert_eq!(out.summary.state, JobState::Failed);
+        assert_eq!(out.summary.failed[0].1, crate::archive::E_PASSWORD_REQUIRED);
+    }
+
+    #[test]
+    fn rar_volume_missing_has_detail() {
+        let t = Tmp::new("rar_missing");
+        rar_copies(
+            &t,
+            &["solid_multivol.part01.rar", "solid_multivol.part02.rar"],
+        );
+        t.dir("dst");
+        let out = run(
+            rar_spec(
+                &t.path("solid_multivol.part01.rar"),
+                &["tiny.txt", "bigtext_64k.bin"],
+                t.w("dst"),
+                None,
+            ),
+            |h, ev| {
+                if let JobEvent::Error(_) = ev {
+                    h.answer_error(ErrorAnswer::Skip);
+                }
+            },
+        );
+        assert_eq!(out.errors.len(), 1, "{:?}", out.errors);
+        assert_eq!(out.errors[0].hresult, crate::archive::E_VOLUME_MISSING);
+        assert_eq!(
+            out.errors[0].detail.as_deref(),
+            Some("solid_multivol.part03.rar")
+        );
+        assert_eq!(
+            std::fs::read(t.path("dst\\tiny.txt")).unwrap(),
+            b"AAAAAAAA\n"
+        );
+    }
+
+    #[test]
+    fn large_dictionary_uses_one_lane() {
+        let mut ix = crate::archive::index::from_raw(crate::archive::Format::Rar, Vec::new());
+        ix.max_dictionary = 512 << 20;
+        assert!(rar_needs_one_lane(&ix));
+        ix.max_dictionary = 128 << 20;
+        assert!(!rar_needs_one_lane(&ix));
+        let mut zip = crate::archive::index::from_raw(crate::archive::Format::Zip, Vec::new());
+        zip.max_dictionary = 512 << 20;
+        assert!(!rar_needs_one_lane(&zip));
     }
 
     #[test]
