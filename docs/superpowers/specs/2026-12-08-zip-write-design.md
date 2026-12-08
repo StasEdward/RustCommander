@@ -1,6 +1,6 @@
 # Writing into zip archives
 
-Date: 2026-12-08. Status: draft for approval.
+Date: 2026-12-08. Status: approved.
 
 ## Intent
 
