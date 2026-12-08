@@ -11,7 +11,7 @@
 
 use crate::darkmode::DarkMode;
 use crate::theme::Theme;
-use crate::util::{scale, wide};
+use crate::util::{app_icons, scale, wide};
 use memchr::memchr_iter;
 use sc_core::format::group_thousands;
 use sc_core::path::WPath;
@@ -375,11 +375,14 @@ fn register() {
         // SAFETY: plain class registration with a static name and our window procedure.
         unsafe {
             let hinstance = GetModuleHandleW(None).unwrap_or_default();
+            let (icon, icon_small) = app_icons(hinstance.into());
             let wc = WNDCLASSEXW {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(wnd_proc),
                 hInstance: hinstance.into(),
+                hIcon: icon,
+                hIconSm: icon_small,
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 lpszClassName: CLASS,
                 ..Default::default()

@@ -14,12 +14,16 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
 ## Features
 
 - **Two panels with tabs.** Each panel has its own tabs (Ctrl+T, Ctrl+W, Ctrl+Tab), with
-  back/forward history per tab. Tabs are restored on the next start.
+  back/forward history per tab. Tabs are restored on the next start, and so is the window
+  position, size and maximized state. A window saved on a monitor that is no longer there opens
+  on the nearest one.
 - **Fast listings.** A virtual list view, with folders read on worker threads, so folders with
   100,000+ entries stay responsive and the UI never waits for the disk. Panels refresh
   automatically when files change.
 - **File operations through the Windows shell** (`IFileOperation`): copy, move, rename, delete
-  to the Recycle Bin, new folder. Conflict and elevation dialogs work as in Explorer. The
+  to the Recycle Bin, new folder. Rename happens in place (Shift+F6, or click the name of the
+  file under the cursor once more): Enter or clicking elsewhere applies it, Esc cancels.
+  Conflict and elevation dialogs work as in Explorer. The
   Explorer context menu is available too (right click, Shift+F10, Menu key).
 - **Search** (Alt+F7). Searches by name masks (`*.rs;*.toml | target*`) and by content (UTF-8
   and UTF-16), with size, date and depth filters. It runs on several threads, about as fast as
@@ -34,6 +38,9 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
   `\` and `..` buttons. F-key button bar at the bottom.
 - **Marking:**
   - Insert, Space, Shift+arrows.
+  - Right mouse button, as in Total Commander: a click marks or unmarks the file, dragging
+    marks every row passed over, holding the button for half a second opens the Explorer
+    context menu.
   - Select/unselect by mask (Num+ / Num-), invert, same extension.
   - Copy names or paths to the clipboard.
   - Quick filter (Ctrl+S).
@@ -60,6 +67,10 @@ git clone <repository-url>
 cd StasevCommander
 cargo build --release
 ```
+
+Or run `build.cmd` (double-click works) / `.\build.ps1` from the repository root. It finds
+`cargo`, builds the release exe and prints its path, size and version. Options: `-Check`
+(clippy + tests first), `-Debug` (debug build), `-Run` (start the exe afterwards).
 
 The executable is `target\release\StasevCommander.exe`. It is a single file with no installer;
 copy it anywhere and run it.

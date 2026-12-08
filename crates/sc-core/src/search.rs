@@ -19,6 +19,7 @@ use crate::entry::Entry;
 use crate::listing::enumerate;
 use crate::mask::MaskSet;
 use crate::path::WPath;
+use crate::storage;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
@@ -184,10 +185,16 @@ where
         .map(|r| (Arc::new(r.clone()), 0))
         .collect();
     let threads = if query.threads == 0 {
-        std::thread::available_parallelism()
+        let cpus = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .min(8)
+            .min(8);
+        // Parallel reads make a spinning disk seek back and forth: fewer threads there.
+        match (storage::any_on_hdd(&query.roots), query.content.is_some()) {
+            (true, true) => storage::HDD_READ_THREADS,
+            (true, false) => cpus.min(storage::HDD_WALK_THREADS),
+            (false, _) => cpus,
+        }
     } else {
         query.threads
     };

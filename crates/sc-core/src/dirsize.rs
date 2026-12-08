@@ -82,11 +82,17 @@ pub fn spawn_sizes<W>(req: SizeRequest, tx: Sender<SizeEvent>, wake: W)
 where
     W: Fn() + Send + Sync + 'static,
 {
-    let threads = std::thread::available_parallelism()
+    let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
-        .clamp(1, 8)
-        .min(req.names.len().max(1));
+        .clamp(1, 8);
+    // Parallel walks make a spinning disk seek back and forth: fewer threads there.
+    let cpus = if crate::storage::any_on_hdd(std::slice::from_ref(&req.base)) {
+        cpus.min(crate::storage::HDD_WALK_THREADS)
+    } else {
+        cpus
+    };
+    let threads = cpus.min(req.names.len().max(1));
     let SizeRequest {
         tag,
         generation,

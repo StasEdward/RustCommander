@@ -3,7 +3,9 @@
 // RT_MANIFEST (24), id 1 = CREATEPROCESS_MANIFEST_RESOURCE_ID
 1 24 "app.manifest"
 
-// TODO(M1+): application icon, e.g.  1 ICON "app.ico"
+// Application icon. The lowest ID is what Explorer shows for the exe; the window classes
+// load it with LoadIconW(hinstance, MAKEINTRESOURCE(1)). Rebuild with scripts/make_icon.py.
+1 ICON "app.ico"
 
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION     0,1,0,0

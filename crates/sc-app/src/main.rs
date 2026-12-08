@@ -12,6 +12,8 @@ mod drivebar;
 #[cfg(windows)]
 mod icons;
 #[cfg(windows)]
+mod inline_edit;
+#[cfg(windows)]
 mod listview;
 #[cfg(windows)]
 mod menu;
@@ -30,6 +32,7 @@ mod window;
 
 #[cfg(windows)]
 fn main() {
+    util::opt_out_of_power_throttling();
     if let Err(e) = window::run() {
         util::fatal_error(&format!("StasevCommander failed to start:\n{e}"));
         std::process::exit(1);

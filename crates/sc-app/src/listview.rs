@@ -279,3 +279,70 @@ pub fn scroll_to_top(hwnd: HWND, top: usize) {
     let dy = (top as isize - current as isize) * row_h;
     send(hwnd, LVM_SCROLL, 0, dy);
 }
+
+/// Row and column under `pt` (client coordinates), if the point is on a row.
+pub fn hit_test(hwnd: HWND, pt: windows::Win32::Foundation::POINT) -> Option<(usize, usize)> {
+    let mut info = LVHITTESTINFO {
+        pt,
+        ..Default::default()
+    };
+    let r = send(hwnd, LVM_SUBITEMHITTEST, 0, &mut info as *mut _ as isize);
+    (r >= 0
+        && info.iItem >= 0
+        && (info.flags.0 & (LVHT_ONITEMICON.0 | LVHT_ONITEMLABEL.0 | LVHT_ONITEMSTATEICON.0)) != 0)
+        .then_some((info.iItem as usize, info.iSubItem.max(0) as usize))
+}
+
+/// Row for a drag that may leave the list: the row under `y` (client coordinates), the
+/// row just above the first visible one when above the list, just below the last visible
+/// one when below it. None when the list is empty or `y` is past the last row.
+pub fn row_for_drag(hwnd: HWND, y: i32) -> Option<usize> {
+    use windows::Win32::Foundation::{POINT, RECT};
+    let count = send(hwnd, LVM_GETITEMCOUNT, 0, 0).max(0) as usize;
+    if count == 0 {
+        return None;
+    }
+    let top = top_index(hwnd);
+    let mut client = RECT::default();
+    // SAFETY: valid HWND and out RECT.
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut client);
+    }
+    let mut first = RECT::default();
+    let header_bottom = if send(hwnd, LVM_GETITEMRECT, top, &mut first as *mut _ as isize) != 0 {
+        first.top
+    } else {
+        0
+    };
+    if y < header_bottom {
+        return Some(top.saturating_sub(1));
+    }
+    if y >= client.bottom {
+        let per_page = send(hwnd, LVM_GETCOUNTPERPAGE, 0, 0).max(1) as usize;
+        return Some((top + per_page).min(count - 1));
+    }
+    hit_test(
+        hwnd,
+        POINT {
+            x: first.left.max(0) + 1,
+            y,
+        },
+    )
+    .map(|(row, _)| row)
+}
+
+/// Client rectangle of a cell: `label` excludes the icon of column 0.
+pub fn cell_rect(
+    hwnd: HWND,
+    row: usize,
+    column: usize,
+    label: bool,
+) -> Option<windows::Win32::Foundation::RECT> {
+    // LVM_GETSUBITEMRECT: top = column, left = portion code on input.
+    let mut rc = windows::Win32::Foundation::RECT {
+        top: column as i32,
+        left: if label { LVIR_LABEL } else { LVIR_BOUNDS } as i32,
+        ..Default::default()
+    };
+    (send(hwnd, LVM_GETSUBITEMRECT, row, &mut rc as *mut _ as isize) != 0).then_some(rc)
+}
