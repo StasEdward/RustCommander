@@ -706,7 +706,8 @@ impl<'a> Job<'a> {
             let Err((path, hr)) = create_dir_all(root) else {
                 return true;
             };
-            match self.on_error(&path, hr, hr == E_ACCESSDENIED) {
+            // Never "Use Windows copy" here: Windows copy needs the folder to exist too.
+            match self.ask_error(&path, hr, hr == E_ACCESSDENIED, false) {
                 Choice::Retry => continue,
                 // Nothing can be copied without the target folder.
                 Choice::Skip | Choice::SkipSilently | Choice::Stop => {
@@ -1084,6 +1085,12 @@ impl<'a> Job<'a> {
 
     /// Asks the user about an error, unless "Skip all" or a cancel already decided.
     fn on_error(&self, path: &WPath, hr: i32, needs_admin: bool) -> Choice {
+        self.ask_error(path, hr, needs_admin, true)
+    }
+
+    /// [`Job::on_error`]; "Use Windows copy" is offered only with `may_hand_over` (and
+    /// when `needs_admin`, the mask copies everything and an item can still go).
+    fn ask_error(&self, path: &WPath, hr: i32, needs_admin: bool, may_hand_over: bool) -> Choice {
         let settled = || {
             if self.ctl().is_cancelled() {
                 Some(Choice::Stop)
@@ -1101,7 +1108,8 @@ impl<'a> Job<'a> {
             return c;
         }
         // Selected folder links are never handed over: some other unfinished item must be.
-        let windows_copy_allowed = needs_admin
+        let windows_copy_allowed = may_hand_over
+            && needs_admin
             && self.spec.mask.is_match_all()
             && (0..self.spec.sources.len()).any(|k| {
                 !self.is_link_item(Some(k)) && self.remaining[k].load(Ordering::Relaxed) > 0
@@ -2090,6 +2098,38 @@ mod tests {
             vec![t.w("src\\a.txt"), t.w("src\\b.txt")]
         );
         assert_eq!(out.summary.files_copied, 0);
+    }
+
+    #[test]
+    fn denied_target_folder_never_offers_windows_copy() {
+        let t = Tmp::new("deniedroot");
+        t.file("src\\a.txt", b"a");
+        let dst = t.dir("dst");
+        let Some(_deny) = DenyCreate::new(&dst) else {
+            eprintln!("skipped: icacls could not set a deny entry here");
+            return;
+        };
+
+        let out = run(
+            spec(vec![t.w("src\\a.txt")], t.w("dst\\new"), OverwriteMode::Ask),
+            |h, ev| {
+                if let JobEvent::Error(_) = ev {
+                    // Ignored when not offered: the job must not hand anything over.
+                    h.answer_error(ErrorAnswer::UseWindowsCopy);
+                }
+            },
+        );
+
+        assert_eq!(out.errors.len(), 1, "{:?}", out.errors);
+        let e = &out.errors[0];
+        assert_eq!(
+            (e.path.clone(), e.hresult),
+            (t.w("dst\\new"), ACCESS_DENIED)
+        );
+        assert!(e.needs_admin && !e.windows_copy_allowed, "{e:?}");
+        assert_eq!(out.summary.state, JobState::Cancelled);
+        assert!(out.summary.windows_copy.is_empty());
+        assert!(!t.path("dst\\new").exists());
     }
 
     #[test]

@@ -4,7 +4,10 @@
 //! elevation dialogs never block our UI thread. The result comes back through a callback.
 
 use crate::ComApartment;
-use windows::Win32::Foundation::HWND;
+use std::ffi::OsString;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::Path;
+use windows::Win32::Foundation::{ERROR_PATH_NOT_FOUND, HWND};
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Shell::{
@@ -17,14 +20,15 @@ use windows::core::PCWSTR;
 /// Paths are plain display paths (`C:\dir\file`), NUL-free UTF-16.
 #[derive(Debug, Clone)]
 pub enum FileOp {
-    /// Copies `sources` into the folder `dest`. With `new_name` (single source only) the
-    /// copy gets that name.
+    /// Copies `sources` into the folder `dest`, created first (on the operation's thread)
+    /// if missing. With `new_name` (single source only) the copy gets that name.
     Copy {
         sources: Vec<Vec<u16>>,
         dest: Vec<u16>,
         new_name: Option<Vec<u16>>,
     },
-    /// Moves `sources` into the folder `dest`, optionally renaming a single source.
+    /// Moves `sources` into the folder `dest` (created first if missing), optionally
+    /// renaming a single source.
     Move {
         sources: Vec<Vec<u16>>,
         dest: Vec<u16>,
@@ -88,8 +92,39 @@ fn item(path: &[u16]) -> windows::core::Result<IShellItem> {
     unsafe { SHCreateItemFromParsingName(PCWSTR(p.as_ptr()), None) }
 }
 
+/// Creates the folder `path` and its missing parents, each through `IFileOperation` so
+/// the shell can ask for elevation. Ok(true) if the user aborted.
+fn ensure_folder(path: &[u16], owner: HWND) -> windows::core::Result<bool> {
+    let os = OsString::from_wide(path);
+    let mut missing = Vec::new();
+    let mut cur = Path::new(&os);
+    while !cur.is_dir() {
+        let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) else {
+            // A root that does not exist (no such drive or share).
+            return Err(ERROR_PATH_NOT_FOUND.to_hresult().into());
+        };
+        missing.push((parent, name));
+        cur = parent;
+    }
+    for (parent, name) in missing.into_iter().rev() {
+        let op = FileOp::NewFolder {
+            parent: parent.as_os_str().encode_wide().collect(),
+            name: name.encode_wide().collect(),
+        };
+        if perform(&op, owner)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Returns Ok(true) if any part was aborted by the user.
 fn perform(op: &FileOp, owner: HWND) -> windows::core::Result<bool> {
+    if let FileOp::Copy { dest, .. } | FileOp::Move { dest, .. } = op
+        && ensure_folder(dest, owner)?
+    {
+        return Ok(true);
+    }
     // SAFETY: COM is initialized on this thread (STA); FileOperation is a system CLSID.
     let fo: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) }?;
     let flags = match op {
@@ -231,6 +266,18 @@ mod tests {
         });
         assert_eq!(r, OpOutcome::Done);
         assert!(base.join(r"dst\New folder").is_dir());
+
+        // A missing destination (two levels) is created first.
+        let r = run(FileOp::Copy {
+            sources: vec![p(r"src\c.txt")],
+            dest: p(r"new\deeper"),
+            new_name: None,
+        });
+        assert_eq!(r, OpOutcome::Done);
+        assert_eq!(
+            std::fs::read(base.join(r"new\deeper\c.txt")).unwrap(),
+            b"hello"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

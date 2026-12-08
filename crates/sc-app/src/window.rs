@@ -3500,16 +3500,8 @@ impl MainWindow {
         if summary.windows_copy.is_empty() {
             return;
         }
-        // IFileOperation needs an existing destination folder.
-        if !wpath_is_dir(&job.dest)
-            && let Err(e) = std::fs::create_dir_all(wpath_os(&job.dest))
-        {
-            self.set_error(
-                idx,
-                format!("Windows copy: cannot create {}: {e}", job.dest),
-            );
-            return;
-        }
+        // No disk access here: the file operation's own thread creates a missing
+        // destination folder (through the shell, which may ask for elevation).
         let sources: Vec<Vec<u16>> = summary
             .windows_copy
             .iter()
@@ -5416,14 +5408,6 @@ fn folder_text(path: &str) -> String {
     } else {
         format!("{path}\\")
     }
-}
-
-/// The `\\?\` form of a path for std::fs, so long paths work.
-fn wpath_os(path: &WPath) -> std::ffi::OsString {
-    use std::os::windows::ffi::OsStringExt;
-    let mut p = path.to_extended();
-    p.pop(); // NUL
-    std::ffi::OsString::from_wide(&p)
 }
 
 fn draw_text(hdc: HDC, text: &str, rc: &mut RECT, format: DRAW_TEXT_FORMAT) {
