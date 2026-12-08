@@ -11,7 +11,7 @@ mod sevenz_reader;
 mod tar_reader;
 mod zip_reader;
 
-pub use cache::index_for;
+pub use cache::{forget_password, index_for};
 pub use index::{ArchiveIndex, IndexEntry, LinkKind, Locator, build_index};
 
 use crate::path::WPath;

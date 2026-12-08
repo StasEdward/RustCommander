@@ -2273,6 +2273,7 @@ impl MainWindow {
         let gone = self.passwords.borrow_mut().prune(&shown);
         for archive in &gone {
             archive_temp::forget(archive);
+            sc_core::archive::forget_password(archive);
         }
     }
 

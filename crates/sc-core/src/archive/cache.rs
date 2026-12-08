@@ -20,10 +20,18 @@ pub fn index_for(
     password: Option<&Password>,
     cancel: &AtomicBool,
 ) -> Result<Arc<ArchiveIndex>, i32> {
+    global().get(path, password, cancel)
+}
+
+/// The password of `path` was forgotten: drop what the cache keeps with it (the password
+/// and, for encrypted names, the decrypted listing).
+pub fn forget_password(path: &WPath) {
+    global().forget(path);
+}
+
+fn global() -> &'static Cache {
     static GLOBAL: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
-    GLOBAL
-        .get_or_init(|| Cache::new(CAPACITY))
-        .get(path, password, cancel)
+    GLOBAL.get_or_init(|| Cache::new(CAPACITY))
 }
 
 /// True while every file the index was read from is as it was, and a volume it found
@@ -41,6 +49,13 @@ fn unchanged(index: &ArchiveIndex) -> bool {
             .all(|(p, size, mtime)| super::file_stamp(p).is_ok_and(|now| now == (*size, *mtime)))
 }
 
+fn key_of(path: &WPath) -> Vec<u16> {
+    path.to_string_lossy()
+        .to_uppercase()
+        .encode_utf16()
+        .collect()
+}
+
 /// (upper-cased path, the password it was built with, the index).
 type Slot = (Vec<u16>, Option<Password>, Arc<ArchiveIndex>);
 
@@ -51,6 +66,13 @@ pub struct Cache {
 }
 
 impl Cache {
+    /// Drops the slot of `path` if it holds a password.
+    pub fn forget(&self, path: &WPath) {
+        let key = key_of(path);
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|(k, pw, _)| *k != key || pw.is_none());
+    }
+
     pub fn new(capacity: usize) -> Self {
         Cache {
             capacity: capacity.max(1),
@@ -64,11 +86,7 @@ impl Cache {
         password: Option<&Password>,
         cancel: &AtomicBool,
     ) -> Result<Arc<ArchiveIndex>, i32> {
-        let key: Vec<u16> = path
-            .to_string_lossy()
-            .to_uppercase()
-            .encode_utf16()
-            .collect();
+        let key = key_of(path);
         // A missing or locked file reports its own error.
         super::file_stamp(path)?;
         let hit = {
@@ -180,6 +198,23 @@ mod tests {
         assert!(cache.get(&p, Some(&wrong), &no).is_err());
         let b = cache.get(&p, Some(&pw), &no).unwrap();
         assert!(Arc::ptr_eq(&a, &b), "same password: a hit");
+    }
+
+    #[test]
+    fn forgetting_drops_the_password_and_names() {
+        let cache = Cache::new(CAPACITY);
+        let p = rar("header_encrypted.rar");
+        let pw = crate::archive::Password::new("password");
+        let no = AtomicBool::new(false);
+        let a = cache.get(&p, Some(&pw), &no).unwrap();
+        cache.forget(&p);
+        let b = cache.get(&p, Some(&pw), &no).unwrap();
+        assert!(!Arc::ptr_eq(&a, &b), "the slot with the password is gone");
+        // A plain archive's index has nothing secret: it stays.
+        let q = rar("stored.rar");
+        let c = cache.get(&q, None, &no).unwrap();
+        cache.forget(&q);
+        assert!(Arc::ptr_eq(&c, &cache.get(&q, None, &no).unwrap()));
     }
 
     #[test]
