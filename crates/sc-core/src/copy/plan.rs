@@ -38,15 +38,15 @@ pub struct Plan {
     pub files: Vec<PlanFile>,
     /// Folder links found below the selected items; they are not copied.
     pub links_skipped: Vec<WPath>,
+    /// Selected items that could not be looked at (gone, say) and folders that could not
+    /// be listed (access denied, a dangling link), with the HRESULT. Everything else is
+    /// planned; a folder listed here is in `dirs` with nothing planned below it.
+    pub unreadable: Vec<(WPath, i32)>,
     pub bytes: u64,
 }
 
-pub fn scan(
-    sources: &[WPath],
-    target: &Target,
-    mask: &MaskSet,
-    cancel: &AtomicBool,
-) -> Result<Plan, (WPath, i32)> {
+/// Never fails as a whole: what cannot be read goes to [`Plan::unreadable`].
+pub fn scan(sources: &[WPath], target: &Target, mask: &MaskSet, cancel: &AtomicBool) -> Plan {
     let mut plan = Plan::default();
     // Parent index of each planned dir, for the bottom-up `has_files` pass.
     let mut parents: Vec<Option<usize>> = Vec::new();
@@ -55,8 +55,13 @@ pub fn scan(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let md = std::fs::symlink_metadata(source.to_string_lossy())
-            .map_err(|e| (source.clone(), hresult(&e)))?;
+        let md = match std::fs::symlink_metadata(source.to_string_lossy()) {
+            Ok(md) => md,
+            Err(e) => {
+                plan.unreadable.push((source.clone(), hresult(&e)));
+                continue;
+            }
+        };
         let attrs = md.file_attributes();
         let mtime = md.last_write_time();
         let dest = match target {
@@ -96,11 +101,15 @@ pub fn scan(
             }
             let (dir_src, dir_dst) = (plan.dirs[idx].source.clone(), plan.dirs[idx].target.clone());
             let mut entries = Vec::new();
-            enumerate(&dir_src, &mut |e| {
+            let listed = enumerate(&dir_src, &mut |e| {
                 entries.push(e);
                 true
-            })
-            .map_err(|hr| (dir_src.clone(), hr))?;
+            });
+            if let Err(hr) = listed {
+                // Nothing below it is planned; the rest of the tree still is.
+                plan.unreadable.push((dir_src, hr));
+                continue;
+            }
             let mut children = Vec::new();
             for e in entries {
                 let child_src = dir_src.join(&e.name);
@@ -135,7 +144,7 @@ pub fn scan(
         }
     }
     finish(&mut plan, &parents, mask.is_match_all());
-    Ok(plan)
+    plan
 }
 
 /// Sets `has_files` up the tree and, unless everything is copied, drops folders with no
@@ -237,7 +246,7 @@ mod tests {
     }
 
     fn run(srcs: &[WPath], t: &Target, mask: &MaskSet) -> Plan {
-        scan(srcs, t, mask, &AtomicBool::new(false)).unwrap()
+        scan(srcs, t, mask, &AtomicBool::new(false))
     }
 
     fn rels(plan_paths: Vec<&WPath>, root: &Tmp) -> Vec<String> {
@@ -392,16 +401,33 @@ mod tests {
     }
 
     #[test]
-    fn missing_source_is_an_error() {
+    fn missing_source_is_unreadable_and_the_rest_is_planned() {
+        const E_FILE_NOT_FOUND: i32 = 0x8007_0002u32 as i32;
         let t = Tmp::new("missing");
-        let e = scan(
-            &[t.w("nope")],
-            &Target::Into(t.w("dst")),
-            &all(),
-            &AtomicBool::new(false),
-        )
-        .unwrap_err();
-        assert_eq!(e.0, t.w("nope"));
+        t.file("a/x.txt", 1);
+        let p = run(&[t.w("nope"), t.w("a")], &Target::Into(t.w("dst")), &all());
+        assert_eq!(p.unreadable, [(t.w("nope"), E_FILE_NOT_FOUND)]);
+        assert_eq!(p.files.len(), 1);
+        assert_eq!(rels(p.dirs.iter().map(|d| &d.source).collect(), &t), ["a"]);
+    }
+
+    #[test]
+    fn dangling_selected_link_is_unreadable() {
+        let t = Tmp::new("dangling");
+        t.dir("gone");
+        t.junction("j", "gone");
+        std::fs::remove_dir(t.0.join("gone")).unwrap();
+        t.file("b/y.txt", 2);
+        let p = run(&[t.w("j"), t.w("b")], &Target::Into(t.w("dst")), &all());
+        assert_eq!(p.unreadable.len(), 1, "{:?}", p.unreadable);
+        assert_eq!(p.unreadable[0].0, t.w("j"));
+        // The link's folder is planned, with nothing below it; `b` is planned in full.
+        assert_eq!(
+            rels(p.dirs.iter().map(|d| &d.source).collect(), &t),
+            ["j", "b"]
+        );
+        assert_eq!(p.files.len(), 1);
+        assert_eq!(p.bytes, 2);
     }
 
     #[test]
@@ -410,7 +436,7 @@ mod tests {
         t.file("a/x.txt", 1);
         let cancel = AtomicBool::new(false);
         cancel.store(true, Ordering::Relaxed);
-        let p = scan(&[t.w("a")], &Target::Into(t.w("dst")), &all(), &cancel).unwrap();
+        let p = scan(&[t.w("a")], &Target::Into(t.w("dst")), &all(), &cancel);
         assert!(p.files.is_empty());
     }
 }

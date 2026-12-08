@@ -23,7 +23,7 @@ use moves::{
 };
 #[cfg(test)]
 use moves::{file_id, same_volume};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
@@ -141,8 +141,9 @@ pub struct Summary {
     pub files_copied: u64,
     /// Files and folders the user chose to skip (conflict or error answers).
     pub skipped: Vec<WPath>,
-    /// Items skipped without a question after "Skip all" on an error, a scan failure, or
-    /// a move whose target is its own source.
+    /// Items skipped without a question: after "Skip all" on an error, a selected item or
+    /// folder the scan could not read (everything else is still copied), or a move or
+    /// link whose target is its own source.
     pub failed: Vec<(WPath, i32)>,
     pub links_not_copied: Vec<WPath>,
     /// Top-level items handed to `IFileOperation`.
@@ -465,22 +466,16 @@ fn run_job(
     } else {
         Vec::new()
     };
-    let scanned = if moving {
+    // What cannot be read is listed in the plan and reported as failed; the rest goes on.
+    let plan = if moving {
         scan_move(spec, &links, &sh.ctl.cancel)
     } else {
         scan(&spec.sources, &spec.target, &spec.mask, &sh.ctl.cancel)
     };
-    let plan = match scanned {
-        Ok(plan) => plan,
-        Err((dir, hr)) => {
-            summary.state = JobState::Failed;
-            summary.failed.push((dir, hr));
-            return summary;
-        }
-    };
     summary.links_not_copied = plan.links_skipped.clone();
     if sh.ctl.is_cancelled() {
         summary.state = JobState::Cancelled;
+        summary.failed = plan.unreadable;
         return summary;
     }
     sh.files_total
@@ -570,6 +565,8 @@ struct Job<'a> {
     /// Index into `plan.dirs` of each dir's parent, if planned.
     dir_parent: Vec<Option<usize>>,
     dir_created: Vec<AtomicBool>,
+    /// The scan could not list this folder: it is not created, and its source stays.
+    dir_unreadable: Vec<bool>,
     /// The target folder exists: created, or merged into.
     dir_made: Vec<AtomicBool>,
     dir_skipped: Vec<AtomicBool>,
@@ -642,6 +639,12 @@ impl<'a> Job<'a> {
         for k in dir_top.iter().chain(&file_top).flatten() {
             remaining[*k].fetch_add(1, Ordering::Relaxed);
         }
+        let unreadable: HashSet<&WPath> = plan.unreadable.iter().map(|(p, _)| p).collect();
+        let dir_unreadable = plan
+            .dirs
+            .iter()
+            .map(|d| unreadable.contains(&d.source))
+            .collect();
         Job {
             id,
             spec,
@@ -653,6 +656,7 @@ impl<'a> Job<'a> {
             file_top,
             dir_parent,
             dir_created: flags(plan.dirs.len()),
+            dir_unreadable,
             dir_made: flags(plan.dirs.len()),
             dir_skipped: flags(plan.dirs.len()),
             same_vol: OnceLock::new(),
@@ -725,6 +729,13 @@ impl<'a> Job<'a> {
             }
             if self.dir_parent[i].is_some_and(|p| self.dir_skipped[p].load(Ordering::Relaxed)) {
                 self.dir_skipped[i].store(true, Ordering::Relaxed);
+                self.processed(self.dir_top[i]);
+                continue;
+            }
+            if self.dir_unreadable[i] {
+                // Already reported as failed (see `finish`).
+                self.dir_skipped[i].store(true, Ordering::Relaxed);
+                self.trouble(self.dir_top[i]);
                 self.processed(self.dir_top[i]);
                 continue;
             }
@@ -1168,7 +1179,19 @@ impl<'a> Job<'a> {
         let totals = std::mem::take(&mut *lock(&self.totals));
         summary.files_copied = totals.files_copied;
         summary.skipped = totals.skipped;
-        summary.failed = totals.failed;
+        // What the scan could not read first, unless it moved with its item in one rename.
+        summary.failed =
+            self.plan
+                .unreadable
+                .iter()
+                .filter(|(p, _)| {
+                    !self.spec.sources.iter().enumerate().any(|(k, s)| {
+                        self.moved_as_whole(Some(k)) && (p == s || moves::is_under(p, s))
+                    })
+                })
+                .cloned()
+                .chain(totals.failed)
+                .collect();
         if self.hand_over.load(Ordering::Relaxed) {
             // Every item with work left goes, partly copied ones included: Explorer asks
             // its own questions about the files already there. A selected folder link
@@ -1931,6 +1954,106 @@ mod tests {
                 .args(["/remove:d", "*S-1-1-0"])
                 .output();
         }
+    }
+
+    /// Denies listing a folder (for everyone) until dropped.
+    struct DenyList(PathBuf);
+    impl DenyList {
+        fn new(dir: &Path) -> Option<DenyList> {
+            let ok = std::process::Command::new("icacls")
+                .arg(dir)
+                .args(["/deny", "*S-1-1-0:(RD)"])
+                .output()
+                .ok()?
+                .status
+                .success();
+            // The entry must really stop us, or the test proves nothing.
+            (ok && std::fs::read_dir(dir).is_err()).then(|| DenyList(dir.to_path_buf()))
+        }
+    }
+    impl Drop for DenyList {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("icacls")
+                .arg(&self.0)
+                .args(["/remove:d", "*S-1-1-0"])
+                .output();
+        }
+    }
+
+    #[test]
+    fn unreadable_folder_fails_alone_in_a_copy() {
+        let t = Tmp::new("unreadc");
+        t.file("src\\tree\\a.txt", b"a");
+        t.file("src\\tree\\sub\\b.txt", b"b");
+        let bad = t.path("src\\tree\\bad");
+        t.file("src\\tree\\bad\\x.txt", b"x");
+        t.dir("dst");
+        let Some(_deny) = DenyList::new(&bad) else {
+            eprintln!("skipped: icacls could not set a deny entry here");
+            return;
+        };
+
+        let out = run(
+            spec(
+                vec![t.w("src\\tree"), t.w("src\\missing.txt")],
+                t.w("dst"),
+                OverwriteMode::Ask,
+            ),
+            no_questions,
+        );
+
+        assert_eq!(out.summary.state, JobState::Done);
+        assert_eq!(out.summary.files_copied, 2);
+        let failed: Vec<&WPath> = out.summary.failed.iter().map(|(p, _)| p).collect();
+        assert_eq!(failed, [&wp(&bad), &t.w("src\\missing.txt")]);
+        assert_eq!(out.summary.failed[0].1, ACCESS_DENIED);
+        assert_eq!(std::fs::read(t.path("dst\\tree\\a.txt")).unwrap(), b"a");
+        assert_eq!(
+            std::fs::read(t.path("dst\\tree\\sub\\b.txt")).unwrap(),
+            b"b"
+        );
+        assert!(
+            !t.path("dst\\tree\\bad").exists(),
+            "unreadable folder created"
+        );
+    }
+
+    #[test]
+    fn unreadable_folder_stays_in_a_move() {
+        let t = Tmp::new("unreadm");
+        t.file("src\\tree\\a.txt", b"a");
+        t.file("src\\tree\\sub\\b.txt", b"b");
+        let bad = t.path("src\\tree\\bad");
+        t.file("src\\tree\\bad\\x.txt", b"x");
+        // An existing target folder: merged file by file, not renamed in one step.
+        t.dir("dst\\tree");
+        let Some(deny) = DenyList::new(&bad) else {
+            eprintln!("skipped: icacls could not set a deny entry here");
+            return;
+        };
+
+        let out = run(
+            move_spec(
+                vec![t.w("src\\tree")],
+                t.w("dst"),
+                OverwriteMode::Ask,
+                "*.*",
+            ),
+            no_questions,
+        );
+
+        assert_eq!(out.summary.state, JobState::Done);
+        assert_eq!(out.summary.files_copied, 2);
+        assert_eq!(out.summary.failed, vec![(wp(&bad), ACCESS_DENIED)]);
+        assert_eq!(std::fs::read(t.path("dst\\tree\\a.txt")).unwrap(), b"a");
+        assert!(!t.path("src\\tree\\a.txt").exists());
+        assert!(!t.path("src\\tree\\sub").exists(), "emptied folder stays");
+        assert!(
+            !t.path("dst\\tree\\bad").exists(),
+            "unreadable folder created"
+        );
+        drop(deny);
+        assert_eq!(std::fs::read(bad.join("x.txt")).unwrap(), b"x");
     }
 
     #[test]

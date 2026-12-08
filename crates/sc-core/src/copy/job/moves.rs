@@ -362,7 +362,7 @@ fn eq_ignore_case(a: &[u16], b: &[u16]) -> bool {
 }
 
 /// Whether `path` lies below the folder `dir` (as built by joining names to it).
-fn is_under(path: &WPath, dir: &WPath) -> bool {
+pub(super) fn is_under(path: &WPath, dir: &WPath) -> bool {
     let (p, d) = (path.as_wide(), dir.as_wide());
     p.len() > d.len()
         && p.starts_with(d)
@@ -471,11 +471,7 @@ pub(super) fn is_folder_link(path: &WPath) -> bool {
 
 /// The scan for a move: like a copy's, except that the mask does not apply inside a
 /// selected folder link, which moves as one item with everything in it.
-pub(super) fn scan_move(
-    spec: &JobSpec,
-    links: &[bool],
-    cancel: &AtomicBool,
-) -> Result<Plan, (WPath, i32)> {
+pub(super) fn scan_move(spec: &JobSpec, links: &[bool], cancel: &AtomicBool) -> Plan {
     if spec.mask.is_match_all() || !links.contains(&true) {
         return scan(&spec.sources, &spec.target, &spec.mask, cancel);
     }
@@ -487,8 +483,8 @@ pub(super) fn scan_move(
             .map(|(s, _)| s.clone())
             .collect()
     };
-    let mut plan = scan(&pick(false), &spec.target, &spec.mask, cancel)?;
-    let linked = scan(&pick(true), &spec.target, &MaskSet::parse("*.*"), cancel)?;
+    let mut plan = scan(&pick(false), &spec.target, &spec.mask, cancel);
+    let linked = scan(&pick(true), &spec.target, &MaskSet::parse("*.*"), cancel);
     // Each item's folders stay together and start with its root, as `Job::new` expects.
     let offset = plan.dirs.len();
     plan.dirs.extend(linked.dirs);
@@ -497,8 +493,9 @@ pub(super) fn scan_move(
         f
     }));
     plan.links_skipped.extend(linked.links_skipped);
+    plan.unreadable.extend(linked.unreadable);
     plan.bytes += linked.bytes;
-    Ok(plan)
+    plan
 }
 
 /// What became of a selected folder link on the same volume.
