@@ -123,15 +123,28 @@ mod tests {
 
     #[test]
     fn answers_for_local_and_network_paths() {
-        // The test machine's system drive: the answer depends on the hardware, but it must
-        // be a definite answer, not a failed query.
+        // Local drives: the answer depends on the hardware, and virtual disks (CI VMs)
+        // may not report a seek penalty at all, so only check that the query runs and
+        // agrees with itself for a folder on the same drive.
         let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
         let root = WPath::parse(&format!("{sys}\\")).unwrap();
-        assert!(has_seek_penalty(&root).is_some(), "no answer for {sys}\\");
-        let temp = WPath::parse(&std::env::temp_dir().to_string_lossy()).unwrap();
-        assert!(has_seek_penalty(&temp).is_some());
+        let windows = WPath::parse(&format!("{sys}\\Windows")).unwrap();
+        assert_eq!(has_seek_penalty(&root), has_seek_penalty(&windows));
+        // Network paths and missing drive letters are never queried.
         let unc = WPath::parse(r"\\localhost\c$\Windows").unwrap();
         assert_eq!(has_seek_penalty(&unc), None);
+        let present: Vec<char> = (b'A'..=b'Z')
+            .map(char::from)
+            .filter(|c| std::path::Path::new(&format!("{c}:\\")).exists())
+            .collect();
+        if let Some(missing) = (b'A'..=b'Z')
+            .rev()
+            .map(char::from)
+            .find(|c| !present.contains(c))
+        {
+            let path = WPath::parse(&format!("{missing}:\\x")).unwrap();
+            assert_eq!(has_seek_penalty(&path), None);
+        }
         assert!(!any_on_hdd(&[]));
     }
 }
