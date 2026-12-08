@@ -60,7 +60,7 @@ impl Cache {
             }
         }
         // Built outside the lock: other archives stay available meanwhile.
-        let index = Arc::new(build_index(path, cancel)?);
+        let index = Arc::new(build_index(path, None, cancel)?);
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries.retain(|(k, _, _)| *k != key);
         entries.push((key, now, index.clone()));

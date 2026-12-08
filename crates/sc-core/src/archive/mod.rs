@@ -5,6 +5,7 @@ pub mod cache;
 pub mod extract;
 pub mod index;
 pub mod names;
+mod rar_reader;
 mod sevenz_reader;
 mod tar_reader;
 mod zip_reader;
@@ -193,6 +194,26 @@ pub(crate) fn file_stamp(path: &WPath) -> Result<(u64, std::time::SystemTime), i
     Ok((md.len(), md.modified().map_err(|e| io_hr(&e))?))
 }
 
+/// A RAR self-extractor: an `.exe`/`.sfx` with a RAR 1.5+ signature in its first 8 MiB
+/// (Ctrl+PgDn only; Enter runs an `.exe`). A RAR 1.3 hit there is ignored: its 4-byte
+/// signature turns up by chance in large executables.
+pub fn detect_sfx(path: &WPath) -> Option<Format> {
+    use std::io::Read;
+    let name = path.as_wide().rsplit(|&c| c == u16::from(b'\\')).next()?;
+    let lower = String::from_utf16_lossy(name).to_ascii_lowercase();
+    if !(lower.ends_with(".exe") || lower.ends_with(".sfx")) {
+        return None;
+    }
+    let mut head = Vec::new();
+    open_read(path)
+        .ok()?
+        .take(rars::SFX_SCAN_LIMIT as u64 + 16)
+        .read_to_end(&mut head)
+        .ok()?;
+    let sig = rars::find_archive_start(&head, rars::SFX_SCAN_LIMIT)?;
+    (sig.family != rars::ArchiveFamily::Rar13).then_some(Format::Rar)
+}
+
 /// An empty tar has no header, only zero blocks, so content alone cannot tell it from
 /// any file of zeros: it is recognized when the name says tar (`x.tar`, `x.tar.gz`...)
 /// and the (decompressed) data starts with a zero block or is empty.
@@ -358,7 +379,7 @@ fn is_tar_header(b: &[u8]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
 
@@ -427,7 +448,11 @@ mod tests {
         for e in std::fs::read_dir(&dir).unwrap().flatten() {
             let name = e.file_name().to_string_lossy().to_lowercase();
             if name.ends_with(".rar") || name.ends_with(".r00") {
-                assert_eq!(detect_by_content(&wpath(&e.path())), Some(Format::Rar), "{name}");
+                assert_eq!(
+                    detect_by_content(&wpath(&e.path())),
+                    Some(Format::Rar),
+                    "{name}"
+                );
             }
         }
         // RAR 1.3's 4-byte signature counts only when the name says .rar.

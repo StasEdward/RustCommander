@@ -52,7 +52,7 @@ fn report(what: &str, p: &std::path::Path) {
     let mut times: Vec<Duration> = (0..RUNS)
         .map(|_| {
             let t = Instant::now();
-            let index = build_index(&path, &cancel).expect("index");
+            let index = build_index(&path, None, &cancel).expect("index");
             let e = t.elapsed();
             assert!(index.list(&[]).is_some_and(|root| !root.is_empty()));
             e

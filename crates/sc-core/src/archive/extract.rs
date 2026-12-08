@@ -127,14 +127,19 @@ pub fn extract_entry_with(
             }
             result
         }
+        // RAR extraction comes with its own module (rar_extract).
+        Locator::Rar(_) => Err(super::E_UNSUPPORTED),
+        Locator::NeedsVolume => Err(super::E_VOLUME_MISSING),
         Locator::Missing | Locator::Folder => Err(E_DAMAGED),
     }
 }
 
 /// `E_CHANGED` when the archive file is no longer the one `index` was built from.
 fn check_unchanged(archive: &WPath, index: &ArchiveIndex) -> Result<(), i32> {
-    match index.stamp {
-        Some(was) if super::file_stamp(archive)? != was => Err(super::E_CHANGED),
+    match index.stamp.first() {
+        Some((_, size, mtime)) if super::file_stamp(archive)? != (*size, *mtime) => {
+            Err(super::E_CHANGED)
+        }
         _ => Ok(()),
     }
 }
@@ -511,7 +516,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     fn index_of(p: &std::path::Path) -> ArchiveIndex {
-        build_index(&wpath(p), &AtomicBool::new(false)).unwrap()
+        build_index(&wpath(p), None, &AtomicBool::new(false)).unwrap()
     }
 
     fn extract(p: &std::path::Path, inner: &str, dst: &std::path::Path) -> Result<(), i32> {

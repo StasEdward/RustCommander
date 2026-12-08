@@ -1,0 +1,484 @@
+//! Catalogue reader for RAR archives (RAR 1.3 to 7) and their volume sets, with passwords.
+//!
+//! `rars` reads headers only; the archive identity is the file the user entered, and the
+//! volume set is found from it here (`rars` parses volume names but does not look for
+//! files on disk).
+
+#[cfg(test)]
+use super::E_WRONG_PASSWORD_OR_DAMAGED;
+use super::index::{Locator, RawEntry, RawKind};
+use super::{
+    E_DAMAGED, E_MEMORY_LIMIT, E_PASSWORD_REQUIRED, E_UNSUPPORTED, E_VOLUME_MISSING,
+    E_WRONG_PASSWORD, Password,
+};
+use crate::copy::file::E_ABORTED;
+use crate::entry::{ATTR_ARCHIVE, ATTR_HIDDEN, ATTR_READONLY, ATTR_SYSTEM};
+use crate::path::WPath;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Limits on every read (spec "Limits"): a tiny hostile archive must not allocate gigabytes.
+const MAX_HEADERS: u64 = 1_000_000;
+const MAX_HEADER_BYTES: u64 = 256 << 20;
+const MAX_DICTIONARY: u64 = 4 << 30;
+/// More volumes than any real set has: stop looking.
+const MAX_VOLUMES: usize = 10_000;
+
+/// A parsed RAR archive or volume set, kept with its index so extraction does not parse
+/// the headers again for every file.
+pub(crate) struct RarSet {
+    /// The volumes read, in order (one for a plain archive).
+    pub volumes: Vec<WPath>,
+    pub archives: Vec<rars::Archive>,
+    /// The first volume that should follow but is not there.
+    pub missing: Option<WPath>,
+}
+
+/// What the listing learned besides the entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RarInfo {
+    pub headers_encrypted: bool,
+    pub solid: bool,
+    pub volumes: Vec<WPath>,
+    pub missing_volume: Option<WPath>,
+    /// The largest RAR5/7 dictionary a member uses (0 for older formats).
+    pub max_dictionary: u64,
+}
+
+/// Read options with the limits and, if given, the password.
+pub(crate) fn read_options(password: Option<&Password>) -> rars::ArchiveReadOptions<'_> {
+    let mut o = rars::ArchiveReadOptions::new()
+        .with_max_header_count(MAX_HEADERS)
+        .with_max_header_bytes(MAX_HEADER_BYTES)
+        .with_max_rar50_dictionary_bytes(MAX_DICTIONARY);
+    o.password = password.map(Password::bytes);
+    o
+}
+
+/// A `rars` error as one of our HRESULTs.
+pub(crate) fn map_err(e: &rars::Error) -> i32 {
+    use rars::ErrorKind as K;
+    let root = e.root_cause();
+    match e.kind() {
+        K::PasswordRequired => E_PASSWORD_REQUIRED,
+        K::BadPassword => E_WRONG_PASSWORD,
+        K::Cancelled => E_ABORTED,
+        K::ResourceLimit if matches!(root, rars::Error::Rar50DictionaryLimitExceeded { .. }) => {
+            E_MEMORY_LIMIT
+        }
+        K::UnsupportedFormat | K::UnsupportedFeature => E_UNSUPPORTED,
+        K::InvalidArchive if matches!(root, rars::Error::MissingVolume) => E_VOLUME_MISSING,
+        K::Io => std::error::Error::source(root)
+            .and_then(|s| s.downcast_ref::<std::io::Error>())
+            .map_or(0x8000_4005_u32 as i32, super::io_hr),
+        _ => E_DAMAGED,
+    }
+}
+
+fn std_path(p: &WPath) -> PathBuf {
+    PathBuf::from(p.to_string_lossy())
+}
+
+fn wpath_of(p: &Path) -> Option<WPath> {
+    WPath::parse(&p.to_string_lossy())
+}
+
+/// Runs `f` with a `rars` cancellation token that follows our cancel flag.
+fn with_cancel<T>(cancel: &AtomicBool, f: impl FnOnce(&rars::ReadCancellation) -> T) -> T {
+    let token = rars::ReadCancellation::new();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) {
+                    token.cancel();
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        });
+        let result = f(&token);
+        done.store(true, Ordering::Relaxed);
+        result
+    })
+}
+
+/// The first volume of the set `entered` belongs to (itself for a plain archive).
+fn first_volume(entered: &Path) -> PathBuf {
+    let Some(vn) = rars::volume_name::parse(entered) else {
+        return entered.to_path_buf();
+    };
+    match (vn.naming, vn.index) {
+        (_, Some(0)) | (_, None) => entered.to_path_buf(),
+        (rars::volume_name::VolumeNaming::Part, Some(_)) => {
+            rars::volume_name::part_style(entered, 0, vn.width).unwrap_or_else(|| entered.into())
+        }
+        (rars::volume_name::VolumeNaming::Old, Some(_)) => {
+            // The `.rar` file is volume 0; keep the case of the entered extension.
+            let upper = entered
+                .extension()
+                .is_some_and(|e| e.to_string_lossy().starts_with('R'));
+            entered.with_extension(if upper { "RAR" } else { "rar" })
+        }
+    }
+}
+
+/// Opens the archive or volume set `entered` belongs to. Volumes are read in order until
+/// the set ends or a volume is missing (later volumes are not looked for).
+pub(crate) fn open_set(
+    entered: &WPath,
+    password: Option<&Password>,
+    cancel: &AtomicBool,
+) -> Result<RarSet, i32> {
+    with_cancel(cancel, |token| {
+        let opts = || read_options(password).with_cancellation(token);
+        let open = |p: &Path| rars::ArchiveReader::read_path_with_options(p, opts());
+        let entered_p = std_path(entered);
+        let first = first_volume(&entered_p);
+        let mut missing = None;
+        let start = if first != entered_p && !first.exists() {
+            missing = wpath_of(&first);
+            entered_p.clone()
+        } else {
+            first.clone()
+        };
+        let head = open(&start).map_err(|e| map_err(&e))?;
+        let mut volumes = vec![wpath_of(&start).ok_or(E_DAMAGED)?];
+        let mut archives = vec![head];
+        if archives[0].is_volume() {
+            let start_index = rars::volume_name::parse(&start)
+                .and_then(|v| v.index)
+                .unwrap_or(0);
+            for i in start_index + 1..MAX_VOLUMES {
+                let last = archives.last().expect("one archive at least");
+                if last.has_next_volume() == Some(false) {
+                    break;
+                }
+                let Some(next) = archives[0].volume_path(&first, i) else {
+                    break;
+                };
+                if !next.exists() {
+                    // RAR 1.3 volumes do not say whether another follows.
+                    if last.has_next_volume().is_some() && missing.is_none() {
+                        missing = wpath_of(&next);
+                    }
+                    break;
+                }
+                archives.push(open(&next).map_err(|e| map_err(&e))?);
+                volumes.push(wpath_of(&next).ok_or(E_DAMAGED)?);
+            }
+        }
+        Ok(RarSet {
+            volumes,
+            archives,
+            missing,
+        })
+    })
+}
+
+/// Lists the archive or volume set `path` belongs to.
+pub(crate) fn read_rar(
+    path: &WPath,
+    password: Option<&Password>,
+    cancel: &AtomicBool,
+) -> Result<(Vec<RawEntry>, RarInfo, RarSet), i32> {
+    let mut set = open_set(path, password, cancel)?;
+    // Members split into a missing volume (or starting in one) cannot be read: list them
+    // apart and let the rest be read normally.
+    let incomplete = if set.missing.is_some() {
+        rars::drop_incomplete_members(&mut set.archives)
+    } else {
+        Vec::new()
+    };
+    let members: Vec<rars::ArchiveMember> = if set.archives.len() > 1 || set.missing.is_some() {
+        rars::volume_members(&set.archives).map_err(|e| map_err(&e))?
+    } else {
+        set.archives[0].members().collect()
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return Err(E_ABORTED);
+    }
+    let mut raw: Vec<RawEntry> = members
+        .iter()
+        .enumerate()
+        .map(|(i, m)| entry(i, m))
+        .collect();
+    for m in &incomplete {
+        raw.push(RawEntry {
+            name: plain_name(&m.name),
+            kind: RawKind::File,
+            size: 0,
+            mtime: 0,
+            attrs: 0,
+            locator: Locator::NeedsVolume,
+            encrypted: false,
+        });
+    }
+    let max_dictionary = set
+        .archives
+        .iter()
+        .filter_map(rars::Archive::as_rar50)
+        .flat_map(|a| a.files())
+        .filter_map(|f| f.decoded_compression_info().ok())
+        .map(|c| c.dictionary_size)
+        .max()
+        .unwrap_or(0);
+    let info = RarInfo {
+        headers_encrypted: set.archives[0].has_encrypted_headers(),
+        solid: set.archives.iter().any(rars::Archive::is_solid),
+        volumes: set.volumes.clone(),
+        missing_volume: set.missing.clone(),
+        max_dictionary,
+    };
+    Ok((raw, info, set))
+}
+
+/// One member as a raw index entry; `i` is its place in the (volume-folded) member list.
+fn entry(i: usize, m: &rars::ArchiveMember) -> RawEntry {
+    let meta = &m.meta;
+    let name = if m.name_is_unicode() {
+        let s = String::from_utf8_lossy(&meta.name).into_owned();
+        s.strip_prefix('\u{FFFE}').map(str::to_string).unwrap_or(s)
+    } else {
+        decode_oem(&meta.name)
+    };
+    let kind = if meta.is_directory {
+        RawKind::Dir
+    } else if meta.is_redirection {
+        match m.readable_redirection() {
+            Some(r) => {
+                let target = String::from_utf8_lossy(&r.target_name).into_owned();
+                match r.redirection_type {
+                    1..=3 => RawKind::Symlink(target),
+                    4 | 5 => RawKind::HardLink(target),
+                    _ => RawKind::Special,
+                }
+            }
+            None => RawKind::Special,
+        }
+    } else if rars::output_links::is_legacy_symlink_member(meta) {
+        RawKind::Symlink(String::new())
+    } else {
+        RawKind::File
+    };
+    let mtime = meta.modification_time().map_or(0, |t| {
+        let secs = t.unix_seconds().saturating_add(11_644_473_600).max(0) as u64;
+        secs * 10_000_000 + u64::from(t.nanoseconds() / 100)
+    });
+    let attrs = match meta.attr_source() {
+        rars::AttrSource::Dos => {
+            (meta.file_attr as u32) & (ATTR_READONLY | ATTR_HIDDEN | ATTR_SYSTEM | ATTR_ARCHIVE)
+        }
+        rars::AttrSource::Unix if meta.file_attr & 0o222 == 0 => ATTR_READONLY,
+        _ => 0,
+    };
+    RawEntry {
+        name,
+        kind,
+        size: meta.unpacked_size,
+        mtime,
+        attrs,
+        locator: Locator::Rar(i),
+        encrypted: meta.is_encrypted,
+    }
+}
+
+/// A stored name whose encoding is not recorded: UTF-8 if it is valid, else OEM.
+fn plain_name(bytes: &[u8]) -> String {
+    std::str::from_utf8(bytes).map_or_else(|_| decode_oem(bytes), str::to_string)
+}
+
+/// Bytes in the OEM code page (legacy RAR names) as text.
+#[cfg(windows)]
+pub(crate) fn decode_oem(bytes: &[u8]) -> String {
+    use windows::Win32::Globalization::{
+        CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar,
+    };
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let flags = MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0);
+    // SAFETY: `bytes` is a valid slice; the first call only measures.
+    let n = unsafe { MultiByteToWideChar(CP_OEMCP, flags, bytes, None) };
+    if n <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut out = vec![0u16; n as usize];
+    // SAFETY: `out` holds the `n` code units measured above.
+    let n = unsafe { MultiByteToWideChar(CP_OEMCP, flags, bytes, Some(&mut out)) };
+    String::from_utf16_lossy(&out[..n.max(0) as usize])
+}
+
+#[cfg(not(windows))]
+pub(crate) fn decode_oem(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::tests::rar_fixture;
+    use std::sync::atomic::AtomicBool;
+
+    fn fx(name: &str) -> WPath {
+        WPath::parse(&rar_fixture(name).to_string_lossy()).unwrap()
+    }
+
+    fn list(name: &str, pw: Option<&str>) -> Result<(Vec<RawEntry>, RarInfo), i32> {
+        let pw = pw.map(Password::new);
+        read_rar(&fx(name), pw.as_ref(), &AtomicBool::new(false)).map(|(r, i, _)| (r, i))
+    }
+
+    fn files(raw: &[RawEntry]) -> Vec<(String, u64)> {
+        raw.iter()
+            .filter(|r| r.kind != RawKind::Dir)
+            .map(|r| (r.name.clone(), r.size))
+            .collect()
+    }
+
+    /// A temp copy of some fixtures, so tests can delete or touch volumes.
+    pub(crate) fn temp_set(tag: &str, names: &[&str]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("sc-rar-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in names {
+            std::fs::copy(rar_fixture(n), dir.join(n)).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn lists_rar5_and_rar4() {
+        let (raw, info) = list("compressed_text_rar300.rar", None).unwrap();
+        assert_eq!(files(&raw).len(), 1);
+        assert_eq!(files(&raw)[0].0, "text.txt");
+        assert!(!info.solid && !info.headers_encrypted);
+        let (raw, info) = list("solid.rar", None).unwrap();
+        assert_eq!(files(&raw).len(), 2);
+        assert!(info.solid);
+        let (raw, _) = list("stored.rar", None).unwrap();
+        assert!(!files(&raw).is_empty());
+    }
+
+    #[test]
+    fn volume_set_opens_from_any_volume() {
+        let one = files(&list("multivol.part1.rar", None).unwrap().0);
+        assert_eq!(one, [("random_4k.bin".to_string(), 4096)]);
+        for v in ["multivol.part2.rar", "multivol.part3.rar"] {
+            let (raw, info) = list(v, None).unwrap();
+            assert_eq!(files(&raw), one, "{v}");
+            assert_eq!(info.volumes.len(), 3, "{v}");
+            assert_eq!(info.missing_volume, None);
+        }
+        // Old style: .rar then .r00.
+        let a = files(&list("multivol_oldnaming_rar300.rar", None).unwrap().0);
+        let b = files(&list("multivol_oldnaming_rar300.r00", None).unwrap().0);
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 1);
+        // New style RAR 3.
+        let c = files(
+            &list("multivol_newnaming_rar300.part02.rar", None)
+                .unwrap()
+                .0,
+        );
+        assert_eq!(c, [("bigtext_64k.bin".to_string(), 65_536)]);
+    }
+
+    #[test]
+    fn missing_volume_lists_the_rest() {
+        let dir = temp_set(
+            "missing",
+            &["solid_multivol.part01.rar", "solid_multivol.part02.rar"],
+        );
+        let p = WPath::parse(&dir.join("solid_multivol.part01.rar").to_string_lossy()).unwrap();
+        let (raw, info, _) = read_rar(&p, None, &AtomicBool::new(false)).unwrap();
+        let missing = info.missing_volume.expect("a missing volume");
+        assert!(
+            missing
+                .to_string()
+                .to_lowercase()
+                .ends_with("solid_multivol.part03.rar")
+        );
+        let names: Vec<String> = files(&raw).into_iter().map(|(n, _)| n).collect();
+        assert!(names.contains(&"tiny.txt".to_string()), "{names:?}");
+        // The file that goes on into the missing volumes is still listed, marked as such.
+        let big = raw
+            .iter()
+            .find(|r| r.name == "bigtext_64k.bin")
+            .expect("listed");
+        assert_eq!(big.locator, Locator::NeedsVolume);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn header_encrypted_needs_password() {
+        for name in ["header_encrypted.rar", "rar4_header_encrypted.rar"] {
+            assert_eq!(list(name, None).err(), Some(E_PASSWORD_REQUIRED), "{name}");
+            let wrong = list(name, Some("nope")).err();
+            assert!(
+                matches!(wrong, Some(E_WRONG_PASSWORD | E_WRONG_PASSWORD_OR_DAMAGED)),
+                "{name}: {wrong:?}"
+            );
+            let (raw, info) = list(name, Some("password")).unwrap();
+            assert!(!files(&raw).is_empty(), "{name}");
+            assert!(info.headers_encrypted, "{name}");
+        }
+        assert_eq!(
+            list("header_encrypted.rar", Some("nope")).err(),
+            Some(E_WRONG_PASSWORD),
+            "RAR5 has a password check value"
+        );
+    }
+
+    #[test]
+    fn encrypted_members_list_without_password() {
+        let (raw, info) = list("rar4_mixed_visible_names_password.rar", None).unwrap();
+        assert!(!info.headers_encrypted);
+        let by_name = |n: &str| raw.iter().find(|r| r.name == n).unwrap().encrypted;
+        assert!(!by_name("1File.txt"));
+        assert!(by_name("2中文.txt"));
+        assert!(by_name("3Sec.txt"));
+    }
+
+    #[test]
+    fn links_classified() {
+        let (raw, _) = list("flat_links.rar", None).unwrap();
+        let kind = |n: &str| raw.iter().find(|r| r.name == n).unwrap().kind.clone();
+        assert_eq!(kind("b/hard.txt"), RawKind::HardLink("c/target.txt".into()));
+        assert_eq!(kind("b/copy.txt"), RawKind::HardLink("c/target.txt".into()));
+        assert!(matches!(kind("a/sym.txt"), RawKind::Symlink(_)));
+        assert_eq!(kind("c/target.txt"), RawKind::File);
+    }
+
+    #[test]
+    fn limits_are_set() {
+        let o = read_options(None);
+        assert_eq!(o.max_header_count, Some(1_000_000));
+        assert_eq!(o.max_header_bytes, Some(256 << 20));
+        assert_eq!(o.rar50_dictionary_size_limit, Some(4 << 30));
+        let pw = Password::new("x");
+        assert_eq!(read_options(Some(&pw)).password, Some(&b"x"[..]));
+    }
+
+    #[test]
+    fn oem_names_decode() {
+        assert_eq!(decode_oem(b"abc"), "abc");
+        let direct = {
+            use windows::Win32::Globalization::{
+                CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar,
+            };
+            let mut out = [0u16; 4];
+            // SAFETY: valid input and output buffers.
+            let n = unsafe {
+                MultiByteToWideChar(
+                    CP_OEMCP,
+                    MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
+                    &[0x81],
+                    Some(&mut out),
+                )
+            };
+            String::from_utf16_lossy(&out[..n as usize])
+        };
+        assert_eq!(decode_oem(&[0x81]), direct);
+    }
+}

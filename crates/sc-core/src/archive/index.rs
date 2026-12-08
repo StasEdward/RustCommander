@@ -18,8 +18,13 @@ pub enum Locator {
     /// Position in a tar stream: the entry's ordinal and (for an uncompressed tar) the
     /// byte offset of its data.
     Tar { ordinal: u64, data_offset: u64 },
+    /// Index in a RAR archive's member list (volume sets: the folded list, a split
+    /// member counted once).
+    Rar(usize),
     /// A hard link whose target is not in the archive: extracting it fails.
     Missing,
+    /// A RAR member that starts or continues in a volume that is not there.
+    NeedsVolume,
     /// A folder (nothing to read).
     Folder,
 }
@@ -73,9 +78,22 @@ pub struct ArchiveIndex {
     folders: HashMap<Vec<u16>, Vec<IndexEntry>>,
     /// Folder → upper-cased entry name → position in `folders`, for `get`.
     names: HashMap<Vec<u16>, HashMap<Vec<u16>, usize>>,
-    /// Size and modified time of the archive file when it was read (None for indexes not
-    /// built from a file): its locators are only valid for that file.
-    pub stamp: Option<(u64, std::time::SystemTime)>,
+    /// Path, size and modified time of every file the index was read from (one per RAR
+    /// volume, else one; empty for indexes not built from a file): its locators are only
+    /// valid for those files.
+    pub stamp: Vec<(WPath, u64, std::time::SystemTime)>,
+    /// The archive's names are encrypted: listing it needs the password.
+    pub headers_encrypted: bool,
+    /// A solid archive: a file can only be read after those before it.
+    pub solid: bool,
+    /// The largest RAR5/7 dictionary a member uses (0 for other formats).
+    pub max_dictionary: u64,
+    /// The volumes of a RAR set (empty for other formats and plain RARs: one file).
+    pub volumes: Vec<WPath>,
+    /// The first volume of a RAR set that should follow but is not there.
+    pub missing_volume: Option<WPath>,
+    /// The parsed RAR archive or set, for extraction.
+    pub(crate) rar: Option<std::sync::Arc<super::rar_reader::RarSet>>,
 }
 
 const SEP: u16 = b'\\' as u16;
@@ -163,22 +181,46 @@ impl ArchiveIndex {
 }
 
 /// Reads the archive's catalogue and builds its index. Errors are archive HRESULTs
-/// (`E_NOT_ARCHIVE`, `E_DAMAGED`, `E_ENCRYPTED`) or Win32 HRESULTs for I/O failures.
-pub fn build_index(path: &WPath, cancel: &AtomicBool) -> Result<ArchiveIndex, i32> {
+/// (`E_NOT_ARCHIVE`, `E_DAMAGED`, `E_ENCRYPTED`, the password and volume codes) or Win32
+/// HRESULTs for I/O failures. `password` matters only for RAR.
+pub fn build_index(
+    path: &WPath,
+    password: Option<&super::Password>,
+    cancel: &AtomicBool,
+) -> Result<ArchiveIndex, i32> {
     // Open first so a missing or locked file reports its own error, not "not an archive".
-    let stamp = super::file_stamp(path)?;
+    let (size, mtime) = super::file_stamp(path)?;
     let format = detect_by_content(path)
         .or_else(|| super::detect_empty_tar(path))
+        .or_else(|| super::detect_sfx(path))
         .ok_or(E_NOT_ARCHIVE)?;
+    if format == Format::Rar {
+        let (raw, info, set) = super::rar_reader::read_rar(path, password, cancel)?;
+        let mut index = from_raw(format, raw);
+        index.stamp = info
+            .volumes
+            .iter()
+            .map(|v| super::file_stamp(v).map(|(s, t)| (v.clone(), s, t)))
+            .collect::<Result<_, _>>()?;
+        index.headers_encrypted = info.headers_encrypted;
+        index.solid = info.solid;
+        index.max_dictionary = info.max_dictionary;
+        index.volumes = if info.volumes.len() > 1 {
+            info.volumes
+        } else {
+            Vec::new()
+        };
+        index.missing_volume = info.missing_volume;
+        index.rar = Some(std::sync::Arc::new(set));
+        return Ok(index);
+    }
     let raw = match format {
         Format::Zip => super::zip_reader::read_zip(path, format, cancel)?,
         Format::SevenZ => super::sevenz_reader::read_7z(path, format, cancel)?,
-        // Listing RAR comes with its reader (rar_reader).
-        Format::Rar => return Err(super::E_UNSUPPORTED),
         _ => super::tar_reader::read_tar(path, format, cancel)?,
     };
     let mut index = from_raw(format, raw);
-    index.stamp = Some(stamp);
+    index.stamp = vec![(path.clone(), size, mtime)];
     Ok(index)
 }
 
@@ -298,7 +340,13 @@ pub(crate) fn from_raw(format: Format, raw: Vec<RawEntry>) -> ArchiveIndex {
         format,
         folders,
         names,
-        stamp: None,
+        stamp: Vec::new(),
+        headers_encrypted: false,
+        solid: false,
+        max_dictionary: 0,
+        volumes: Vec::new(),
+        missing_volume: None,
+        rar: None,
     }
 }
 
@@ -477,7 +525,7 @@ pub(crate) mod tests {
     }
 
     fn index_of(p: &std::path::Path) -> ArchiveIndex {
-        build_index(&wpath(p), &AtomicBool::new(false)).unwrap()
+        build_index(&wpath(p), None, &AtomicBool::new(false)).unwrap()
     }
 
     fn raw(name: &str, kind: RawKind) -> RawEntry {
@@ -609,7 +657,7 @@ pub(crate) mod tests {
         let zp = t.file("zeros.zip");
         std::fs::write(&zp, &empty).unwrap();
         assert_eq!(
-            build_index(&wpath(&zp), &AtomicBool::new(false)).err(),
+            build_index(&wpath(&zp), None, &AtomicBool::new(false)).err(),
             Some(E_NOT_ARCHIVE)
         );
     }
@@ -778,7 +826,7 @@ pub(crate) mod tests {
         z.start_file("ok.txt", o).unwrap();
         z.write_all(b"y").unwrap();
         z.finish().unwrap();
-        let ix = build_index(&wpath(&p), &AtomicBool::new(false)).unwrap();
+        let ix = build_index(&wpath(&p), None, &AtomicBool::new(false)).unwrap();
         let root: Vec<String> = ix
             .list(&[])
             .unwrap()
@@ -832,12 +880,12 @@ pub(crate) mod tests {
         let t = TempDir::new("pax-big");
         let p = tgz(&t, "big.tar.gz", &tar_with_pax(2 << 20));
         assert_eq!(
-            build_index(&wpath(&p), &AtomicBool::new(false)).err(),
+            build_index(&wpath(&p), None, &AtomicBool::new(false)).err(),
             Some(E_DAMAGED)
         );
         // Normal metadata headers still work.
         let p = tgz(&t, "small.tar.gz", &tar_with_pax(300));
-        let ix = build_index(&wpath(&p), &AtomicBool::new(false)).unwrap();
+        let ix = build_index(&wpath(&p), None, &AtomicBool::new(false)).unwrap();
         assert!(ix.get(&w("f.txt")).is_some());
     }
 
@@ -876,7 +924,7 @@ pub(crate) mod tests {
         raw.extend(std::iter::repeat_n(0u8, 511 + 1024));
         let t = TempDir::new("pax-step");
         let p = tgz(&t, "step.tar.gz", &raw);
-        let ix = build_index(&wpath(&p), &AtomicBool::new(false)).unwrap();
+        let ix = build_index(&wpath(&p), None, &AtomicBool::new(false)).unwrap();
         assert_eq!(ix.get(&w("big.bin")).unwrap().entry.size, 1000);
         assert!(
             ix.get(&w("last.txt")).is_some(),
@@ -886,12 +934,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn rar_volume_set_index_stamps_every_volume() {
+        let p = crate::archive::tests::rar_fixture("multivol.part2.rar");
+        let ix = build_index(&wpath(&p), None, &AtomicBool::new(false)).unwrap();
+        assert_eq!(ix.format, Format::Rar);
+        assert_eq!(ix.stamp.len(), 3);
+        assert_eq!(ix.volumes.len(), 3);
+        assert!(ix.get(&w("random_4k.bin")).is_some());
+    }
+
+    #[test]
+    fn sfx_detected_only_for_exe() {
+        // A RAR behind a self-extractor stub: only Ctrl+PgDn on .exe/.sfx looks for it.
+        let t = TempDir::new("sfx");
+        let mut bytes = vec![0u8; 4096];
+        bytes.extend(std::fs::read(crate::archive::tests::rar_fixture("stored.rar")).unwrap());
+        let exe = t.file("x.exe");
+        std::fs::write(&exe, &bytes).unwrap();
+        let bin = t.file("x.bin");
+        std::fs::write(&bin, &bytes).unwrap();
+        assert_eq!(crate::archive::detect_sfx(&wpath(&exe)), Some(Format::Rar));
+        assert_eq!(crate::archive::detect_sfx(&wpath(&bin)), None);
+        let ix = build_index(&wpath(&exe), None, &AtomicBool::new(false)).unwrap();
+        assert_eq!(ix.format, Format::Rar);
+        assert!(!ix.list(&[]).unwrap().is_empty());
+        assert_eq!(
+            build_index(&wpath(&bin), None, &AtomicBool::new(false)).err(),
+            Some(E_NOT_ARCHIVE)
+        );
+    }
+
+    #[test]
     fn not_an_archive_errors() {
         let t = TempDir::new("bad");
         let txt = t.file("x.zip");
         std::fs::write(&txt, "not a zip at all").unwrap();
         assert_eq!(
-            build_index(&wpath(&txt), &AtomicBool::new(false)).err(),
+            build_index(&wpath(&txt), None, &AtomicBool::new(false)).err(),
             Some(E_NOT_ARCHIVE)
         );
         let good = t.file("g.zip");
@@ -900,7 +979,7 @@ pub(crate) mod tests {
         let cut = t.file("cut.zip");
         std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
         assert_eq!(
-            build_index(&wpath(&cut), &AtomicBool::new(false)).err(),
+            build_index(&wpath(&cut), None, &AtomicBool::new(false)).err(),
             Some(E_DAMAGED)
         );
     }
