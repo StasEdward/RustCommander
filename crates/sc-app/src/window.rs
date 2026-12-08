@@ -189,21 +189,24 @@ type IndexSlot = Arc<std::sync::Mutex<Option<Arc<sc_core::archive::ArchiveIndex>
 #[derive(Default)]
 struct Passwords(HashMap<WPath, sc_core::archive::Password>);
 
+/// Every volume of a RAR set shares one password (keyed by the set's first volume).
 impl Passwords {
     fn get(&self, archive: &WPath) -> Option<sc_core::archive::Password> {
-        self.0.get(archive).cloned()
+        self.0.get(&sc_core::archive::set_key(archive)).cloned()
     }
 
     fn set(&mut self, archive: WPath, password: sc_core::archive::Password) {
-        self.0.insert(archive, password);
+        self.0.insert(sc_core::archive::set_key(&archive), password);
     }
 
     fn forget(&mut self, archive: &WPath) {
-        self.0.remove(archive);
+        self.0.remove(&sc_core::archive::set_key(archive));
     }
 
-    /// Forgets the passwords of archives not in `shown`; returns those archives.
+    /// Forgets the passwords of archives not in `shown`; returns those archives (as set
+    /// keys).
     fn prune(&mut self, shown: &[WPath]) -> Vec<WPath> {
+        let shown: Vec<WPath> = shown.iter().map(sc_core::archive::set_key).collect();
         let gone: Vec<WPath> = self
             .0
             .keys()
@@ -6249,6 +6252,17 @@ mod tests {
         assert_eq!(p.get(&a), Some(sc_core::archive::Password::new("1")));
         p.forget(&a);
         assert!(p.get(&a).is_none());
+    }
+
+    #[test]
+    fn passwords_belong_to_the_whole_volume_set() {
+        let part = |n: u8| WPath::parse(&format!(r"C:\x\s.part{n}.rar")).unwrap();
+        let mut p = Passwords::default();
+        p.set(part(2), sc_core::archive::Password::new("pw"));
+        assert!(p.get(&part(1)).is_some(), "the same set, entered from another volume");
+        assert!(p.prune(&[part(3)]).is_empty(), "a tab on another volume still shows it");
+        p.forget(&part(1));
+        assert!(p.get(&part(2)).is_none());
     }
 
     #[test]

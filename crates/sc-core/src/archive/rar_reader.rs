@@ -145,7 +145,7 @@ fn with_cancel<T>(cancel: &AtomicBool, f: impl FnOnce(&rars::ReadCancellation) -
 }
 
 /// The first volume of the set `entered` belongs to (itself for a plain archive).
-fn first_volume(entered: &Path) -> PathBuf {
+pub(crate) fn first_volume(entered: &Path) -> PathBuf {
     let Some(vn) = rars::volume_name::parse(entered) else {
         return entered.to_path_buf();
     };

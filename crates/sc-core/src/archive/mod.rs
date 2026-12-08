@@ -187,6 +187,18 @@ pub fn detect_by_content(path: &WPath) -> Option<Format> {
     None
 }
 
+/// What identifies an archive for its password and temp copies: for a RAR volume, the
+/// first volume of its set (`x.part3.rar` -> `x.part1.rar`, `x.r01` -> `x.rar`), so every
+/// volume of a set shares them; any other archive is itself.
+pub fn set_key(archive: &WPath) -> WPath {
+    let name = archive.as_wide().rsplit(|&c| c == u16::from(b'\\')).next().unwrap_or(&[]);
+    if detect_by_name(name) != Some(Format::Rar) {
+        return archive.clone();
+    }
+    let first = rar_reader::first_volume(std::path::Path::new(&archive.to_string_lossy()));
+    WPath::parse(&first.to_string_lossy()).unwrap_or_else(|| archive.clone())
+}
+
 /// A RAR dictionary size as text ("8 GB"); None when unknown (0).
 pub fn dictionary_text(bytes: u64) -> Option<String> {
     (bytes > 0).then(|| format!("{} GB", (bytes + (1 << 29)) >> 30))
@@ -484,6 +496,16 @@ pub(crate) mod tests {
         let rar = temp("old13.rar");
         std::fs::write(&rar, &old).unwrap();
         assert_eq!(detect_by_content(&wpath(&rar)), Some(Format::Rar));
+    }
+
+    #[test]
+    fn set_key_is_the_first_volume() {
+        let k = |s: &str| set_key(&WPath::parse(s).unwrap()).to_string();
+        assert_eq!(k(r"C:\x\a.part2.rar"), r"C:\x\a.part1.rar");
+        assert_eq!(k(r"C:\x\a.part1.rar"), r"C:\x\a.part1.rar");
+        assert_eq!(k(r"C:\x\old.r01"), r"C:\x\old.rar");
+        assert_eq!(k(r"C:\x\plain.rar"), r"C:\x\plain.rar");
+        assert_eq!(k(r"C:\x\a.zip"), r"C:\x\a.zip");
     }
 
     #[test]

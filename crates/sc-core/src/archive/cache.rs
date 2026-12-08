@@ -66,11 +66,14 @@ pub struct Cache {
 }
 
 impl Cache {
-    /// Drops the slot of `path` if it holds a password.
+    /// Drops the slots of `path`'s archive (any volume of its set) that hold a password.
     pub fn forget(&self, path: &WPath) {
-        let key = key_of(path);
+        let set = key_of(&super::set_key(path));
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        entries.retain(|(k, pw, _)| *k != key || pw.is_none());
+        entries.retain(|(k, pw, _)| {
+            let same = WPath::parse_wide(k).is_some_and(|p| key_of(&super::set_key(&p)) == set);
+            !same || pw.is_none()
+        });
     }
 
     pub fn new(capacity: usize) -> Self {

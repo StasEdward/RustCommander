@@ -152,7 +152,8 @@ fn process_alive(pid: u32) -> bool {
 
 /// The password of `archive` was forgotten: its decrypted temp copies go.
 pub fn forget(archive: &WPath) {
-    TempArea::global().forget_encrypted(&archive.to_string_lossy().to_uppercase());
+    let set = sc_core::archive::set_key(archive);
+    TempArea::global().forget_encrypted(&set.to_string_lossy().to_uppercase());
 }
 
 pub fn cleanup_on_exit() {
@@ -213,7 +214,9 @@ fn extract_now_in(
     }
     let entry = index.get(inner).ok_or(0x8007_0002_u32 as i32)?;
     let key = Key {
-        archive: archive.to_string_lossy().to_uppercase(),
+        archive: sc_core::archive::set_key(archive)
+            .to_string_lossy()
+            .to_uppercase(),
         stamp: index.stamp.iter().map(|(_, size, t)| (*size, *t)).collect(),
         inner: String::from_utf16_lossy(inner).to_uppercase(),
         encrypted: entry.encrypted,
