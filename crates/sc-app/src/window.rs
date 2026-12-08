@@ -2138,10 +2138,8 @@ impl MainWindow {
             |(_, n)| String::from_utf16_lossy(&n),
         );
         match dialog::password(self.hwnd(), &self.dark, self.dialog_colors(), &name, wrong) {
-            Some(text) => {
-                self.passwords
-                    .borrow_mut()
-                    .set(archive.clone(), sc_core::archive::Password::new(&text));
+            Some(password) => {
+                self.passwords.borrow_mut().set(archive.clone(), password);
                 true
             }
             None => {
@@ -2225,11 +2223,8 @@ impl MainWindow {
         );
         let wrong = hresult != E_PASSWORD_REQUIRED;
         match dialog::password(self.hwnd(), &self.dark, self.dialog_colors(), &name, wrong) {
-            Some(text) => {
-                self.passwords
-                    .borrow_mut()
-                    .set(loc.archive.clone(), sc_core::archive::Password::new(&text));
-                drop(text);
+            Some(password) => {
+                self.passwords.borrow_mut().set(loc.archive.clone(), password);
                 self.navigate(idx, pending.path, pending.opts);
             }
             None => {

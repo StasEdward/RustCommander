@@ -1448,12 +1448,8 @@ unsafe extern "system" fn question_proc(
                 // question dialog.
                 let dark = unsafe { &*st.dark };
                 let wrong = e.hresult != sc_core::archive::E_PASSWORD_REQUIRED;
-                crate::dialog::password(dlg, dark, st.colors, &name, wrong).map(|text| {
-                    st.job
-                        .answer_error(ErrorAnswer::RetryWith(sc_core::archive::Password::new(
-                            &text,
-                        )))
-                })
+                crate::dialog::password(dlg, dark, st.colors, &name, wrong)
+                    .map(|password| st.job.answer_error(ErrorAnswer::RetryWith(password)))
             }
             Ask::Error(e) => {
                 error_answer(id, e.windows_copy_allowed).map(|a| st.job.answer_error(a))

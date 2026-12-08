@@ -566,6 +566,7 @@ dependencies = [
  "sc-core",
  "sc-shell",
  "windows",
+ "zeroize",
 ]
 
 [[package]]

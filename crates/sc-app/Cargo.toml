@@ -15,6 +15,7 @@ path = "src/main.rs"
 sc-core.workspace = true
 sc-shell.workspace = true
 memchr = "2"
+zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [

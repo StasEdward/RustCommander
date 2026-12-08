@@ -59,13 +59,16 @@ pub fn password(
     colors: DialogColors,
     archive_name: &str,
     wrong: bool,
-) -> Option<String> {
+) -> Option<sc_core::archive::Password> {
     let prompt = if wrong {
         format!("Wrong password, try again. Password for {archive_name}:")
     } else {
         format!("Password for {archive_name}:")
     };
-    input_impl(owner, dark, colors, "Password", &prompt, "", None, true)
+    let mut text = input_impl(owner, dark, colors, "Password", &prompt, "", None, true)?;
+    let password = sc_core::archive::Password::new(&text);
+    zeroize::Zeroize::zeroize(&mut text);
+    Some(password)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -260,6 +263,9 @@ unsafe extern "system" fn dlg_proc(dlg: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let _ = EndDialog(dlg, 1);
                     1
                 } else if id == IDCANCEL.0 {
+                    if st.masked {
+                        let _ = SetWindowTextW(item_hwnd(dlg, ID_EDIT), w!(""));
+                    }
                     let _ = EndDialog(dlg, 0);
                     1
                 } else {
