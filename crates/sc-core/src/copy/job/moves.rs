@@ -505,17 +505,57 @@ enum LinkStep {
 
 /// Volume serial and file index of whatever is at `path` (a link not followed).
 pub(super) fn file_id(path: &WPath) -> Option<(u32, u32, u32)> {
-    open_id(path, false)
+    open_id(path, false).ok()
+}
+
+/// Where a file link leads, compared with an existing target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LinkTarget {
+    /// The link, followed to the end, is the target file.
+    Is,
+    /// It is another file, or nothing (a dangling link, or the target went away).
+    IsNot,
+    /// It could not be checked (the HRESULT of the failed open): a link class the
+    /// symlink evaluation policy disables (a remote link, say), access denied, ...
+    Unknown(i32),
 }
 
 /// Whether the file link `link`, followed to the end, is the file at `path` (not
-/// followed). False when either cannot be opened.
-pub(super) fn link_points_to(link: &WPath, path: &WPath) -> bool {
-    matches!((open_id(link, true), file_id(path)), (Some(x), Some(y)) if x == y)
+/// followed). Only "not found" while following counts as [`LinkTarget::IsNot`]: any other
+/// failure is [`LinkTarget::Unknown`], and the caller must not overwrite.
+pub(super) fn link_points_to(link: &WPath, path: &WPath) -> LinkTarget {
+    let to = match open_id(link, true) {
+        Ok(id) => id,
+        Err(hr) if is_not_found(hr) => return LinkTarget::IsNot,
+        Err(hr) => return LinkTarget::Unknown(hr),
+    };
+    match open_id(path, false) {
+        Ok(id) if id == to => LinkTarget::Is,
+        Ok(_) => LinkTarget::IsNot,
+        Err(hr) if is_not_found(hr) => LinkTarget::IsNot,
+        Err(hr) => LinkTarget::Unknown(hr),
+    }
 }
 
+/// `ERROR_FILE_NOT_FOUND`, `ERROR_PATH_NOT_FOUND` or `ERROR_CANT_RESOLVE_FILENAME` (a
+/// link loop or a chain too long) as HRESULTs.
+fn is_not_found(hr: i32) -> bool {
+    const NOT_FOUND: [u32; 3] = [0x8007_0002, 0x8007_0003, 0x8007_0781];
+    NOT_FOUND.contains(&(hr as u32))
+}
+
+/// Test hook: following a link whose path contains this fails with
+/// `ERROR_SYMLINK_CLASS_DISABLED`, as a remote link does under the default policy.
+#[cfg(test)]
+pub(super) const TEST_NO_FOLLOW: &str = "__nofollow__";
+
 /// Volume serial and file index of `path`, or of what a link at it points to (`follow`).
-fn open_id(path: &WPath, follow: bool) -> Option<(u32, u32, u32)> {
+/// The error is the HRESULT of the failed open or query.
+fn open_id(path: &WPath, follow: bool) -> Result<(u32, u32, u32), i32> {
+    #[cfg(test)]
+    if follow && path.to_string_lossy().contains(TEST_NO_FOLLOW) {
+        return Err(0x8007_05B7u32 as i32); // ERROR_SYMLINK_CLASS_DISABLED (1463)
+    }
     let w = path.to_extended();
     let flags = if follow {
         FILE_FLAG_BACKUP_SEMANTICS
@@ -535,19 +575,21 @@ fn open_id(path: &WPath, follow: bool) -> Option<(u32, u32, u32)> {
             None,
         )
     }
-    .ok()?;
+    .map_err(|e| e.code().0)?;
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: `h` is a valid handle and `info` a writable struct; the handle is closed once.
-    let ok = unsafe {
-        let ok = GetFileInformationByHandle(h, &mut info).is_ok();
+    let res = unsafe {
+        let res = GetFileInformationByHandle(h, &mut info).map_err(|e| e.code().0);
         let _ = CloseHandle(h);
-        ok
+        res
     };
-    ok.then_some((
-        info.dwVolumeSerialNumber,
-        info.nFileIndexHigh,
-        info.nFileIndexLow,
-    ))
+    res.map(|()| {
+        (
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        )
+    })
 }
 
 /// Whether two paths name the same file. False when either cannot be opened.

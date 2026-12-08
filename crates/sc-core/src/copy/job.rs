@@ -18,7 +18,9 @@ use super::{ConflictAnswer, Kind, OverwriteMode, Target};
 use crate::mask::MaskSet;
 use crate::path::WPath;
 use crate::storage::has_seek_penalty;
-use moves::{E_NOT_SAME_DEVICE, Method, is_folder_link, link_points_to, same_file, scan_move};
+use moves::{
+    E_NOT_SAME_DEVICE, LinkTarget, Method, is_folder_link, link_points_to, same_file, scan_move,
+};
 #[cfg(test)]
 use moves::{file_id, same_volume};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -50,6 +52,11 @@ const E_ALREADY_EXISTS: i32 = 0x8007_00B7u32 as i32;
 /// as if it were a copy. A customer HRESULT (bit 29), so no system error has this code;
 /// the UI shows its own text for it.
 pub const E_SAME_FILE: i32 = 0xA000_0001u32 as i32;
+/// Reported (in `Summary::failed`) for a file link whose existing target was not replaced
+/// because where the link points could not be checked (a remote link the symlink
+/// evaluation policy will not follow, say): it might be that very file. Another customer
+/// HRESULT with its own text in the UI.
+pub const E_LINK_UNCHECKED: i32 = 0xA000_0002u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_DIRECTORY_NOT_SUPPORTED)`: a file cannot replace a folder.
 const E_IS_FOLDER: i32 = 0x8007_0150u32 as i32;
 
@@ -193,6 +200,24 @@ struct Shared {
     answer_cv: Condvar,
     /// Held closed while a queued job waits for its turn.
     gate: Arc<Gate>,
+}
+
+impl Shared {
+    fn new(gate: Arc<Gate>) -> Shared {
+        Shared {
+            ctl: Control::default(),
+            state: Mutex::new(JobState::Queued),
+            files_total: AtomicU64::new(0),
+            bytes_total: AtomicU64::new(0),
+            files_done: AtomicU64::new(0),
+            bytes_passed: AtomicU64::new(0),
+            lanes: Mutex::new(Vec::new()),
+            last_lane: AtomicUsize::new(0),
+            answer: Mutex::new(None),
+            answer_cv: Condvar::new(),
+            gate,
+        }
+    }
 }
 
 /// Holds a job back until the queue opens it, and tells the queue when the job is over.
@@ -353,19 +378,7 @@ pub(crate) fn start_gated(
     gate: Arc<Gate>,
 ) -> JobHandle {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let shared = Arc::new(Shared {
-        ctl: Control::default(),
-        state: Mutex::new(JobState::Queued),
-        files_total: AtomicU64::new(0),
-        bytes_total: AtomicU64::new(0),
-        files_done: AtomicU64::new(0),
-        bytes_passed: AtomicU64::new(0),
-        lanes: Mutex::new(Vec::new()),
-        last_lane: AtomicUsize::new(0),
-        answer: Mutex::new(None),
-        answer_cv: Condvar::new(),
-        gate,
-    });
+    let shared = Arc::new(Shared::new(gate));
     let handle = JobHandle {
         id,
         shared: shared.clone(),
@@ -972,9 +985,14 @@ impl<'a> Job<'a> {
         }
         // A file link put onto the very file it points to would replace that file with a
         // link to itself (copy, or a move across volumes) or rename the link over it (a
-        // move on one volume): refused for both kinds, whatever the mode says.
-        if f.is_link && link_points_to(&f.source, &f.target) {
-            return Action::Refuse(E_SAME_FILE);
+        // move on one volume): refused for both kinds, whatever the mode says. When that
+        // cannot be checked, it is refused too; only a dangling link goes on.
+        if f.is_link {
+            match link_points_to(&f.source, &f.target) {
+                LinkTarget::Is => return Action::Refuse(E_SAME_FILE),
+                LinkTarget::Unknown(_) => return Action::Refuse(E_LINK_UNCHECKED),
+                LinkTarget::IsNot => {}
+            }
         }
         let info = ConflictInfo {
             source: f.source.clone(),
@@ -2482,13 +2500,96 @@ mod tests {
         let real = t.dir("real");
         t.dir("other");
         junction(&t.path("j"), &real);
-        assert!(moves::link_points_to(&t.w("j"), &t.w("real")));
+        use moves::LinkTarget::{Is, IsNot};
+        assert_eq!(moves::link_points_to(&t.w("j"), &t.w("real")), Is);
         assert!(
             !same_file(&t.w("j"), &t.w("real")),
             "the link itself is not it"
         );
-        assert!(!moves::link_points_to(&t.w("j"), &t.w("other")));
-        assert!(!moves::link_points_to(&t.w("real"), &t.w("j")));
+        assert_eq!(moves::link_points_to(&t.w("j"), &t.w("other")), IsNot);
+        assert_eq!(moves::link_points_to(&t.w("real"), &t.w("j")), IsNot);
+    }
+
+    /// What `Job::resolve` decides for one hand-built planned file, in a copy job with
+    /// `mode`: "copy", "overwrite", "skip", "stop" or "refuse <HRESULT>".
+    fn resolve_one(f: PlanFile, mode: OverwriteMode) -> String {
+        let into = f.target.parent().unwrap().0;
+        let spec = spec(vec![f.source.clone()], into, mode);
+        let sh = Shared::new(Gate::new(true));
+        let (tx, rx) = channel();
+        let wake = || {};
+        let plan = Plan {
+            files: vec![f],
+            ..Plan::default()
+        };
+        let job = Job::new(0, &spec, &sh, &tx, &wake, &plan);
+        let decided = match job.resolve(&plan.files[0]) {
+            Action::Copy(_) => "copy".to_string(),
+            Action::Overwrite(_) => "overwrite".to_string(),
+            Action::Skip => "skip".to_string(),
+            Action::Refuse(hr) => format!("refuse {:08X}", hr as u32),
+            Action::Stop => "stop".to_string(),
+        };
+        assert!(rx.try_recv().is_err(), "a question was sent");
+        decided
+    }
+
+    /// A planned file link (the "link" may be a junction: `is_link` is set by hand).
+    fn link_file(source: WPath, target: WPath) -> PlanFile {
+        PlanFile {
+            source,
+            target,
+            size: 1,
+            mtime: 0,
+            attrs: 0,
+            is_link: true,
+            dir_index: None,
+        }
+    }
+
+    #[test]
+    fn resolve_refuses_a_link_onto_its_own_target_before_the_mode() {
+        let t = Tmp::new("resolvelink");
+        let real = t.file("real\\r.txt", b"real");
+        junction(&t.path("j"), &t.path("real"));
+        t.file("other\\r.txt", b"other");
+        junction(&t.path("k"), &t.path("other"));
+        let refuse = format!("refuse {:08X}", E_SAME_FILE as u32);
+
+        // The junction leads to `real`: refused even with Overwrite all.
+        let f = link_file(t.w("j"), t.w("real"));
+        assert_eq!(resolve_one(f.clone(), OverwriteMode::OverwriteAll), refuse);
+        // With Ask, refused before any question (resolve_one fails on a question).
+        assert_eq!(resolve_one(f, OverwriteMode::Ask), refuse);
+        // The same target from a link that leads elsewhere: the mode decides.
+        let f = link_file(t.w("k"), t.w("real"));
+        assert_eq!(resolve_one(f, OverwriteMode::OverwriteAll), "overwrite");
+        assert_eq!(std::fs::read(&real).unwrap(), b"real");
+    }
+
+    #[test]
+    fn resolve_refuses_when_the_link_cannot_be_followed() {
+        let t = Tmp::new("resolvenofollow");
+        let real = t.file("b\\r.txt", b"real");
+        // Following this source fails with ERROR_SYMLINK_CLASS_DISABLED (test hook), as
+        // for a link on a share under the default symlink evaluation policy.
+        let link = t.file(&format!("a\\r{}.txt", moves::TEST_NO_FOLLOW), b"x");
+        let f = link_file(wp(&link), wp(&real));
+        let refuse = format!("refuse {:08X}", E_LINK_UNCHECKED as u32);
+        assert_eq!(resolve_one(f.clone(), OverwriteMode::OverwriteAll), refuse);
+        assert_eq!(resolve_one(f, OverwriteMode::Ask), refuse);
+        assert_eq!(std::fs::read(&real).unwrap(), b"real", "target touched");
+    }
+
+    #[test]
+    fn resolve_lets_a_dangling_link_overwrite() {
+        let t = Tmp::new("resolvedangling");
+        t.dir("gone");
+        junction(&t.path("j"), &t.path("gone"));
+        std::fs::remove_dir(t.path("gone")).unwrap();
+        t.file("b\\r.txt", b"real");
+        let f = link_file(t.w("j"), t.w("b\\r.txt"));
+        assert_eq!(resolve_one(f, OverwriteMode::OverwriteAll), "overwrite");
     }
 
     #[test]

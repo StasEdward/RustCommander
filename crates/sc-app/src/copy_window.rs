@@ -22,8 +22,8 @@ use crate::dialog::{self, BUTTON, DialogColors, EDIT, STATIC, TemplateItem, set_
 use crate::theme::{Theme, rgb};
 use crate::util::{format_filetime, scale};
 use sc_core::copy::{
-    ConflictAnswer, ConflictInfo, E_SAME_FILE, ErrorAnswer, ErrorInfo, JobEvent, JobHandle,
-    JobState, Kind, Progress, Summary,
+    ConflictAnswer, ConflictInfo, E_LINK_UNCHECKED, E_SAME_FILE, ErrorAnswer, ErrorInfo, JobEvent,
+    JobHandle, JobState, Kind, Progress, Summary,
 };
 use sc_core::format::group_thousands;
 use sc_core::path::WPath;
@@ -399,9 +399,13 @@ pub(crate) fn error_answer(id: i32, windows_copy: bool) -> Option<ErrorAnswer> {
 }
 
 fn hr_message(hr: i32) -> String {
+    // The engine's own codes: the system has no text for them.
     if hr == E_SAME_FILE {
-        // The engine's own code: the system has no text for it.
         return "Source and target are the same file".to_string();
+    }
+    if hr == E_LINK_UNCHECKED {
+        return "Cannot check where the link points, so the existing file was not replaced"
+            .to_string();
     }
     let m = windows::core::Error::from_hresult(HRESULT(hr)).message();
     let m = m.trim_end();
@@ -1655,6 +1659,7 @@ mod tests {
             hr_message(E_SAME_FILE),
             "Source and target are the same file"
         );
+        assert!(hr_message(E_LINK_UNCHECKED).starts_with("Cannot check where the link points"));
         let exists = hr_message(0x8007_0050u32 as i32);
         assert!(!exists.is_empty() && exists != hr_message(E_SAME_FILE));
     }
