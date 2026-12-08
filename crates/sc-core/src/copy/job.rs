@@ -1004,6 +1004,7 @@ impl<'a> Job<'a> {
             index,
             &|l| first.get(l).copied(),
             &|| !self.ctl().wait_if_paused() || self.ctl().is_cancelled(),
+            &|| self.ctl().is_paused(),
             pass_password.as_ref(),
             &mut |i, r| {
                 if !self.ctl().wait_if_paused() {

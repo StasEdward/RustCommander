@@ -165,6 +165,7 @@ pub fn extract_entry_with(
                 index,
                 &|l| (*l == entry.locator).then_some(0),
                 &|| ctl.is_cancelled(),
+                &|| false,
                 None,
                 &mut |_, r| {
                     result = write_entry(r, entry, archive, dst, ctl, counters);
@@ -453,6 +454,7 @@ pub fn for_each_in_order(
     index: &ArchiveIndex,
     wanted: &dyn Fn(&Locator) -> Option<usize>,
     stop: &dyn Fn() -> bool,
+    pause: &dyn Fn() -> bool,
     password: Option<&super::Password>,
     f: &mut dyn FnMut(usize, &mut dyn Read) -> Result<bool, i32>,
 ) -> Result<(), i32> {
@@ -472,6 +474,7 @@ pub fn for_each_in_order(
                     index.solid,
                     &|k| wanted(&Locator::Rar(k)),
                     stop,
+                    pause,
                     password,
                     f,
                 )
@@ -827,6 +830,7 @@ mod tests {
             &ix,
             &|l| pick.iter().position(|p| p == l),
             &|| false,
+            &|| false,
             None,
             &mut |item, r| {
                 let mut s = String::new();
@@ -885,6 +889,7 @@ mod tests {
             &ix,
             &|l| (*l == want).then_some(0),
             &|| false,
+            &|| false,
             None,
             &mut |_, _| {
                 got += 1;
@@ -910,6 +915,7 @@ mod tests {
             &wpath(&sp),
             &ix,
             &|l| (*l == want).then_some(0),
+            &|| false,
             &|| false,
             None,
             &mut |_, r| {
@@ -942,6 +948,7 @@ mod tests {
             &ix,
             &|l| want.iter().position(|p| p == l),
             &|| cancelled.get(),
+            &|| false,
             None,
             &mut |i, _| {
                 got.push(i);
@@ -1015,6 +1022,7 @@ mod tests {
             &wpath(&gp),
             &gix,
             &|_| Some(0),
+            &|| false,
             &|| false,
             None,
             &mut |_, _| panic!("must not read a replaced archive"),
@@ -1100,6 +1108,7 @@ mod tests {
             &wpath(&sp),
             &ix,
             &|l| want.iter().position(|p| p == l),
+            &|| false,
             &|| false,
             None,
             &mut |i, r| {

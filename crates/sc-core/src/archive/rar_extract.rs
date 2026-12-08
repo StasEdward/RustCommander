@@ -56,6 +56,7 @@ pub(crate) fn extract_member(
         index.solid,
         &|k| (k == i).then_some(0),
         &|| ctl.is_cancelled(),
+        &|| ctl.is_paused(),
         password,
         &mut |_, r| {
             result = write_entry(r, entry, archive, dst, ctl, counters);
@@ -131,6 +132,26 @@ impl Write for ChannelWriter {
     }
 }
 
+/// Where data nobody wants goes (solid data before a wanted file): dropped, but held while
+/// the job is paused so pausing stops the decoding too.
+struct PauseSink {
+    paused: Arc<std::sync::atomic::AtomicBool>,
+    token: rars::ReadCancellation,
+}
+
+impl Write for PauseSink {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        while self.paused.load(std::sync::atomic::Ordering::Relaxed) && !self.token.is_cancelled() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The consumer side of one member: reads the bytes the pass sends until its end.
 struct PassRead<'a> {
     rx: &'a Receiver<Msg>,
@@ -194,6 +215,7 @@ pub(crate) fn rar_pass(
     solid: bool,
     wanted: &dyn Fn(usize) -> Option<usize>,
     stop: &dyn Fn() -> bool,
+    pause: &dyn Fn() -> bool,
     password: Option<&Password>,
     f: &mut dyn FnMut(usize, &mut dyn Read) -> Result<bool, i32>,
 ) -> Result<(), i32> {
@@ -202,22 +224,28 @@ pub(crate) fn rar_pass(
         return Ok(());
     }
     let token = rars::ReadCancellation::new();
+    // Pause as seen here, for the pass thread: it holds data nobody wants (solid data
+    // before a wanted file) while it is set; wanted data waits on the channel anyway.
+    let paused = Arc::new(std::sync::atomic::AtomicBool::new(pause()));
     let (tx, rx) = sync_channel::<Msg>(QUEUE);
     let producer = {
         let set = set.clone();
         let token = token.clone();
         let password = password.cloned();
+        let paused = paused.clone();
         std::thread::Builder::new()
             .name("sc-rar-pass".into())
-            .spawn(move || produce(&set, &items, solid, password.as_ref(), &token, tx))
+            .spawn(move || produce(&set, &items, solid, password.as_ref(), &token, &paused, tx))
             .map_err(|_| E_DAMAGED)?
     };
+    let note_pause = || paused.store(pause(), std::sync::atomic::Ordering::Relaxed);
     let mut consumer_result = Ok(());
     let mut stopped = false;
     loop {
         let msg = match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(m) => m,
             Err(RecvTimeoutError::Timeout) => {
+                note_pause();
                 if stop() {
                     stopped = true;
                     break;
@@ -226,6 +254,7 @@ pub(crate) fn rar_pass(
             }
             Err(RecvTimeoutError::Disconnected) => break,
         };
+        note_pause();
         let Msg::Start(item) = msg else {
             continue;
         };
@@ -271,8 +300,15 @@ fn produce(
     solid: bool,
     password: Option<&Password>,
     token: &rars::ReadCancellation,
+    paused: &Arc<std::sync::atomic::AtomicBool>,
     tx: SyncSender<Msg>,
 ) -> Result<(), i32> {
+    let sink = || -> Box<dyn Write> {
+        Box::new(PauseSink {
+            paused: paused.clone(),
+            token: token.clone(),
+        })
+    };
     let last_wanted = items.iter().rposition(Option::is_some).unwrap_or(0);
     let open = Rc::new(Cell::new(false));
     let delivered_all = Cell::new(false);
@@ -313,7 +349,7 @@ fn produce(
                         Ok(rars::ExtractionDecision::Skip)
                     }
                     None if solid && m.meta.has_payload() => {
-                        Ok(rars::ExtractionDecision::Extract(Box::new(std::io::sink())))
+                        Ok(rars::ExtractionDecision::Extract(sink()))
                     }
                     None => Ok(rars::ExtractionDecision::Skip),
                 }
@@ -343,9 +379,9 @@ fn produce(
                 }
                 Some(i) => match items.get(i).copied().flatten() {
                     Some(item) => writer(item),
-                    None => Ok(Box::new(std::io::sink())),
+                    None => Ok(sink()),
                 },
-                None => Ok(Box::new(std::io::sink())),
+                None => Ok(sink()),
             }
         })
     };
@@ -474,6 +510,7 @@ mod tests {
             true,
             &|k| (k == want).then_some(7),
             &|| false,
+            &|| false,
             None,
             &mut |item, r| {
                 let mut v = Vec::new();
@@ -600,6 +637,69 @@ mod tests {
             "stored.rar is still open"
         );
         drop((ix, pix));
+    }
+
+    /// A solid RAR: a large file nobody wants, then a small one that is wanted.
+    fn solid_big_then_small(t: &TempDir) -> std::path::PathBuf {
+        let mut b = rars::Builder::new(rars::ArchiveVersion::Rar50)
+            .solid(true)
+            .compression_level(Some(1));
+        let mut x: u32 = 0x1234_5678;
+        let big: Vec<u8> = (0..(8 << 20))
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                b"abcdefghij klmnop\n"[(x % 18) as usize]
+            })
+            .collect();
+        b.add_bytes(b"big.txt".to_vec(), big, None, None).unwrap();
+        b.add_bytes(b"small.txt".to_vec(), b"small\n".to_vec(), None, None)
+            .unwrap();
+        let p = t.file("bs.rar");
+        b.write_to_path(&p, None).unwrap();
+        p
+    }
+
+    #[test]
+    fn pause_holds_the_solid_data_before_the_wanted_file() {
+        let t = TempDir::new("rx-pause-solid");
+        let p = solid_big_then_small(&t);
+        let set = Arc::new(
+            crate::archive::rar_reader::open_listed(&wpath(&p), None, &AtomicBool::new(false))
+                .unwrap()
+                .0,
+        );
+        let ctl = Control::default();
+        ctl.pause();
+        let started = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let h = s.spawn(|| {
+                rar_pass(
+                    &set,
+                    true,
+                    &|k| (k == 1).then_some(0),
+                    &|| ctl.is_cancelled(),
+                    &|| ctl.is_paused(),
+                    None,
+                    &mut |_, r| {
+                        started.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let mut v = Vec::new();
+                        r.read_to_end(&mut v).unwrap();
+                        assert_eq!(v, b"small\n");
+                        Ok(true)
+                    },
+                )
+            });
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            assert!(
+                !started.load(std::sync::atomic::Ordering::SeqCst),
+                "paused: the 8 MiB before the wanted file is not decoded meanwhile"
+            );
+            ctl.resume();
+            assert_eq!(h.join().unwrap(), Ok(()));
+        });
+        assert!(started.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]
@@ -741,6 +841,7 @@ mod tests {
                 true,
                 &|k| (k == want).then_some(0),
                 &|| ctl.is_cancelled(),
+                &|| false,
                 None,
                 &mut |_, r| {
                     result = crate::archive::extract::write_entry(

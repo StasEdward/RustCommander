@@ -59,6 +59,10 @@ impl Control {
         self.cv.notify_all();
     }
 
+    pub fn is_paused(&self) -> bool {
+        *self.lock()
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
     }
