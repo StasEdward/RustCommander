@@ -14,13 +14,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 /// What must match for an earlier extraction to be reused: the archive (upper-cased path,
-/// size, mtime) and the entry (upper-cased inner path). A decrypted copy of an encrypted
+/// and size and mtime of every file it was read from, all volumes of a set) and the entry
+/// (upper-cased inner path). A decrypted copy of an encrypted
 /// entry is reused only for a request that has the password.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Key {
     pub archive: String,
-    pub size: u64,
-    pub mtime: SystemTime,
+    pub stamp: Vec<(u64, SystemTime)>,
     pub inner: String,
     pub encrypted: bool,
 }
@@ -212,18 +212,9 @@ fn extract_now_in(
         return Err(E_ABORTED);
     }
     let entry = index.get(inner).ok_or(0x8007_0002_u32 as i32)?;
-    let wide = archive.to_extended();
-    let md = std::fs::metadata(String::from_utf16_lossy(
-        &wide[..wide.len().saturating_sub(1)],
-    ))
-    .map_err(|e| {
-        e.raw_os_error()
-            .map_or(0x8000_4005_u32 as i32, |c| (0x8007_0000 | c as u32) as i32)
-    })?;
     let key = Key {
         archive: archive.to_string_lossy().to_uppercase(),
-        size: md.len(),
-        mtime: md.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+        stamp: index.stamp.iter().map(|(_, size, t)| (*size, *t)).collect(),
         inner: String::from_utf16_lossy(inner).to_uppercase(),
         encrypted: entry.encrypted,
     };
@@ -307,8 +298,10 @@ mod tests {
     fn key(mtime_secs: u64) -> Key {
         Key {
             archive: "C:\\X\\A.ZIP".into(),
-            size: 10,
-            mtime: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(mtime_secs),
+            stamp: vec![(
+                10,
+                SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(mtime_secs),
+            )],
             inner: "SUB\\F.TXT".into(),
             encrypted: false,
         }
@@ -415,6 +408,38 @@ mod tests {
         std::fs::set_permissions(&file, perm).unwrap();
         make_writable(&file);
         assert!(!std::fs::metadata(&file).unwrap().permissions().readonly());
+    }
+
+    #[test]
+    fn a_changed_later_volume_is_extracted_again() {
+        let r = Root::new("vol-reuse");
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("sc-core")
+            .join("tests")
+            .join("data")
+            .join("rar");
+        let set = r.0.join("set");
+        std::fs::create_dir_all(&set).unwrap();
+        for n in ["multivol.part1.rar", "multivol.part2.rar", "multivol.part3.rar"] {
+            std::fs::copy(data.join(n), set.join(n)).unwrap();
+        }
+        let area = TempArea::new(r.0.join("area"), 4242);
+        let archive = WPath::parse(&set.join("multivol.part1.rar").to_string_lossy()).unwrap();
+        let inner: Vec<u16> = "random_4k.bin".encode_utf16().collect();
+        let ctl = Control::default();
+        let a = extract_now_in(&area, &archive, &inner, None, &ctl).unwrap();
+        let again = extract_now_in(&area, &archive, &inner, None, &ctl).unwrap();
+        assert_eq!(a, again, "unchanged: reused");
+        let f = std::fs::File::options()
+            .write(true)
+            .open(set.join("multivol.part3.rar"))
+            .unwrap();
+        f.set_modified(SystemTime::now() + std::time::Duration::from_secs(10))
+            .unwrap();
+        drop(f);
+        let b = extract_now_in(&area, &archive, &inner, None, &ctl).unwrap();
+        assert_ne!(a, b, "a later volume changed: extracted again");
     }
 
     #[test]
