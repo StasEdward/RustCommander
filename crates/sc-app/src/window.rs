@@ -20,6 +20,7 @@ use crate::darkmode::{self, DarkMode, TitleBarStatus, UndocStatus};
 use crate::dialog::{self, DialogColors};
 use crate::drivebar::{self, Drive, DriveInfo, DriveSlot, IconCache, InfoButton};
 use crate::edit_session::{self, Exit, Session, State as EditState};
+use crate::filecompare;
 use crate::icons::Icons;
 use crate::inline_edit;
 use crate::listview::{self, COL_ATTR, COL_DATE, COL_EXT, COL_NAME, COL_SIZE};
@@ -3802,6 +3803,7 @@ impl MainWindow {
             _ if ctrl && !alt && vk.0 == u16::from(b'U') => self.on_menu(Cmd::SwapPanels),
             _ if ctrl && !alt && vk.0 == u16::from(b'H') => self.on_menu(Cmd::HiddenFiles),
             VK_F3 if ctrl && !alt && !shift => self.on_menu(Cmd::SortName),
+            VK_F3 if ctrl && !alt && shift => self.compare_files(idx),
             VK_F4 if ctrl && !alt && !shift => self.on_menu(Cmd::SortExt),
             VK_F5 if ctrl && !alt && !shift => self.on_menu(Cmd::SortDate),
             VK_F6 if ctrl && !alt && !shift => self.on_menu(Cmd::SortSize),
@@ -3905,6 +3907,85 @@ impl MainWindow {
         match st.model.row(row)? {
             Row::Entry(_, e) => Some((base.join(&e.name), e.is_dir(), e.name.to_vec())),
             Row::Parent => None,
+        }
+    }
+
+    /// Ctrl+Shift+F3: compare two files by content. The two marked files of the active
+    /// panel; else the file under the cursor here and the one under the cursor (or with the
+    /// same name) in the other panel, the left panel's on the left.
+    fn compare_files(&self, idx: usize) {
+        let on_disk = |i: usize| {
+            let st = self.panels[i].st();
+            st.archive.is_none() && st.feed.is_none()
+        };
+        let hint = "Compare: mark two files, or put the cursor on a file in each panel";
+        if !on_disk(idx) {
+            self.set_error(idx, "Compare works with files on disk".into());
+            return;
+        }
+        let marked: Vec<WPath> = {
+            let st = self.panels[idx].st();
+            let names = st.model.marked_names();
+            match st.model.path() {
+                Some(base) => st
+                    .model
+                    .entries()
+                    .iter()
+                    .filter(|e| names.contains(&e.name))
+                    .map(|e| (base.join(&e.name), e.is_dir()))
+                    .filter(|(_, dir)| !dir)
+                    .map(|(p, _)| p)
+                    .collect(),
+                None => Vec::new(),
+            }
+        };
+        let marked_any = !self.panels[idx].st().model.marked_names().is_empty();
+        let pair = if marked_any {
+            match marked.as_slice() {
+                [a, b] => Some((a.clone(), b.clone())),
+                _ => None,
+            }
+        } else {
+            let mine = self
+                .cursor_entry(idx)
+                .filter(|(_, dir, _)| !dir)
+                .map(|(p, _, n)| (p, n));
+            let other = 1 - idx;
+            let theirs = mine.as_ref().and_then(|(_, name)| {
+                if !on_disk(other) {
+                    return None;
+                }
+                if let Some((p, false, _)) = self.cursor_entry(other) {
+                    return Some(p);
+                }
+                // The cursor there is on ".." or a folder: the file with the same name.
+                let st = self.panels[other].st();
+                let base = st.model.path()?;
+                let key = String::from_utf16_lossy(name).to_uppercase();
+                st.model
+                    .entries()
+                    .iter()
+                    .find(|e| {
+                        !e.is_dir() && String::from_utf16_lossy(&e.name).to_uppercase() == key
+                    })
+                    .map(|e| base.join(&e.name))
+            });
+            match (mine, theirs) {
+                (Some((m, _)), Some(t)) if idx == 0 => Some((m, t)),
+                (Some((m, _)), Some(t)) => Some((t, m)),
+                _ => None,
+            }
+        };
+        let Some((a, b)) = pair else {
+            self.set_error(idx, hint.into());
+            return;
+        };
+        let result = {
+            let theme = self.theme.borrow();
+            filecompare::open(self.hwnd(), &a, &b, &theme, &self.dark)
+        };
+        if let Err(msg) = result {
+            self.set_error(idx, format!("Compare: {msg}"));
         }
     }
 
@@ -6024,6 +6105,7 @@ impl MainWindow {
             Cmd::About => self.show_about(),
             Cmd::CompareFolders => self.toggle_compare(idx),
             Cmd::SyncFolders => self.start_sync(idx),
+            Cmd::CompareFiles => self.compare_files(idx),
         }
     }
 

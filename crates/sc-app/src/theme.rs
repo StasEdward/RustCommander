@@ -35,6 +35,12 @@ pub struct Palette {
     pub cmp_only: COLORREF,
     pub cmp_newer: COLORREF,
     pub cmp_differs: COLORREF,
+    /// File compare (Ctrl+Shift+F3): backgrounds of removed / added / changed lines and
+    /// of the gap opposite a line that is only on one side.
+    pub diff_removed: COLORREF,
+    pub diff_added: COLORREF,
+    pub diff_changed: COLORREF,
+    pub diff_gap: COLORREF,
 }
 
 pub const LIGHT: Palette = Palette {
@@ -52,6 +58,10 @@ pub const LIGHT: Palette = Palette {
     cmp_only: rgb(0x00, 0x5A, 0xC8),
     cmp_newer: rgb(0x10, 0x7C, 0x10),
     cmp_differs: rgb(0xC0, 0x50, 0x00),
+    diff_removed: rgb(0xFF, 0xDD, 0xDD),
+    diff_added: rgb(0xDD, 0xF5, 0xDD),
+    diff_changed: rgb(0xFF, 0xF0, 0xC0),
+    diff_gap: rgb(0xEE, 0xEE, 0xEE),
 };
 
 pub const DARK: Palette = Palette {
@@ -69,6 +79,10 @@ pub const DARK: Palette = Palette {
     cmp_only: rgb(0x5C, 0xB8, 0xFF),
     cmp_newer: rgb(0x6C, 0xCB, 0x5F),
     cmp_differs: rgb(0xFF, 0xB4, 0x54),
+    diff_removed: rgb(0x4B, 0x1E, 0x1E),
+    diff_added: rgb(0x1E, 0x40, 0x1E),
+    diff_changed: rgb(0x45, 0x3A, 0x10),
+    diff_gap: rgb(0x26, 0x26, 0x26),
 };
 
 pub struct Brushes {

@@ -60,9 +60,10 @@ pub enum Cmd {
     About,
     CompareFolders,
     SyncFolders,
+    CompareFiles,
 }
 
-const ALL: [Cmd; 34] = [
+const ALL: [Cmd; 35] = [
     Cmd::Attributes,
     Cmd::Properties,
     Cmd::CalcSpace,
@@ -97,6 +98,7 @@ const ALL: [Cmd; 34] = [
     Cmd::About,
     Cmd::CompareFolders,
     Cmd::SyncFolders,
+    Cmd::CompareFiles,
 ];
 
 impl Cmd {
@@ -123,6 +125,7 @@ const MENUS: &[(&str, &[Item])] = &[
             C(Cmd::Attributes, "Change &Attributes..."),
             C(Cmd::Properties, "&Properties...\tAlt+Enter"),
             C(Cmd::CalcSpace, "Calculate &Occupied Space\tCtrl+L"),
+            C(Cmd::CompareFiles, "Compare by &Content...\tCtrl+Shift+F3"),
             Sep,
             C(Cmd::Quit, "&Quit\tAlt+F4"),
         ],
