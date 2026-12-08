@@ -1,8 +1,14 @@
 //! UI-free copy/move engine. Pure rules live in [`names`].
 
 pub mod file;
+pub mod job;
 pub mod names;
 pub mod plan;
+
+pub use job::{
+    ConflictInfo, ErrorAnswer, ErrorInfo, JobEvent, JobHandle, JobSpec, JobState, Progress,
+    Summary, start,
+};
 
 use crate::path::WPath;
 
