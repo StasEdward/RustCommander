@@ -12,6 +12,7 @@
 //! that can re-enter. Handlers that run re-entrantly (list view notifications) use
 //! `try_borrow` and fall back to harmless defaults instead of panicking.
 
+use crate::archive_temp;
 use crate::cmdbar::{self, BUTTONS, BarAction};
 use crate::copy_dialog;
 use crate::copy_window;
@@ -111,6 +112,8 @@ const WM_APP_DRIVEINFO: u32 = WM_APP + 7;
 const WM_APP_INLINE_END: u32 = WM_APP + 8;
 /// Copy job events are waiting in `job_rx`.
 const WM_APP_COPY_EVENT: u32 = WM_APP + 9;
+/// A file opened from an archive has been extracted (see `archive_temp`).
+const WM_APP_EXTRACTED: u32 = WM_APP + 10;
 /// List view timers (ids chosen not to clash with the control's own).
 const TIMER_LONG_PRESS: usize = 0x5C01;
 const TIMER_SLOW_CLICK: usize = 0x5C02;
@@ -182,6 +185,22 @@ struct Pending {
 struct ArchiveLoc {
     archive: WPath,
     inner: Vec<u16>,
+}
+
+/// What to do with a file once it is extracted from an archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenKind {
+    Run,
+    View,
+    Edit,
+}
+
+/// A finished temp extraction: panel, what to do, the file (or HRESULT), the entry name.
+struct Extracted {
+    panel: usize,
+    kind: OpenKind,
+    result: std::result::Result<WPath, i32>,
+    name: Vec<u16>,
 }
 
 /// HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND): a folder the archive does not have.
@@ -429,6 +448,9 @@ struct MainWindow {
     /// Archives entered so far (by extension or Ctrl+PgDn, or restored): paths below them
     /// are archive locations without asking the disk.
     known_archives: RefCell<Vec<WPath>>,
+    /// Results of extracting files opened from archives (Enter, F3, F4).
+    extract_tx: std::sync::mpsc::Sender<Extracted>,
+    extract_rx: std::sync::mpsc::Receiver<Extracted>,
     /// Right button held on a list (TC-style: short press marks, drag marks a range,
     /// long press opens the context menu).
     right_press: Cell<Option<RightPress>>,
@@ -483,6 +505,10 @@ struct InlineRename {
 
 pub fn run() -> Result<()> {
     let _com = ComApartment::init_sta()?;
+    // Temp folders left by runs that crashed (files opened from archives).
+    let _ = std::thread::Builder::new()
+        .name("sc-temp-cleanup".into())
+        .spawn(archive_temp::cleanup_stale_at_start);
     init_common_controls();
 
     let settings_location = portable::resolve_for_current_process();
@@ -508,6 +534,7 @@ pub fn run() -> Result<()> {
     dark.set_app_dark(is_dark);
 
     let (tx, rx) = channel();
+    let (extract_tx, extract_rx) = channel();
     let (op_tx, op_rx) = channel();
     let (size_tx, size_rx) = channel();
     let (info_tx, info_rx) = channel();
@@ -555,6 +582,8 @@ pub fn run() -> Result<()> {
         swallow_char: Cell::new(None),
         normal_rect: Cell::new(None),
         known_archives: RefCell::new(Vec::new()),
+        extract_tx,
+        extract_rx,
         right_press: Cell::new(None),
         slow_click: Cell::new(None),
         inline_rename: RefCell::new(None),
@@ -672,6 +701,7 @@ pub fn run() -> Result<()> {
     // SAFETY: the window is destroyed (WM_NCDESTROY cleared GWLP_USERDATA) and no
     // reference to the state remains; we own it again.
     drop(unsafe { Box::from_raw(state_ptr as *mut MainWindow) });
+    archive_temp::cleanup_on_exit();
     Ok(())
 }
 
@@ -1286,6 +1316,10 @@ impl MainWindow {
                     let _ = KillTimer(Some(hwnd), TIMER_PREWARM_MENU);
                 }
                 self.prewarm_context_menu();
+                LRESULT(0)
+            }
+            WM_APP_EXTRACTED => {
+                self.on_extracted();
                 LRESULT(0)
             }
             WM_APP_INLINE_END => {
@@ -1921,6 +1955,90 @@ impl MainWindow {
         }
     }
 
+    /// Shows "Archives are read-only" and returns true when panel `idx` is inside one.
+    fn refuse_in_archive(&self, idx: usize) -> bool {
+        if self.panels[idx].st().archive.is_none() {
+            return false;
+        }
+        self.set_error(idx, read_only_text());
+        true
+    }
+
+    /// Enter / F3 / F4 on a file inside an archive: extract it into the temp area on a
+    /// worker thread, then run, view or edit it (`on_extracted`).
+    fn open_from_archive(&self, idx: usize, kind: OpenKind) {
+        let Some(loc) = self.panels[idx].st().archive.clone() else {
+            return;
+        };
+        let Some((_, is_dir, name)) = self.cursor_entry(idx) else {
+            return;
+        };
+        if is_dir {
+            if kind == OpenKind::View {
+                self.set_error(idx, "Folder sizes are not available inside archives".into());
+            }
+            return;
+        }
+        let mut inner = loc.inner.clone();
+        if !inner.is_empty() {
+            inner.push(u16::from(b'\\'));
+        }
+        inner.extend_from_slice(&name);
+        self.set_error(
+            idx,
+            format!("Extracting {}...", String::from_utf16_lossy(&name)),
+        );
+        let tx = self.extract_tx.clone();
+        let hwnd_raw = self.hwnd().0 as isize;
+        archive_temp::extract_for_open(loc.archive, inner, move |result| {
+            let _ = tx.send(Extracted {
+                panel: idx,
+                kind,
+                result,
+                name,
+            });
+            post(hwnd_raw, WM_APP_EXTRACTED, 0, 0);
+        });
+    }
+
+    fn on_extracted(&self) {
+        while let Ok(done) = self.extract_rx.try_recv() {
+            let idx = done.panel;
+            let shown = String::from_utf16_lossy(&done.name);
+            self.panels[idx].st_mut().error = None;
+            self.invalidate_chrome(idx);
+            let path = match done.result {
+                Ok(path) => path,
+                Err(hr) => {
+                    let text = sc_core::archive::error_text(hr).map_or_else(
+                        || windows::core::Error::from_hresult(HRESULT(hr)).message(),
+                        str::to_string,
+                    );
+                    self.set_error(idx, format!("Cannot open {shown}: {}", text.trim_end()));
+                    continue;
+                }
+            };
+            let dir = path.parent().map(|(d, _)| d);
+            match done.kind {
+                OpenKind::Run => shell_open(path.clone(), dir.unwrap_or_else(|| path.clone())),
+                OpenKind::View => {
+                    let result = {
+                        let theme = self.theme.borrow();
+                        viewer::open(self.hwnd(), &path, &theme, &self.dark)
+                    };
+                    if let Err(msg) = result {
+                        self.set_error(idx, format!("Cannot view {shown}: {msg}"));
+                    }
+                }
+                OpenKind::Edit => {
+                    let editor = self.settings.borrow().editor.clone();
+                    run_program(editor, format!("\"{path}\""), dir);
+                    self.set_error(idx, "Edited copy is not saved into the archive".into());
+                }
+            }
+        }
+    }
+
     /// Ctrl+PgDn: open the file under the cursor as an archive whatever its extension
     /// (the listing reports "not an archive" when its content is not one).
     fn enter_archive_by_content(&self, idx: usize) {
@@ -2224,6 +2342,7 @@ impl MainWindow {
             Up,
             Enter(WPath),
             Open(WPath, WPath),
+            OpenArchived,
         }
         let panel = &self.panels[idx];
         let row = listview::cursor(panel.list());
@@ -2235,6 +2354,9 @@ impl MainWindow {
             match st.model.row(row) {
                 Some(Row::Parent) => Action::Up,
                 Some(Row::Entry(_, e)) if e.is_dir() => Action::Enter(base.join(&e.name)),
+                Some(Row::Entry(_, e)) if st.archive.is_some() && !e.is_dir() => {
+                    Action::OpenArchived
+                }
                 Some(Row::Entry(_, e))
                     if st.archive.is_none()
                         && sc_core::archive::detect_by_name(&e.name).is_some() =>
@@ -2248,6 +2370,7 @@ impl MainWindow {
         match action {
             Action::Up => self.go_up(idx),
             Action::Enter(target) => self.go(idx, target),
+            Action::OpenArchived => self.open_from_archive(idx, OpenKind::Run),
             Action::Open(file, base) => {
                 // In a search feed the name is relative: use the file's own folder.
                 let dir = file.parent().map_or(base, |(d, _)| d);
@@ -2664,6 +2787,10 @@ impl MainWindow {
 
     /// F3: view a file; on a folder, calculate its size.
     fn view_cursor(&self, idx: usize) {
+        if self.panels[idx].st().archive.is_some() {
+            self.open_from_archive(idx, OpenKind::View);
+            return;
+        }
         let Some((path, is_dir, name)) = self.cursor_entry(idx) else {
             return;
         };
@@ -2682,6 +2809,10 @@ impl MainWindow {
 
     /// F4: open the file in the configured editor.
     fn edit_cursor(&self, idx: usize) {
+        if self.panels[idx].st().archive.is_some() {
+            self.open_from_archive(idx, OpenKind::Edit);
+            return;
+        }
         let Some((path, is_dir, _)) = self.cursor_entry(idx) else {
             return;
         };
@@ -3418,6 +3549,11 @@ impl MainWindow {
         if self.exiting.get() {
             return; // exit is waiting for the running jobs to stop
         }
+        let in_archive = self.panels[idx].st().archive.clone();
+        if is_move && in_archive.is_some() {
+            self.set_error(idx, read_only_text());
+            return;
+        }
         let Some((base, names)) = self.selection(idx) else {
             return;
         };
@@ -3474,6 +3610,16 @@ impl MainWindow {
                 return;
             }
         };
+        // Nothing is ever written into an archive (F5 into the other panel's archive, or a
+        // plain name for an item inside one).
+        let target_dir = match &target {
+            Target::Into(dir) => dir.clone(),
+            Target::As(path) => path.parent().map_or_else(|| path.clone(), |(d, _)| d),
+        };
+        if self.archive_location(&target_dir).is_some() {
+            self.set_error(idx, read_only_text());
+            return;
+        }
         // The resolved absolute target goes to the history, not the text as typed.
         self.remember_copy_target(&match &target {
             Target::Into(dir) => folder_text(&dir.to_string()),
@@ -3483,7 +3629,7 @@ impl MainWindow {
         let spec = JobSpec {
             kind: if is_move { Kind::Move } else { Kind::Copy },
             sources,
-            source_archive: None,
+            source_archive: in_archive.map(|l| l.archive),
             target,
             mask: MaskSet::parse(&choice.mask),
             mode: choice.mode,
@@ -3703,6 +3849,9 @@ impl MainWindow {
     /// cursor in place (TC style). The box covers the name and extension columns and
     /// starts with the name without its extension selected.
     fn rename(&self, idx: usize) {
+        if self.refuse_in_archive(idx) {
+            return;
+        }
         // Only one box at a time: a box still open elsewhere is accepted first.
         self.end_inline_rename(true, None);
         let panel = &self.panels[idx];
@@ -4055,6 +4204,9 @@ impl MainWindow {
 
     /// F7: new folder in the active panel.
     fn new_folder(&self, idx: usize) {
+        if self.refuse_in_archive(idx) {
+            return;
+        }
         let Some(base) = self.panels[idx].st().model.path().cloned() else {
             return;
         };
@@ -4076,6 +4228,9 @@ impl MainWindow {
     /// F8 / Del: to the Recycle Bin after our confirmation. Shift: permanently (the
     /// shell asks for confirmation itself).
     fn delete(&self, idx: usize, permanent: bool) {
+        if self.refuse_in_archive(idx) {
+            return;
+        }
         let Some((base, names)) = self.selection(idx) else {
             return;
         };
@@ -4156,6 +4311,9 @@ impl MainWindow {
     /// Explorer context menu for the marked items (if the row under the cursor is
     /// marked) or for the row under the cursor, at `pt` (screen coordinates).
     fn context_menu(&self, idx: usize, pt: POINT) {
+        if self.refuse_in_archive(idx) {
+            return;
+        }
         let panel = &self.panels[idx];
         let cursor = listview::cursor(panel.list());
         let paths: Vec<Vec<u16>> = {
@@ -4707,6 +4865,9 @@ impl MainWindow {
     /// Alt+Enter: the shell's Properties window for the entry under the cursor (or the
     /// first marked one).
     fn show_properties(&self, idx: usize) {
+        if self.refuse_in_archive(idx) {
+            return;
+        }
         use windows::Win32::UI::Shell::{SHOP_FILEPATH, SHObjectProperties};
         let Some((base, names)) = self.selection(idx) else {
             return;
@@ -4729,6 +4890,9 @@ impl MainWindow {
     /// Change Attributes: read-only/hidden/system/archive for the selection. Mixed
     /// states start as "leave unchanged".
     fn change_attributes(&self, idx: usize) {
+        if self.refuse_in_archive(idx) {
+            return;
+        }
         let Some((base, names)) = self.selection(idx) else {
             return;
         };
@@ -5202,6 +5366,12 @@ fn footer_text(st: &TabState, theme: &Theme) -> (String, COLORREF) {
 /// Lists a folder inside an archive on a worker thread: the archive's index (cached) gives
 /// the entries, sent as one batch like a directory listing. Stale results are dropped by
 /// the generation check, like any listing.
+fn read_only_text() -> String {
+    sc_core::archive::error_text(sc_core::archive::E_READ_ONLY)
+        .unwrap_or("Archives are read-only")
+        .to_string()
+}
+
 fn spawn_archive_listing(
     req: ListRequest,
     loc: ArchiveLoc,
