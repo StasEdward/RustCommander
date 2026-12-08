@@ -206,6 +206,16 @@ pub(crate) fn title_text(kind: Kind, p: &Progress) -> String {
     }
 }
 
+/// Window title once the job is over. Items handed to Windows copy end the job as
+/// cancelled, but the work goes on there: the title says so instead of "cancelled".
+pub(crate) fn end_title(kind: Kind, p: &Progress, s: &Summary) -> String {
+    if s.windows_copy.is_empty() {
+        title_text(kind, &with_state(p, s.state))
+    } else {
+        format!("{} handed to Windows copy", noun(kind))
+    }
+}
+
 /// The line under the bars: `1,204 of 2,880 files · 312 MB/s · 0:06 left`.
 pub(crate) fn stats_text(p: &Progress, rate: Option<f64>) -> String {
     match p.state {
@@ -286,6 +296,9 @@ pub(crate) fn summary_text(kind: Kind, s: &Summary, msg: &dyn Fn(i32) -> String)
     };
     let files = plural(s.files_copied, "file", "files");
     let mut out = match s.state {
+        JobState::Cancelled if !s.windows_copy.is_empty() => {
+            format!("Handed over to Windows copy. {past} {files}.")
+        }
         JobState::Cancelled => format!("Cancelled. {past} {files}."),
         JobState::Failed => format!("The operation failed. {past} {files}."),
         _ => format!("{past} {files}."),
@@ -1031,12 +1044,7 @@ fn finish(dlg: HWND, summary: Summary) {
     );
     show_item(dlg, ID_SUMMARY, true);
     put(dlg, st, IDCANCEL.0, "Close");
-    put(
-        dlg,
-        st,
-        ID_TITLE,
-        &title_text(st.kind, &with_state(&p, summary.state)),
-    );
+    put(dlg, st, ID_TITLE, &end_title(st.kind, &p, &summary));
     if !st.shown.get() {
         show(dlg, st);
     }
@@ -1616,6 +1624,28 @@ mod tests {
         assert_eq!(
             summary_text(Kind::Copy, &one, &|_| String::new()),
             "Cancelled. Copied 1 file."
+        );
+    }
+
+    #[test]
+    fn windows_copy_is_not_called_cancelled() {
+        let mut s = summary(JobState::Cancelled);
+        s.files_copied = 1;
+        s.windows_copy.push(wp(r"C:\d\big"));
+        s.failed.push((wp(r"C:\d\link"), 5));
+        let text = summary_text(Kind::Move, &s, &|_| "denied".to_string());
+        let lines: Vec<&str> = text.split("\r\n").collect();
+        assert_eq!(lines[0], "Handed over to Windows copy. Moved 1 file.");
+        assert_eq!(lines[3], "Handed to Windows copy: 1");
+        let p = progress(JobState::Running);
+        assert_eq!(end_title(Kind::Move, &p, &s), "Move handed to Windows copy");
+        assert_eq!(
+            end_title(Kind::Copy, &p, &summary(JobState::Cancelled)),
+            "Copy cancelled"
+        );
+        assert_eq!(
+            end_title(Kind::Copy, &p, &summary(JobState::Done)),
+            "Copy finished"
         );
     }
 
