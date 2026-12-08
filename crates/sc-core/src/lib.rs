@@ -4,6 +4,7 @@
 
 pub mod command;
 pub mod content;
+pub mod copy;
 pub mod dirsize;
 pub mod entry;
 pub mod format;
