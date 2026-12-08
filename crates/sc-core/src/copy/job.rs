@@ -948,7 +948,12 @@ impl<'a> Job<'a> {
         if let Some(c) = settled() {
             return c;
         }
-        let windows_copy_allowed = needs_admin && self.spec.mask.is_match_all();
+        // Selected folder links are never handed over: some other unfinished item must be.
+        let windows_copy_allowed = needs_admin
+            && self.spec.mask.is_match_all()
+            && (0..self.spec.sources.len()).any(|k| {
+                !self.is_link_item(Some(k)) && self.remaining[k].load(Ordering::Relaxed) > 0
+            });
         let info = ErrorInfo {
             path: path.clone(),
             hresult: hr,
@@ -1025,15 +1030,19 @@ impl<'a> Job<'a> {
         summary.failed = totals.failed;
         if self.hand_over.load(Ordering::Relaxed) {
             // Every item with work left goes, partly copied ones included: Explorer asks
-            // its own questions about the files already there.
-            summary.windows_copy = self
-                .spec
-                .sources
-                .iter()
-                .zip(&self.remaining)
-                .filter(|(_, left)| left.load(Ordering::Relaxed) > 0)
-                .map(|(s, _)| s.clone())
-                .collect();
+            // its own questions about the files already there. A selected folder link
+            // never goes (Explorer would move what is behind it): it stays in place and
+            // is reported as failed, with the access denied that led here.
+            for (k, s) in self.spec.sources.iter().enumerate() {
+                if self.remaining[k].load(Ordering::Relaxed) == 0 {
+                    continue;
+                }
+                if self.is_link_item(Some(k)) {
+                    summary.failed.push((s.clone(), E_ACCESSDENIED));
+                } else {
+                    summary.windows_copy.push(s.clone());
+                }
+            }
         }
         summary.state = if self.ctl().is_cancelled() {
             JobState::Cancelled
@@ -2079,6 +2088,76 @@ mod tests {
         assert!(out.summary.skipped.is_empty());
         assert!(is_link(&t.path("e\\j (2)")) && !t.path("o\\j (2)").exists());
         unchanged(&t);
+    }
+
+    #[test]
+    fn move_of_folder_link_onto_itself_never_removes_it() {
+        let t = Tmp::new("mvlinkself");
+        let real = link_target(&t);
+        let before = tree_files(&real);
+        junction(&t.path("src\\j"), &real);
+
+        // Its own folder as the target, with Overwrite all: refused, the link stays.
+        let out = run(
+            move_spec(
+                vec![t.w("src\\j")],
+                t.w("src"),
+                OverwriteMode::OverwriteAll,
+                "*.*",
+            ),
+            no_questions,
+        );
+        assert_eq!(out.summary.state, JobState::Done);
+        assert_eq!(out.summary.failed, vec![(t.w("src\\j"), E_SAME_FILE)]);
+        assert!(is_link(&t.path("src\\j")), "the link was removed");
+        assert_eq!(tree_files(&real), before, "the link's target changed");
+
+        // A change of case only: a plain rename, no question.
+        let mut s = move_spec(vec![t.w("src\\j")], t.w("src"), OverwriteMode::Ask, "*.*");
+        s.target = Target::As(t.w("src\\J"));
+        let out = run(s, no_questions);
+        assert_eq!(out.summary.state, JobState::Done);
+        assert!(out.summary.failed.is_empty() && out.summary.skipped.is_empty());
+        assert_eq!(all_names(&t.path("src")), vec!["J".to_string()]);
+        assert!(is_link(&t.path("src\\J")));
+        assert_eq!(tree_files(&real), before, "the link's target changed");
+        assert!(real.join("empty").is_dir());
+    }
+
+    #[test]
+    fn move_never_hands_folder_link_to_windows_copy() {
+        let t = Tmp::new("mvlinkwin");
+        let real = link_target(&t);
+        let before = tree_files(&real);
+        junction(&t.path("src\\j"), &real);
+        t.file("src\\a.txt", b"a");
+        let dst = t.dir("dst");
+        let Some(_deny) = DenyCreate::new(&dst) else {
+            eprintln!("skipped: icacls could not set a deny entry here");
+            return;
+        };
+
+        let out = run(
+            move_spec(
+                vec![t.w("src\\j"), t.w("src\\a.txt")],
+                t.w("dst"),
+                OverwriteMode::Ask,
+                "*.*",
+            ),
+            |h, ev| {
+                if let JobEvent::Error(_) = ev {
+                    h.answer_error(ErrorAnswer::UseWindowsCopy);
+                }
+            },
+        );
+
+        assert_eq!(out.errors.len(), 1, "{:?}", out.errors);
+        assert!(out.errors[0].needs_admin && out.errors[0].windows_copy_allowed);
+        assert_eq!(out.summary.state, JobState::Cancelled);
+        assert_eq!(out.summary.windows_copy, vec![t.w("src\\a.txt")]);
+        assert_eq!(out.summary.failed, vec![(t.w("src\\j"), ACCESS_DENIED)]);
+        assert!(is_link(&t.path("src\\j")));
+        assert_eq!(tree_files(&real), before, "the link's target changed");
     }
 
     #[test]

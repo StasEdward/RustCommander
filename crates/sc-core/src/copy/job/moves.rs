@@ -169,7 +169,18 @@ impl Job<'_> {
             if self.ctl().is_cancelled() {
                 return LinkStep::Stop;
             }
-            if let Some(old) = stat(&dst) {
+            let mut old = stat(&dst);
+            // The "existing target" may be the link itself: never a conflict, never
+            // removed. A change of case only is a plain rename; anything else (its own
+            // folder as the target, another path to it) is refused.
+            if old.is_some() && same_file(&d.source, &dst) {
+                let (s, t) = (d.source.as_wide(), dst.as_wide());
+                if s == t || !eq_ignore_case(s, t) {
+                    return skip(Some(E_SAME_FILE));
+                }
+                old = None;
+            }
+            if let Some(old) = old {
                 let info = ConflictInfo {
                     source: d.source.clone(),
                     target: dst.clone(),
@@ -226,7 +237,7 @@ impl Job<'_> {
     }
 
     /// Whether the planned folder or file belongs to a selected folder link (moves only).
-    fn is_link_item(&self, top: Option<usize>) -> bool {
+    pub(super) fn is_link_item(&self, top: Option<usize>) -> bool {
         top.is_some_and(|k| self.link_item.get(k).copied().unwrap_or(false))
     }
 
