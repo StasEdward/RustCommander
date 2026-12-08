@@ -112,3 +112,14 @@ Dev PC: 32 logical CPUs (available_parallelism); C: Corsair MP700 PRO XT NVMe, D
 - Large file: the expected "within +/-10%" did not hold; the new engine is 1.8x (same disk) and 2.1x (C: -> D:) faster after the flush step. Not tuned. Treat this as unreliable as a speed claim. The two engines do not write the same way: the new engine copies files of 256 MiB and more with `COPY_FILE_NO_BUFFERING`, so its 2 GiB copy uses unbuffered I/O that bypasses the page cache and the flush has little left to do, while IFileOperation copies through the cache, so its time is mostly writing into the page cache plus whatever is still dirty when the flush runs. The first run of the new engine is also slower (749 and 831 ms) than the rest. The difference may come from these write paths, not from copy speed alone.
 - Warm cache only: source files were just written and are in the page cache; cold-cache reads are not measured.
 - Only 3 runs per cell, one machine.
+## Archive browsing (2026-12-08)
+Same dev PC. Release build of the committed `crates/sc-core/examples/archive_bench.rs`, median of 3. It times `build_index`, which is what entering an archive waits for before the first rows appear (the cache is not used, so each run reads the archive again). The archives are written to %TEMP% (C:) just before and are in the page cache.
+
+| archive | index build, median |
+|---|---|
+| zip, 10,000 small files in 100 folders (1.4 MB) | 36 ms |
+| tar.gz, 1,024 x 1 MiB files (1 GiB uncompressed, 950 MB compressed) | 2,262 ms |
+
+- A zip lists from its central directory, so the time grows with the entry count, not the data size.
+- A tar.gz has no directory: listing has to decompress the whole stream (about 450 MB/s here, single-threaded gzip). The listing runs on a worker thread and can be cancelled, and the index is cached (8 archives, checked against size and modified time), so going back into the same archive is instant.
+- Release exe: 1,150,464 bytes before (commit 9976e16), 1,911,808 bytes after (+761,344 bytes, +66%). The growth is the decompressors (deflate, deflate64, bzip2, LZMA/XZ, 7z), all pure Rust; the exe still needs no DLLs beyond Windows.

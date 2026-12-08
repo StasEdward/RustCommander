@@ -1,5 +1,5 @@
 # Runs every UI smoke test, each in its own PowerShell process (their Add-Type names clash).
-param([string[]]$Names = @('smoke_bar', 'smoke_menu', 'smoke_drives', 'smoke_shells', 'smoke_m5', 'smoke_copy'))
+param([string[]]$Names = @('smoke_bar', 'smoke_menu', 'smoke_drives', 'smoke_shells', 'smoke_m5', 'smoke_copy', 'smoke_archive'))
 foreach ($n in $Names) {
   "== $n"
   powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "$n.ps1") 2>&1
