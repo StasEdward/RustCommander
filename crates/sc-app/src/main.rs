@@ -18,6 +18,8 @@ mod drivebar;
 #[cfg(windows)]
 mod edit_session;
 #[cfg(windows)]
+mod filecompare;
+#[cfg(windows)]
 mod icons;
 #[cfg(windows)]
 mod inline_edit;

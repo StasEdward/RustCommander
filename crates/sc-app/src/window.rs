@@ -20,6 +20,7 @@ use crate::darkmode::{self, DarkMode, TitleBarStatus, UndocStatus};
 use crate::dialog::{self, DialogColors};
 use crate::drivebar::{self, Drive, DriveInfo, DriveSlot, IconCache, InfoButton};
 use crate::edit_session::{self, Exit, Session, State as EditState};
+use crate::filecompare;
 use crate::icons::Icons;
 use crate::inline_edit;
 use crate::listview::{self, COL_ATTR, COL_DATE, COL_EXT, COL_NAME, COL_SIZE};
@@ -30,6 +31,7 @@ use crate::theme::Theme;
 use crate::util::{app_icons, copy_str, copy_text, format_filetime, hiword, loword, scale, wide};
 use crate::viewer;
 use sc_core::command::{self, Command};
+use sc_core::compare::{CmpState, TreeDiff, compare_level, diff_tree, dirs_same, name_key};
 use sc_core::copy::{
     self as copy, JobEvent, JobQueue, JobSpec, JobState, Kind, OverwriteMode, Summary, Target,
     names,
@@ -45,7 +47,7 @@ use sc_core::portable::{self, LocationKind, SettingsLocation};
 use sc_core::settings::{
     PanelSession, Settings, TabSession, ThemeMode, WindowPlacement, push_copy_history,
 };
-use sc_core::sort::{SortKey, SortSpec, starts_with_ignore_case};
+use sc_core::sort::{self, SortKey, SortSpec, starts_with_ignore_case};
 use sc_core::watcher::{self, Watcher};
 use sc_shell::ComApartment;
 use sc_shell::contextmenu::{self, MenuHandler};
@@ -118,6 +120,8 @@ const WM_APP_EXTRACTED: u32 = WM_APP + 10;
 /// The editor of a file edited from a zip ended, or its Done box was closed (wparam:
 /// session id; lparam: `edit_session::Exit`).
 const WM_APP_EDIT_DONE: u32 = WM_APP + 11;
+/// Folder compare / synchronization results are waiting in `cmp_rx`.
+const WM_APP_COMPARE: u32 = WM_APP + 12;
 /// List view timers (ids chosen not to clash with the control's own).
 const TIMER_LONG_PRESS: usize = 0x5C01;
 const TIMER_SLOW_CLICK: usize = 0x5C02;
@@ -418,6 +422,8 @@ struct TabState {
     sizing: bool,
     /// The running calculation is of every folder (Alt+Shift+Enter): re-sort at its end.
     resort_after_sizes: bool,
+    /// Folder compare (Shift+F2): how each entry compares with the other panel.
+    cmp: Option<HashMap<Box<[u16]>, CmpState>>,
     /// The tab shows the inside of an archive (read-only; no watcher).
     archive: Option<ArchiveLoc>,
     /// The index the archive listing used (encrypted flags, names encrypted, volumes).
@@ -451,6 +457,7 @@ impl TabState {
             filter_mode: false,
             sizing: false,
             resort_after_sizes: false,
+            cmp: None,
             archive: None,
             archive_index: None,
             listing_cancel: ListingCancel::default(),
@@ -648,6 +655,43 @@ struct MainWindow {
     next_edit: Cell<u64>,
     /// "Update and exit": close once the update jobs have finished.
     exit_after_saves: Cell<bool>,
+    /// Shift+F2 is on: the folders compared and the run whose results count.
+    compare: RefCell<Option<CompareRun>>,
+    /// Ctrl+Shift+F2 is comparing for a synchronization (Esc cancels).
+    sync_run: RefCell<Option<CompareRun>>,
+    next_compare: Cell<u64>,
+    cmp_tx: Sender<CmpMsg>,
+    cmp_rx: Receiver<CmpMsg>,
+}
+
+/// The panel status while Ctrl+Shift+F2 compares.
+const SYNC_STATUS: &str = "Comparing the folders... (Esc cancels)";
+
+/// A folder present on both sides: its name in the left and in the right panel.
+type NamePair = (Box<[u16]>, Box<[u16]>);
+
+/// A folder comparison: the two folders, its token and its cancel flag.
+struct CompareRun {
+    left: WPath,
+    right: WPath,
+    token: u64,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Results of compare workers.
+enum CmpMsg {
+    /// A folder present on both sides: same contents or not.
+    Folder {
+        token: u64,
+        left: Box<[u16]>,
+        right: Box<[u16]>,
+        same: bool,
+    },
+    /// The whole trees for a synchronization (None: cancelled).
+    Sync {
+        token: u64,
+        result: Option<TreeDiff>,
+    },
 }
 
 /// A copy/move job: its progress window and what is needed once it has finished.
@@ -718,6 +762,7 @@ pub fn run() -> Result<()> {
     let (extract_tx, extract_rx) = channel();
     let (op_tx, op_rx) = channel();
     let (size_tx, size_rx) = channel();
+    let (cmp_tx, cmp_rx) = channel();
     let (info_tx, info_rx) = channel();
     let (job_tx, job_rx) = channel();
     let state = Box::new(MainWindow {
@@ -779,6 +824,11 @@ pub fn run() -> Result<()> {
         edit_sessions: RefCell::new(Vec::new()),
         next_edit: Cell::new(1),
         exit_after_saves: Cell::new(false),
+        compare: RefCell::new(None),
+        sync_run: RefCell::new(None),
+        next_compare: Cell::new(1),
+        cmp_tx,
+        cmp_rx,
     });
 
     // SAFETY: no preconditions; NULL module name means the exe itself.
@@ -1509,6 +1559,13 @@ impl MainWindow {
                 self.on_extracted();
                 LRESULT(0)
             }
+            WM_APP_COMPARE => {
+                let msgs: Vec<CmpMsg> = self.cmp_rx.try_iter().collect();
+                for m in msgs {
+                    self.on_compare_msg(m);
+                }
+                LRESULT(0)
+            }
             WM_APP_EDIT_DONE => {
                 self.on_edit_exit(wparam.0 as u64, Exit::from_code(lparam.0));
                 LRESULT(0)
@@ -2229,6 +2286,326 @@ impl MainWindow {
         self.start_copy_job(idx, base, spec, false)
     }
 
+    /// The two folders a compare or synchronization works on: both panels on disk folders
+    /// (not archives, search results or a loading tab) and not the same folder.
+    fn compare_paths(&self) -> std::result::Result<(WPath, WPath), String> {
+        match self.shown_folders() {
+            Shown::Folders(l, r) => Ok((l, r)),
+            Shown::Loading => Err("Wait until both panels have loaded".to_string()),
+            Shown::Refused => {
+                Err("Compare works with two folders on disk, neither inside the other".to_string())
+            }
+        }
+    }
+
+    fn shown_folders(&self) -> Shown {
+        let mut paths = Vec::new();
+        for panel in &self.panels {
+            let st = panel.st();
+            if st.pending.is_some() {
+                return Shown::Loading;
+            }
+            match st.model.path() {
+                Some(p) if st.archive.is_none() && st.feed.is_none() => paths.push(p.clone()),
+                _ => return Shown::Refused,
+            }
+        }
+        let r = paths.pop().unwrap_or_else(|| unreachable!());
+        let l = paths.pop().unwrap_or_else(|| unreachable!());
+        if folders_ok(&l, &r) {
+            Shown::Folders(l, r)
+        } else {
+            Shown::Refused
+        }
+    }
+
+    fn new_compare_run(&self, left: WPath, right: WPath) -> CompareRun {
+        let token = self.next_compare.get();
+        self.next_compare.set(token + 1);
+        CompareRun {
+            left,
+            right,
+            token,
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    /// Shift+F2: highlight the differences between the two panels' folders, or stop.
+    fn toggle_compare(&self, idx: usize) {
+        if self.compare.borrow().is_some() {
+            self.compare_off();
+            return;
+        }
+        let (left, right) = match self.compare_paths() {
+            Ok(p) => p,
+            Err(e) => {
+                self.set_error(idx, e);
+                return;
+            }
+        };
+        *self.compare.borrow_mut() = Some(self.new_compare_run(left, right));
+        self.recompare();
+    }
+
+    fn compare_off(&self) {
+        if let Some(run) = self.compare.borrow_mut().take() {
+            run.cancel.store(true, Ordering::Relaxed);
+        }
+        for p in &self.panels {
+            for t in p.tabs.borrow_mut().iter_mut() {
+                t.cmp = None;
+            }
+            listview::invalidate(p.list());
+        }
+        self.invalidate_chrome(0);
+        self.invalidate_chrome(1);
+    }
+
+    /// Compares (again) the folders shown now; off when a panel shows another folder.
+    fn recompare(&self) {
+        let shown = self.shown_folders();
+        let step = match self.compare.borrow().as_ref() {
+            Some(run) => compare_step((&run.left, &run.right), &shown),
+            None => return,
+        };
+        let (left, right) = match (step, shown) {
+            (CompareStep::Recompute, Shown::Folders(l, r)) => (l, r),
+            // A panel is refreshing (after a copy both are): its Done compares again.
+            (CompareStep::Keep, _) => return,
+            _ => {
+                self.compare_off();
+                return;
+            }
+        };
+        if let Some(old) = self.compare.borrow_mut().take() {
+            old.cancel.store(true, Ordering::Relaxed);
+        }
+        let run = self.new_compare_run(left.clone(), right.clone());
+        let (token, cancel) = (run.token, run.cancel.clone());
+        *self.compare.borrow_mut() = Some(run);
+        let (mut lmap, mut rmap) = {
+            let (l, r) = (self.panels[0].st(), self.panels[1].st());
+            compare_level(l.model.entries(), r.model.entries())
+        };
+        // Folders on both sides: (left name, right name), compared on a worker.
+        let right_names: HashMap<Vec<u32>, Box<[u16]>> = rmap
+            .iter()
+            .filter(|(_, s)| **s == CmpState::Pending)
+            .map(|(n, _)| (name_key(n), n.clone()))
+            .collect();
+        let pairs: Vec<NamePair> = lmap
+            .iter()
+            .filter(|(_, s)| **s == CmpState::Pending)
+            .filter_map(|(n, _)| {
+                right_names
+                    .get(&name_key(n))
+                    .map(|r| (n.clone(), r.clone()))
+            })
+            .collect();
+        for (i, map) in [(0, &mut lmap), (1, &mut rmap)] {
+            if let Some(old) = self.panels[i].st().cmp.as_ref() {
+                carry_states(map, old);
+            }
+        }
+        self.panels[0].st_mut().cmp = Some(lmap);
+        self.panels[1].st_mut().cmp = Some(rmap);
+        for p in &self.panels {
+            listview::invalidate(p.list());
+        }
+        self.invalidate_chrome(0);
+        self.invalidate_chrome(1);
+        if pairs.is_empty() {
+            return;
+        }
+        let tx = self.cmp_tx.clone();
+        let hwnd_raw = self.hwnd().0 as isize;
+        let spawned = std::thread::Builder::new()
+            .name("sc-compare".into())
+            .spawn(move || {
+                for (l, r) in pairs {
+                    let Some(same) = dirs_same(&left.join(&l), &right.join(&r), &cancel) else {
+                        return;
+                    };
+                    let msg = CmpMsg::Folder {
+                        token,
+                        left: l,
+                        right: r,
+                        same,
+                    };
+                    if tx.send(msg).is_err() {
+                        return;
+                    }
+                    post(hwnd_raw, WM_APP_COMPARE, 0, 0);
+                }
+            });
+        if let Err(e) = spawned {
+            eprintln!("failed to spawn compare thread: {e}");
+        }
+    }
+
+    fn on_compare_msg(&self, msg: CmpMsg) {
+        match msg {
+            CmpMsg::Folder {
+                token,
+                left,
+                right,
+                same,
+            } => {
+                if self
+                    .compare
+                    .borrow()
+                    .as_ref()
+                    .is_none_or(|r| r.token != token)
+                {
+                    return; // an older run
+                }
+                let state = if same {
+                    CmpState::Same
+                } else {
+                    CmpState::Differs
+                };
+                for (i, name) in [(0, left), (1, right)] {
+                    let row = {
+                        let mut st = self.panels[i].st_mut();
+                        if let Some(map) = st.cmp.as_mut() {
+                            map.insert(name.clone(), state);
+                        }
+                        st.model.row_of_name(&name)
+                    };
+                    if let Some(row) = row {
+                        listview::redraw_row(self.panels[i].list(), row);
+                    }
+                    self.invalidate_chrome(i);
+                }
+            }
+            CmpMsg::Sync { token, result } => self.on_sync_compared(token, result),
+        }
+    }
+
+    /// Ctrl+Shift+F2: compare the two folder trees on a worker, then ask and copy.
+    fn start_sync(&self, idx: usize) {
+        if self.sync_run.borrow().is_some() {
+            return;
+        }
+        let (left, right) = match self.compare_paths() {
+            Ok(p) => p,
+            Err(e) => {
+                self.set_error(idx, e);
+                return;
+            }
+        };
+        let run = self.new_compare_run(left.clone(), right.clone());
+        let (token, cancel) = (run.token, run.cancel.clone());
+        *self.sync_run.borrow_mut() = Some(run);
+        self.set_error(idx, SYNC_STATUS.into());
+        let tx = self.cmp_tx.clone();
+        let hwnd_raw = self.hwnd().0 as isize;
+        let spawned = std::thread::Builder::new()
+            .name("sc-sync-compare".into())
+            .spawn(move || {
+                let result = diff_tree(&left, &right, &cancel);
+                if tx.send(CmpMsg::Sync { token, result }).is_ok() {
+                    post(hwnd_raw, WM_APP_COMPARE, 0, 0);
+                }
+            });
+        if let Err(e) = spawned {
+            *self.sync_run.borrow_mut() = None;
+            self.set_error(idx, format!("Synchronize: {e}"));
+        }
+    }
+
+    fn cancel_sync(&self, _idx: usize) {
+        if let Some(run) = self.sync_run.borrow_mut().take() {
+            run.cancel.store(true, Ordering::Relaxed);
+        }
+        self.clear_sync_status();
+    }
+
+    /// Removes "Comparing the folders..." from whichever panel shows it (the user may have
+    /// switched panels since).
+    fn clear_sync_status(&self) {
+        for i in 0..PANELS {
+            let had = {
+                let mut st = self.panels[i].st_mut();
+                let had = st.error.as_deref() == Some(SYNC_STATUS);
+                if had {
+                    st.error = None;
+                }
+                had
+            };
+            if had {
+                self.invalidate_chrome(i);
+            }
+        }
+    }
+
+    fn on_sync_compared(&self, token: u64, result: Option<TreeDiff>) {
+        let run = {
+            let mut slot = self.sync_run.borrow_mut();
+            if slot.as_ref().is_none_or(|r| r.token != token) {
+                return; // cancelled
+            }
+            slot.take()
+        };
+        self.clear_sync_status();
+        let (Some(run), Some(d)) = (run, result) else {
+            return;
+        };
+        if d.to_right().is_empty() && d.to_left().is_empty() {
+            let text = wide(&sync_nothing_text(&d));
+            // SAFETY: valid HWND and NUL-terminated strings; no borrow is held.
+            unsafe {
+                MessageBoxW(
+                    Some(self.hwnd()),
+                    PCWSTR(text.as_ptr()),
+                    APP_TITLE,
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            }
+            return;
+        }
+        let text = wide(&sync_question(&run.left, &run.right, &d));
+        // SAFETY: valid HWND and NUL-terminated strings; no borrow is held.
+        // No is the default: the question comes when the comparison ends, and an Enter
+        // meant for the panel must not start copying.
+        let answer = unsafe {
+            MessageBoxW(
+                Some(self.hwnd()),
+                PCWSTR(text.as_ptr()),
+                APP_TITLE,
+                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+            )
+        };
+        if answer != IDYES {
+            return;
+        }
+        for (idx, sources, from, to) in [
+            (0, d.to_right(), &run.left, &run.right),
+            (1, d.to_left(), &run.right, &run.left),
+        ] {
+            if sources.is_empty() {
+                continue;
+            }
+            let spec = JobSpec {
+                kind: Kind::Copy,
+                sources,
+                source_archive: None,
+                password: None,
+                target_archive: None,
+                archive_edit: None,
+                target: Target::Mirror {
+                    from: from.clone(),
+                    to: to.clone(),
+                },
+                mask: MaskSet::parse("*.*"),
+                // Times are checked again at copy time: a file saved on the target since
+                // the comparison is skipped, not replaced.
+                mode: OverwriteMode::OverwriteOlderSync,
+            };
+            self.start_copy_job(idx, from.clone(), spec, false);
+        }
+    }
+
     /// F4 on a file in a zip: starts the editor through an edit session, so a changed copy
     /// is offered to be saved back. False when the panel is not in a zip.
     fn edit_from_zip(
@@ -2877,6 +3254,9 @@ impl MainWindow {
                 if again {
                     self.refresh(idx);
                 }
+                if self.compare.borrow().is_some() {
+                    self.recompare();
+                }
             }
             ListEvent::Failed { hresult, .. } if self.ask_listing_password(idx, hresult) => {}
             ListEvent::Failed { hresult, .. } => {
@@ -2987,6 +3367,7 @@ impl MainWindow {
                 st.feed = None;
                 st.filter_mode = false;
                 st.model.clear_dir_sizes();
+                st.cmp = None;
                 if !st.model.filter_text().is_empty() {
                     st.model.set_filter("");
                 }
@@ -3465,6 +3846,7 @@ impl MainWindow {
             _ if ctrl && !alt && vk.0 == u16::from(b'U') => self.on_menu(Cmd::SwapPanels),
             _ if ctrl && !alt && vk.0 == u16::from(b'H') => self.on_menu(Cmd::HiddenFiles),
             VK_F3 if ctrl && !alt && !shift => self.on_menu(Cmd::SortName),
+            VK_F3 if ctrl && !alt && shift => self.compare_files(idx),
             VK_F4 if ctrl && !alt && !shift => self.on_menu(Cmd::SortExt),
             VK_F5 if ctrl && !alt && !shift => self.on_menu(Cmd::SortDate),
             VK_F6 if ctrl && !alt && !shift => self.on_menu(Cmd::SortSize),
@@ -3484,6 +3866,9 @@ impl MainWindow {
             VK_ESCAPE if plain && !shift && self.opening.borrow()[idx].is_some() => {
                 self.cancel_opening(idx);
             }
+            VK_ESCAPE if plain && !shift && self.sync_run.borrow().is_some() => {
+                self.cancel_sync(idx);
+            }
             VK_ESCAPE if plain && !shift && !self.cmd_text().is_empty() => {
                 cmdbar::set_text(self.combo.get(), "")
             }
@@ -3493,6 +3878,8 @@ impl MainWindow {
             VK_NEXT if ctrl && !shift && !alt => self.enter_archive_by_content(idx),
             VK_OEM_5 if ctrl => self.go_root(idx),
             VK_F1 if alt => self.drive_menu(0),
+            VK_F2 if shift && !ctrl && !alt => self.toggle_compare(idx),
+            VK_F2 if shift && ctrl && !alt => self.start_sync(idx),
             VK_F2 if alt => self.drive_menu(1),
             VK_F1 => self.show_about(),
             VK_F5 if plain && !shift => self.copy_or_move(idx, false),
@@ -3563,6 +3950,82 @@ impl MainWindow {
         match st.model.row(row)? {
             Row::Entry(_, e) => Some((base.join(&e.name), e.is_dir(), e.name.to_vec())),
             Row::Parent => None,
+        }
+    }
+
+    /// Ctrl+Shift+F3: compare two files by content. The two marked files of the active
+    /// panel; else the file under the cursor here and the one under the cursor (or with the
+    /// same name) in the other panel, the left panel's on the left.
+    fn compare_files(&self, idx: usize) {
+        let on_disk = |i: usize| {
+            let st = self.panels[i].st();
+            st.archive.is_none() && st.feed.is_none()
+        };
+        let hint = "Compare: mark two files, or put the cursor on a file in each panel";
+        if !on_disk(idx) {
+            self.set_error(idx, "Compare works with files on disk".into());
+            return;
+        }
+        let marked: Vec<WPath> = {
+            let st = self.panels[idx].st();
+            let names = st.model.marked_names();
+            match st.model.path() {
+                Some(base) => st
+                    .model
+                    .entries()
+                    .iter()
+                    .filter(|e| names.contains(&e.name))
+                    .map(|e| (base.join(&e.name), e.is_dir()))
+                    .filter(|(_, dir)| !dir)
+                    .map(|(p, _)| p)
+                    .collect(),
+                None => Vec::new(),
+            }
+        };
+        let marked_any = !self.panels[idx].st().model.marked_names().is_empty();
+        let pair = if marked_any {
+            match marked.as_slice() {
+                [a, b] => Some((a.clone(), b.clone())),
+                _ => None,
+            }
+        } else {
+            let mine = self
+                .cursor_entry(idx)
+                .filter(|(_, dir, _)| !dir)
+                .map(|(p, _, n)| (p, n));
+            let other = 1 - idx;
+            let theirs = mine.as_ref().and_then(|(_, name)| {
+                if !on_disk(other) {
+                    return None;
+                }
+                if let Some((p, false, _)) = self.cursor_entry(other) {
+                    return Some(p);
+                }
+                // The cursor there is on ".." or a folder: the file with the same name.
+                let st = self.panels[other].st();
+                let base = st.model.path()?;
+                st.model
+                    .entries()
+                    .iter()
+                    .find(|e| !e.is_dir() && sort::cmp_ignore_case(&e.name, name).is_eq())
+                    .map(|e| base.join(&e.name))
+            });
+            match (mine, theirs) {
+                (Some((m, _)), Some(t)) if idx == 0 => Some((m, t)),
+                (Some((m, _)), Some(t)) => Some((t, m)),
+                _ => None,
+            }
+        };
+        let Some((a, b)) = pair else {
+            self.set_error(idx, hint.into());
+            return;
+        };
+        let result = {
+            let theme = self.theme.borrow();
+            filecompare::open(self.hwnd(), &a, &b, &theme, &self.dark)
+        };
+        if let Err(msg) = result {
+            self.set_error(idx, format!("Compare: {msg}"));
         }
     }
 
@@ -3982,6 +4445,10 @@ impl MainWindow {
             self.navigate(idx, path, opts);
         } else if refresh {
             self.refresh(idx);
+        }
+        // The other tab shows another folder (or the same one again): compare follows.
+        if self.compare.borrow().is_some() {
+            self.recompare();
         }
     }
 
@@ -4423,10 +4890,7 @@ impl MainWindow {
             }
         };
         // Into an archive: zip only (the job refuses others), never from another archive.
-        let target_dir = match &target {
-            Target::Into(dir) => dir.clone(),
-            Target::As(path) => path.parent().map_or_else(|| path.clone(), |(d, _)| d),
-        };
+        let target_dir = target.folder();
         let target_archive = self.archive_location(&target_dir).map(|l| l.archive);
         if let (Some(t), Some(s)) = (&target_archive, &in_archive)
             && sc_core::archive::set_key(t) != sc_core::archive::set_key(&s.archive)
@@ -4436,8 +4900,8 @@ impl MainWindow {
         }
         // The resolved absolute target goes to the history, not the text as typed.
         self.remember_copy_target(&match &target {
-            Target::Into(dir) => folder_text(&dir.to_string()),
             Target::As(path) => path.to_string(),
+            other => folder_text(&other.folder().to_string()),
         });
         // Encrypted names or files in the selection: the password before the job starts.
         if let Some(loc) = &in_archive {
@@ -4495,7 +4959,7 @@ impl MainWindow {
             (None, Kind::Move) => "Move",
         };
         let (dest, new_name) = match &spec.target {
-            Target::Into(dir) => (dir.clone(), None),
+            Target::Into(dir) | Target::Mirror { to: dir, .. } => (dir.clone(), None),
             Target::As(path) => match path.parent() {
                 Some((parent, leaf)) => (parent, Some(leaf)),
                 None => {
@@ -4510,8 +4974,8 @@ impl MainWindow {
             (None, many) => format!("{} items in {base}", many.len()),
         };
         let to = match &spec.target {
-            Target::Into(dir) => folder_text(&dir.to_string()),
             Target::As(path) => path.to_string(),
+            other => folder_text(&other.folder().to_string()),
         };
         let kind = spec.kind;
         let hwnd_raw = self.hwnd().0 as isize;
@@ -5683,6 +6147,9 @@ impl MainWindow {
             Cmd::DarkMode => self.toggle_dark(),
             Cmd::SaveSettings => self.save_settings(),
             Cmd::About => self.show_about(),
+            Cmd::CompareFolders => self.toggle_compare(idx),
+            Cmd::SyncFolders => self.start_sync(idx),
+            Cmd::CompareFiles => self.compare_files(idx),
         }
     }
 
@@ -6039,8 +6506,13 @@ impl MainWindow {
         {
             let row = cd.nmcd.dwItemSpec;
             let pal = &theme.palette;
+            let cmp = match (&st.cmp, st.model.row(row)) {
+                (Some(map), Some(Row::Entry(_, e))) => cmp_color(map.get(&e.name).copied(), pal),
+                _ => None,
+            };
             cd.clrText = match st.model.row(row) {
                 _ if st.model.is_marked(row) => pal.marked,
+                _ if cmp.is_some() => cmp.unwrap_or(pal.list_text),
                 Some(Row::Entry(_, e)) if e.is_hidden() => pal.text_dim,
                 _ => pal.list_text,
             };
@@ -6264,6 +6736,9 @@ fn footer_text(st: &TabState, theme: &Theme) -> (String, COLORREF) {
             group_thousands(st.model.hidden_by_filter() as u64),
         );
     }
+    if let Some(map) = &st.cmp {
+        text = format!("{}   {text}", compare_summary(map));
+    }
     if st.sizing {
         text.push_str("  (calculating folder sizes...)");
     }
@@ -6272,6 +6747,129 @@ fn footer_text(st: &TabState, theme: &Theme) -> (String, COLORREF) {
     } else {
         (text, pal.text_dim)
     }
+}
+
+/// Folders still being compared keep the result of the previous run meanwhile (a busy
+/// folder refreshes often; its subfolders would otherwise never stop "comparing").
+fn carry_states(new: &mut HashMap<Box<[u16]>, CmpState>, old: &HashMap<Box<[u16]>, CmpState>) {
+    for (name, state) in new.iter_mut() {
+        if *state == CmpState::Pending
+            && let Some(&prev @ (CmpState::Same | CmpState::Differs)) = old.get(name)
+        {
+            *state = prev;
+        }
+    }
+}
+
+/// What the panels show for a folder compare.
+#[derive(Debug)]
+enum Shown {
+    Folders(WPath, WPath),
+    /// A panel is (re)loading: nothing to compare yet.
+    Loading,
+    /// Not two disk folders.
+    Refused,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CompareStep {
+    Recompute,
+    Keep,
+    Off,
+}
+
+/// What a running compare of `run` does when the panels show `now`.
+fn compare_step(run: (&WPath, &WPath), now: &Shown) -> CompareStep {
+    let same = |a: &WPath, b: &WPath| sort::cmp_ignore_case(a.as_wide(), b.as_wide()).is_eq();
+    match now {
+        Shown::Folders(l, r) if same(l, run.0) && same(r, run.1) => CompareStep::Recompute,
+        Shown::Loading => CompareStep::Keep,
+        _ => CompareStep::Off,
+    }
+}
+
+/// Two folders can be compared or synchronized: not the same, neither inside the other.
+fn folders_ok(left: &WPath, right: &WPath) -> bool {
+    use sc_core::copy::names::is_inside;
+    !is_inside(left, right) && !is_inside(right, left)
+}
+
+/// Text color of an entry in folder compare; None keeps the normal color.
+fn cmp_color(state: Option<CmpState>, pal: &crate::theme::Palette) -> Option<COLORREF> {
+    match state? {
+        CmpState::OnlyHere => Some(pal.cmp_only),
+        CmpState::Newer => Some(pal.cmp_newer),
+        CmpState::Differs => Some(pal.cmp_differs),
+        CmpState::Older => Some(pal.text_dim),
+        CmpState::Same | CmpState::Pending => None,
+    }
+}
+
+/// "Compare: 2 only here, 1 newer, 1 differ" for the footer.
+fn compare_summary(map: &HashMap<Box<[u16]>, CmpState>) -> String {
+    let count = |s: CmpState| map.values().filter(|v| **v == s).count();
+    let mut text = format!(
+        "Compare: {} only here, {} newer, {} differ",
+        count(CmpState::OnlyHere),
+        count(CmpState::Newer),
+        count(CmpState::Differs)
+    );
+    if count(CmpState::Pending) > 0 {
+        text.push_str(" (comparing folders...)");
+    }
+    text
+}
+
+fn items_text(n: usize) -> String {
+    if n == 1 {
+        "1 item".to_string()
+    } else {
+        format!("{n} items")
+    }
+}
+
+/// The synchronization question.
+fn sync_question(left: &WPath, right: &WPath, d: &TreeDiff) -> String {
+    let mut text = format!(
+        "Synchronize these folders?\n\n{left}\n{right}\n\nTo the right: {} ({})\nTo the left: {} ({})",
+        items_text(d.to_right().len()),
+        short_size(d.bytes_to_right),
+        items_text(d.to_left().len()),
+        short_size(d.bytes_to_left),
+    );
+    if !d.differ.is_empty() {
+        text.push_str(&format!(
+            "\nSame time, different size (left alone): {}",
+            items_text(d.differ.len())
+        ));
+    }
+    if !d.skipped.is_empty() {
+        text.push_str(&format!(
+            "\nNot compared (links, unreadable folders): {}",
+            items_text(d.skipped.len())
+        ));
+    }
+    text.push_str("\n\nNewer files replace older ones. Nothing is deleted.");
+    text
+}
+
+/// When there is nothing to copy.
+fn sync_nothing_text(d: &TreeDiff) -> String {
+    let mut text = if d.differ.is_empty() {
+        "The folders are identical.".to_string()
+    } else {
+        format!(
+            "Nothing to copy. Same time, different size (left alone): {}.",
+            items_text(d.differ.len())
+        )
+    };
+    if !d.skipped.is_empty() {
+        text.push_str(&format!(
+            " Not compared (links, unreadable folders): {}.",
+            items_text(d.skipped.len())
+        ));
+    }
+    text
 }
 
 /// The status text for a writing command refused inside an archive.
@@ -6769,6 +7367,131 @@ mod tests {
         assert_eq!(p.get(&a), Some(sc_core::archive::Password::new("1")));
         p.forget(&a);
         assert!(p.get(&a).is_none());
+    }
+
+    #[test]
+    fn folder_results_carry_over_while_comparing_again() {
+        let k = |s: &str| s.encode_utf16().collect::<Vec<u16>>().into_boxed_slice();
+        let old: HashMap<Box<[u16]>, CmpState> = [
+            (k("a"), CmpState::Same),
+            (k("b"), CmpState::Differs),
+            (k("c"), CmpState::Newer),
+        ]
+        .into_iter()
+        .collect();
+        let mut new: HashMap<Box<[u16]>, CmpState> = [
+            (k("a"), CmpState::Pending),
+            (k("b"), CmpState::Pending),
+            (k("c"), CmpState::OnlyHere),
+            (k("d"), CmpState::Pending),
+        ]
+        .into_iter()
+        .collect();
+        carry_states(&mut new, &old);
+        assert_eq!(new[&k("a")], CmpState::Same);
+        assert_eq!(new[&k("b")], CmpState::Differs);
+        assert_eq!(
+            new[&k("c")],
+            CmpState::OnlyHere,
+            "only folder results carry over"
+        );
+        assert_eq!(new[&k("d")], CmpState::Pending);
+    }
+
+    #[test]
+    fn compare_steps() {
+        let a = WPath::parse(r"C:\a").unwrap();
+        let b = WPath::parse(r"D:\b").unwrap();
+        let other = WPath::parse(r"D:\other").unwrap();
+        let run = (&a, &b);
+        assert_eq!(
+            compare_step(run, &Shown::Folders(a.clone(), b.clone())),
+            CompareStep::Recompute
+        );
+        assert_eq!(
+            compare_step(run, &Shown::Loading),
+            CompareStep::Keep,
+            "a refresh"
+        );
+        assert_eq!(
+            compare_step(run, &Shown::Folders(a.clone(), other)),
+            CompareStep::Off
+        );
+        assert_eq!(compare_step(run, &Shown::Refused), CompareStep::Off);
+    }
+
+    #[test]
+    fn nested_folders_are_refused() {
+        let p = |s: &str| WPath::parse(s).unwrap();
+        assert!(folders_ok(&p(r"C:\a"), &p(r"D:\a")));
+        assert!(folders_ok(&p(r"C:\a"), &p(r"C:\ab")));
+        assert!(!folders_ok(&p(r"C:\a"), &p(r"C:\A")));
+        assert!(!folders_ok(&p(r"C:\a"), &p(r"C:\a\b")));
+        assert!(!folders_ok(&p(r"C:\a\b"), &p(r"C:\a")));
+    }
+
+    #[test]
+    fn compare_colors_and_summary() {
+        let pal = crate::theme::DARK;
+        assert_eq!(
+            cmp_color(Some(CmpState::OnlyHere), &pal),
+            Some(pal.cmp_only)
+        );
+        assert_eq!(cmp_color(Some(CmpState::Newer), &pal), Some(pal.cmp_newer));
+        assert_eq!(
+            cmp_color(Some(CmpState::Differs), &pal),
+            Some(pal.cmp_differs)
+        );
+        assert_eq!(cmp_color(Some(CmpState::Older), &pal), Some(pal.text_dim));
+        assert_eq!(cmp_color(Some(CmpState::Same), &pal), None);
+        assert_eq!(cmp_color(None, &pal), None);
+        let map: HashMap<Box<[u16]>, CmpState> = [
+            ("a", CmpState::OnlyHere),
+            ("b", CmpState::OnlyHere),
+            ("c", CmpState::Newer),
+            ("d", CmpState::Differs),
+            ("e", CmpState::Same),
+        ]
+        .into_iter()
+        .map(|(n, s)| (n.encode_utf16().collect::<Vec<u16>>().into_boxed_slice(), s))
+        .collect();
+        assert_eq!(
+            compare_summary(&map),
+            "Compare: 2 only here, 1 newer, 1 differ"
+        );
+        let mut pending = map.clone();
+        pending.insert(
+            "f".encode_utf16().collect::<Vec<u16>>().into(),
+            CmpState::Pending,
+        );
+        assert!(compare_summary(&pending).ends_with("(comparing folders...)"));
+    }
+
+    #[test]
+    fn sync_texts() {
+        let l = WPath::parse(r"C:\a").unwrap();
+        let r = WPath::parse(r"D:\b").unwrap();
+        let d = TreeDiff {
+            only_left: vec![l.join(&[0x78])],
+            newer_left: vec![l.join(&[0x79])],
+            only_right: vec![r.join(&[0x7A])],
+            differ: vec![l.join(&[0x77])],
+            bytes_to_right: 2048,
+            bytes_to_left: 10,
+            ..TreeDiff::default()
+        };
+        let q = sync_question(&l, &r, &d);
+        assert!(q.contains("To the right: 2 items"), "{q}");
+        assert!(q.contains("To the left: 1 item ("), "{q}");
+        assert!(
+            q.contains("Same time, different size (left alone): 1 item"),
+            "{q}"
+        );
+        assert!(q.ends_with("Nothing is deleted."), "{q}");
+        assert_eq!(
+            sync_nothing_text(&TreeDiff::default()),
+            "The folders are identical."
+        );
     }
 
     #[test]

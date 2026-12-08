@@ -58,9 +58,12 @@ pub enum Cmd {
     DarkMode,
     SaveSettings,
     About,
+    CompareFolders,
+    SyncFolders,
+    CompareFiles,
 }
 
-const ALL: [Cmd; 32] = [
+const ALL: [Cmd; 35] = [
     Cmd::Attributes,
     Cmd::Properties,
     Cmd::CalcSpace,
@@ -93,6 +96,9 @@ const ALL: [Cmd; 32] = [
     Cmd::DarkMode,
     Cmd::SaveSettings,
     Cmd::About,
+    Cmd::CompareFolders,
+    Cmd::SyncFolders,
+    Cmd::CompareFiles,
 ];
 
 impl Cmd {
@@ -119,6 +125,7 @@ const MENUS: &[(&str, &[Item])] = &[
             C(Cmd::Attributes, "Change &Attributes..."),
             C(Cmd::Properties, "&Properties...\tAlt+Enter"),
             C(Cmd::CalcSpace, "Calculate &Occupied Space\tCtrl+L"),
+            C(Cmd::CompareFiles, "Compare by &Content...\tCtrl+Shift+F3"),
             Sep,
             C(Cmd::Quit, "&Quit\tAlt+F4"),
         ],
@@ -155,6 +162,9 @@ const MENUS: &[(&str, &[Item])] = &[
             Sep,
             C(Cmd::SwapPanels, "Source <-> Tar&get\tCtrl+U"),
             C(Cmd::TargetEqualsSource, "Target = Sou&rce"),
+            Sep,
+            C(Cmd::CompareFolders, "Co&mpare Folders\tShift+F2"),
+            C(Cmd::SyncFolders, "S&ynchronize Folders...\tCtrl+Shift+F2"),
         ],
     ),
     (
