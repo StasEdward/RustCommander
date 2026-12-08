@@ -4,6 +4,7 @@
 
 pub mod archive;
 pub mod command;
+pub mod compare;
 pub mod content;
 pub mod copy;
 pub mod dirsize;
