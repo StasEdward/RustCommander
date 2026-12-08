@@ -730,6 +730,20 @@ impl<'a> Job<'a> {
             }
             loop {
                 match create_dir(&d.target) {
+                    // A move onto itself through another path (a subst drive, a junction,
+                    // an admin share): the "existing target" is the source. Nothing under
+                    // it is moved, so no emptied folder below it is removed either.
+                    Ok(false)
+                        if self.spec.kind == Kind::Move && same_file(&d.source, &d.target) =>
+                    {
+                        lock(&self.totals)
+                            .failed
+                            .push((d.source.clone(), E_SAME_FILE));
+                        self.dir_skipped[i].store(true, Ordering::Relaxed);
+                        self.trouble(self.dir_top[i]);
+                        self.processed(self.dir_top[i]);
+                        break;
+                    }
                     Ok(created) => {
                         if created {
                             set_attrs(&d.target, d.attrs & SETTABLE_ATTRS);
@@ -2249,6 +2263,49 @@ mod tests {
         assert!(is_link(&t.path("src\\J")));
         assert_eq!(tree_files(&real), before, "the link's target changed");
         assert!(real.join("empty").is_dir());
+    }
+
+    #[test]
+    fn move_onto_itself_through_a_junction_removes_nothing() {
+        let t = Tmp::new("mvalias");
+        t.file("data\\photos\\f.txt", b"f");
+        t.file("data\\photos\\sub\\g.txt", b"g");
+        t.dir("data\\photos\\empty");
+        t.dir("data\\photos\\sub\\empty2");
+        let before = tree_files(&t.path("data"));
+        // `alias` is another path to `data`, like a subst drive or an admin share.
+        junction(&t.path("alias"), &t.path("data"));
+
+        let out = run(
+            move_spec(
+                vec![t.w("data\\photos")],
+                t.w("alias"),
+                OverwriteMode::OverwriteAll,
+                "*.*",
+            ),
+            no_questions,
+        );
+
+        assert_eq!(out.summary.state, JobState::Done);
+        assert_eq!(out.summary.files_copied, 0);
+        assert!(
+            out.summary
+                .failed
+                .contains(&(t.w("data\\photos"), E_SAME_FILE)),
+            "{:?}",
+            out.summary.failed
+        );
+        assert_eq!(tree_files(&t.path("data")), before);
+        assert!(
+            t.path("data\\photos\\empty").is_dir(),
+            "empty folder removed"
+        );
+        assert!(
+            t.path("data\\photos\\sub\\empty2").is_dir(),
+            "empty folder removed"
+        );
+        // The junction goes first: removing `data` through it would empty the real folder.
+        std::fs::remove_dir(t.path("alias")).unwrap();
     }
 
     #[test]
