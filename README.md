@@ -74,7 +74,7 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
   - Select/unselect by mask (Num+ / Num-), invert, same extension.
   - Copy names or paths to the clipboard.
   - Quick filter (Ctrl+S).
-  - Folder sizes (Alt+Shift+Enter).
+  - Folder sizes (Alt+Shift+Enter); sorted by Size, folders then follow their computed size.
 - **Dark and light theme.** Follows Windows or can be set by hand. Dark menus, scroll bars and
   title bar use undocumented uxtheme functions where available, with a light fallback.
 - **Per-monitor DPI aware** (Per-Monitor V2), and long paths (`\\?\`) are supported.
@@ -174,7 +174,7 @@ Pull requests get the same checks and build, with the exe attached to the run as
 | Ctrl+H | Show / hide hidden and system files |
 | Ctrl+R | Refresh |
 | Ctrl+L | Calculate occupied space |
-| Alt+Shift+Enter | Calculate sizes of all folders |
+| Alt+Shift+Enter | Calculate sizes of all folders (sorted by Size: folders by that size) |
 | Ctrl+U | Swap panels |
 | Ctrl+T / Ctrl+W / Ctrl+Tab | New tab / close tab / next tab |
 | Ctrl+Enter / Ctrl+Shift+Enter | Put name / full path into the command line |
@@ -218,7 +218,6 @@ Done:
 Planned or not done yet:
 - NTFS MFT/USN-based instant search index.
 - Configurable fonts, colors and hotkeys.
-- Sorting by computed folder size.
 - Passwords for zip and 7z; writing into 7z and tar; packing new archives.
 - FTP, multi-rename, file compare, checksums.
 

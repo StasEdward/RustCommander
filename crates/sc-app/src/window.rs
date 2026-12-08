@@ -414,10 +414,10 @@ struct TabState {
     feed: Option<String>,
     /// Ctrl+S: typed characters go to the quick filter.
     filter_mode: bool,
-    /// Computed folder sizes (Alt+Shift+Enter, F3 on a folder), by entry name.
-    dir_sizes: HashMap<Box<[u16]>, u64>,
-    /// Folder sizes are being calculated.
+    /// Folder sizes are being calculated (they are kept in the model).
     sizing: bool,
+    /// The running calculation is of every folder (Alt+Shift+Enter): re-sort at its end.
+    resort_after_sizes: bool,
     /// The tab shows the inside of an archive (read-only; no watcher).
     archive: Option<ArchiveLoc>,
     /// The index the archive listing used (encrypted flags, names encrypted, volumes).
@@ -449,8 +449,8 @@ impl TabState {
             hist_pos: 0,
             feed: None,
             filter_mode: false,
-            dir_sizes: HashMap::new(),
             sizing: false,
+            resort_after_sizes: false,
             archive: None,
             archive_index: None,
             listing_cancel: ListingCancel::default(),
@@ -2986,7 +2986,7 @@ impl MainWindow {
             if !quiet {
                 st.feed = None;
                 st.filter_mode = false;
-                st.dir_sizes.clear();
+                st.model.clear_dir_sizes();
                 if !st.model.filter_text().is_empty() {
                     st.model.set_filter("");
                 }
@@ -3654,6 +3654,7 @@ impl MainWindow {
             if st.pending.is_some() {
                 return; // still loading: sizes would be lost when it is shown
             }
+            let all = names.is_none();
             let names = names.unwrap_or_else(|| {
                 (0..st.model.row_count())
                     .filter_map(|r| match st.model.row(r) {
@@ -3666,6 +3667,7 @@ impl MainWindow {
                 return;
             }
             st.sizing = true;
+            st.resort_after_sizes = all;
             SizeRequest {
                 tag: idx,
                 generation: st.generation,
@@ -3700,7 +3702,7 @@ impl MainWindow {
                 let row = {
                     let mut st = panel.st_mut();
                     let row = st.model.row_of_name(&name);
-                    st.dir_sizes.insert(name.into_boxed_slice(), size.bytes);
+                    st.model.set_dir_size(name.into_boxed_slice(), size.bytes);
                     row
                 };
                 if let Some(row) = row {
@@ -3708,7 +3710,25 @@ impl MainWindow {
                 }
             }
             SizeEvent::Done { .. } => {
-                panel.st_mut().sizing = false;
+                let list = panel.list();
+                let cursor = listview::cursor(list);
+                let moved_to = {
+                    let mut st = panel.st_mut();
+                    st.sizing = false;
+                    let resort = std::mem::take(&mut st.resort_after_sizes)
+                        && st.model.sort().key == SortKey::Size;
+                    resort.then(|| {
+                        let entry = cursor.and_then(|r| st.model.entry_index(r));
+                        st.model.resort_now();
+                        entry.and_then(|e| st.model.row_of_entry(e))
+                    })
+                };
+                if let Some(row) = moved_to {
+                    listview::invalidate(list);
+                    if let Some(row) = row {
+                        listview::set_cursor(list, row);
+                    }
+                }
                 self.invalidate_chrome(idx);
             }
         }
@@ -5996,8 +6016,8 @@ impl MainWindow {
             (Row::Parent, _) => copy_text(item, &[]),
             (Row::Entry(_, e), COL_NAME) => copy_text(item, e.stem()),
             (Row::Entry(_, e), COL_EXT) => copy_text(item, e.ext()),
-            (Row::Entry(_, e), COL_SIZE) if e.is_dir() => match st.dir_sizes.get(&e.name) {
-                Some(&size) => copy_str(item, &group_thousands(size)),
+            (Row::Entry(_, e), COL_SIZE) if e.is_dir() => match st.model.dir_size(&e.name) {
+                Some(size) => copy_str(item, &group_thousands(size)),
                 None => copy_str(item, "<DIR>"),
             },
             (Row::Entry(_, e), COL_SIZE) => copy_str(item, &group_thousands(e.size)),
