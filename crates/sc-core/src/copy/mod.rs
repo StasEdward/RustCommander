@@ -1,6 +1,7 @@
 //! UI-free copy/move engine. Pure rules live in [`names`].
 
 pub mod names;
+pub mod plan;
 
 use crate::path::WPath;
 
