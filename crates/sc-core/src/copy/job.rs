@@ -557,6 +557,18 @@ fn run_job(
     } else {
         Vec::new()
     };
+    // Reading an archive: no rewrite of it may replace the file while this job runs
+    // (and a rewrite already running is waited for).
+    let _reading = match &spec.source_archive {
+        Some(a) if !moving => match crate::archive::gate::read(a, &sh.ctl.cancel) {
+            Some(g) => Some(g),
+            None => {
+                summary.state = JobState::Cancelled;
+                return summary;
+            }
+        },
+        _ => None,
+    };
     // Archive sources: read-only, planned from the archive's index.
     let archive = match &spec.source_archive {
         Some(a) if moving => {

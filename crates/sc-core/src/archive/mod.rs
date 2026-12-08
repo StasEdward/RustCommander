@@ -3,6 +3,7 @@
 
 pub mod cache;
 pub mod extract;
+pub mod gate;
 pub mod index;
 pub mod names;
 mod rar_extract;
