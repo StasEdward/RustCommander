@@ -3401,16 +3401,9 @@ impl MainWindow {
                 }
                 let mut tab = TabState::new();
                 tab.model = PanelModel::new(t.sort);
-                let focus = (!t.cursor.is_empty()).then(|| t.cursor.encode_utf16().collect());
-                tab.saved_cursor = focus.clone();
-                tab.lazy = Some((
-                    path,
-                    NavOpts {
-                        focus,
-                        scroll_top: Some(t.top),
-                        ..NavOpts::default()
-                    },
-                ));
+                let opts = restored_nav_opts(t);
+                tab.saved_cursor = opts.focus.clone();
+                tab.lazy = Some((path, opts));
                 states.push(tab);
             }
             if states.is_empty() {
@@ -5514,6 +5507,17 @@ fn post(hwnd_raw: isize, msg: u32, wparam: usize, lparam: isize) {
 }
 
 /// HRESULTs meaning "this folder does not exist (any more)".
+/// How a saved tab is opened: cursor and scroll as saved. A tab inside an archive that
+/// is gone climbs to the nearest existing parent (the archive's folder), not the drive root.
+fn restored_nav_opts(t: &TabSession) -> NavOpts {
+    NavOpts {
+        focus: (!t.cursor.is_empty()).then(|| t.cursor.encode_utf16().collect()),
+        scroll_top: Some(t.top),
+        climb_on_fail: t.archive.is_some(),
+        ..NavOpts::default()
+    }
+}
+
 fn is_gone(hr: i32) -> bool {
     const GONE: [u32; 3] = [
         0x8007_0002, // ERROR_FILE_NOT_FOUND
@@ -5847,6 +5851,24 @@ fn setting_name(lparam: LPARAM) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restored_archive_tab_climbs_when_the_archive_is_gone() {
+        let in_archive = TabSession {
+            path: r"C:\x\a.zip\sub".into(),
+            archive: Some((r"C:\x\a.zip".into(), "sub".into())),
+            cursor: "f.txt".into(),
+            ..TabSession::default()
+        };
+        let opts = restored_nav_opts(&in_archive);
+        assert!(opts.climb_on_fail, "to the archive's folder, not the drive root");
+        assert_eq!(opts.focus, Some("f.txt".encode_utf16().collect()));
+        let plain = TabSession {
+            path: r"C:\x".into(),
+            ..TabSession::default()
+        };
+        assert!(!restored_nav_opts(&plain).climb_on_fail);
+    }
 
     #[test]
     fn listing_cancel_stops_the_previous_read() {
