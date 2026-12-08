@@ -22,7 +22,10 @@ fn main() {
     while i < args.len() {
         match args[i].as_str() {
             "--create" => {
-                create = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(100_000);
+                create = args
+                    .get(i + 1)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(100_000);
                 i += 1;
             }
             "--delete" => delete = true,
