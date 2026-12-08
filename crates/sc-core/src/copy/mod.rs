@@ -1,5 +1,6 @@
 //! UI-free copy/move engine. Pure rules live in [`names`].
 
+pub mod file;
 pub mod names;
 pub mod plan;
 
