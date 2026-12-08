@@ -42,8 +42,11 @@ Every decision below is the builder's call, modelled on Total Commander.
 - Keys: Esc closes, H/Tab text↔hex, N / Shift+N (and F8 / Shift+F8) next/previous
   difference, arrows, PgUp/PgDn, Home/End, wheel. Status: number of differences or
   "Files are identical".
-- Limits: text diff of files over 64 MiB or with a diff that would take too long falls back
-  to hex mode with a note.
+- Limits: files over 64 MiB (or binary) open in hex only, and the status line says why; a
+  diff that runs into its 2 s deadline is shown as computed (valid, maybe coarser) with the
+  note "diff simplified". Loading and comparing run on a worker; the window opens at once
+  and Esc stops it. The changed part of a changed line is highlighted, and jumping to it
+  scrolls it into view (lines are shown up to 65,536 characters).
 
 ## Approaches
 - Sync through `OverwriteOlder` copy jobs: rejected; its strict time comparison copies

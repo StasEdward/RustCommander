@@ -71,6 +71,19 @@ pub fn diff_rows<T: Eq + Hash>(a: &[T], b: &[T], deadline: Duration) -> Vec<Row>
     rows
 }
 
+/// `diff_rows`, and whether it ran into the deadline (the alignment is then valid but may
+/// show more changes than there are).
+pub fn diff_rows_checked<T: Eq + Hash>(a: &[T], b: &[T], deadline: Duration) -> (Vec<Row>, bool) {
+    let start = Instant::now();
+    let rows = diff_rows(a, b, deadline);
+    let approximate = start.elapsed() >= deadline;
+    (rows, approximate)
+}
+
+/// The comparison was cancelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cancelled;
+
 fn block_starts(rows: &[Row]) -> impl DoubleEndedIterator<Item = usize> + '_ {
     (0..rows.len()).filter(|&i| !rows[i].is_same() && (i == 0 || rows[i - 1].is_same()))
 }
@@ -123,17 +136,32 @@ pub fn next_hex_row(a: &[u8], b: &[u8], from: usize, forward: bool, width: usize
 /// Offset of the first differing byte (the shorter length when one is a prefix of the
 /// other); None when the files are identical.
 pub fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+    first_difference_until(a, b, &std::sync::atomic::AtomicBool::new(false)).unwrap_or(None)
+}
+
+/// `first_difference` that stops when `cancel` is set (checked every 64 KiB).
+pub fn first_difference_until(
+    a: &[u8],
+    b: &[u8],
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Option<usize>, Cancelled> {
     const BLOCK: usize = 64 * 1024;
     let common = a.len().min(b.len());
     let mut at = 0;
-    while at < common {
+    loop {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(Cancelled);
+        }
+        if at >= common {
+            break;
+        }
         let end = (at + BLOCK).min(common);
         if a[at..end] != b[at..end] {
-            return (at..end).find(|&i| a[i] != b[i]);
+            return Ok((at..end).find(|&i| a[i] != b[i]));
         }
         at = end;
     }
-    (a.len() != b.len()).then_some(common)
+    Ok((a.len() != b.len()).then_some(common))
 }
 
 /// Splits UTF-16 text into lines (`\n`, with a `\r` before it dropped).
@@ -232,6 +260,33 @@ mod tests {
             .collect();
         assert_eq!(left, (0..3000).collect::<Vec<_>>());
         assert_eq!(right, (0..3000).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn tells_when_the_diff_was_cut_short() {
+        let (_, approximate) = diff_rows_checked(&["a", "b"], &["a", "b"], DIFF_DEADLINE);
+        assert!(!approximate);
+        let a: Vec<u32> = (0..3000).collect();
+        let b: Vec<u32> = (0..3000).rev().collect();
+        let (_, approximate) = diff_rows_checked(&a, &b, Duration::ZERO);
+        assert!(approximate);
+    }
+
+    #[test]
+    fn first_difference_can_be_cancelled() {
+        use std::sync::atomic::AtomicBool;
+        assert_eq!(
+            first_difference_until(b"ab", b"ax", &AtomicBool::new(false)),
+            Ok(Some(1))
+        );
+        assert_eq!(
+            first_difference_until(b"ab", b"ab", &AtomicBool::new(false)),
+            Ok(None)
+        );
+        assert_eq!(
+            first_difference_until(b"ab", b"ax", &AtomicBool::new(true)),
+            Err(Cancelled)
+        );
     }
 
     #[test]

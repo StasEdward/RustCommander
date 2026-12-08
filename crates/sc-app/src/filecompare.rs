@@ -1,8 +1,10 @@
 //! Ctrl+Shift+F3: two files side by side, as text (a line diff) or hex (by offset).
 //!
-//! Files are loaded like in the viewer (memory-mapped, or a bounded snapshot of a file open
-//! for writing elsewhere). Text mode needs both files decoded in memory, so it is offered up
-//! to `TEXT_LIMIT` bytes per file; larger or binary files open in hex.
+//! The window opens at once; the files are loaded and compared on a worker thread (Esc
+//! closes the window and stops it). Files are loaded like in the viewer (memory-mapped, or
+//! a bounded snapshot of a file open for writing elsewhere). Text mode needs both files
+//! decoded in memory, so it is offered up to `TEXT_LIMIT` bytes per file; larger or binary
+//! files open in hex, and the status line says why.
 //!
 //! Keys: Esc closes, H or Tab switches text/hex, N or F8 next difference, Shift+N or
 //! Shift+F8 previous one, arrows, PgUp/PgDn, Home/End, mouse wheel.
@@ -14,8 +16,11 @@ use crate::viewer::{self, Data, Encoding};
 use sc_core::filediff::{self, DIFF_DEADLINE, Row};
 use sc_core::format::group_thousands;
 use sc_core::path::WPath;
-use std::cell::Cell;
-use std::sync::Once;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Once};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -26,11 +31,17 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
 const CLASS: PCWSTR = w!("RustCommander.Compare");
+/// The worker has finished: the result is waiting in `Compare::rx`.
+const WM_APP_LOADED: u32 = WM_APP + 1;
 /// Files up to this size can be compared as text.
 const TEXT_LIMIT: u64 = 64 << 20;
+/// Characters of a line that can be shown (scrolled to); longer lines are cut.
+const LINE_CHARS: usize = 1 << 16;
 const HEX_BYTES: usize = 16;
 /// Characters of the offset column and the gap after it.
 const HEX_OFFSET_CHARS: usize = 12;
+/// Characters of the line number column in text mode.
+const NUM_CHARS: usize = 7;
 /// Rows of context kept above a difference the view jumps to.
 const CONTEXT: usize = 3;
 const SCROLL_MAX: i32 = 1 << 20;
@@ -41,12 +52,19 @@ enum Mode {
     Hex,
 }
 
+/// Why text mode is not offered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoText {
+    Binary,
+    TooLarge,
+}
+
 struct Side {
-    path: WPath,
     data: Data,
     file_size: u64,
     snapshot: bool,
     encoding: Encoding,
+    no_text: Option<NoText>,
     /// Decoded text and its lines as (start, end) in `text` (text mode only).
     text: Vec<u16>,
     lines: Vec<(usize, usize)>,
@@ -55,6 +73,30 @@ struct Side {
 impl Side {
     fn line(&self, i: usize) -> &[u16] {
         self.lines.get(i).map_or(&[], |&(s, e)| &self.text[s..e])
+    }
+}
+
+/// The comparison, made on the worker.
+struct Loaded {
+    a: Side,
+    b: Side,
+    no_text: Option<NoText>,
+    /// The line diff ran into its deadline.
+    approximate: bool,
+    rows: Vec<Row>,
+    blocks: usize,
+    identical: bool,
+    first_diff: Option<usize>,
+}
+
+impl Loaded {
+    fn text_ok(&self) -> bool {
+        self.no_text.is_none()
+    }
+
+    fn summary(&self, mode: Mode) -> String {
+        let blocks = (mode == Mode::Text).then_some(self.blocks);
+        summary(self.identical, blocks, self.first_diff)
     }
 }
 
@@ -72,13 +114,12 @@ struct Colors {
 }
 
 struct Compare {
-    a: Side,
-    b: Side,
-    /// Both files decoded and diffed (text mode available).
-    text_ok: bool,
-    rows: Vec<Row>,
-    identical: bool,
-    first_diff: Option<usize>,
+    a_path: WPath,
+    b_path: WPath,
+    loaded: OnceCell<Loaded>,
+    error: RefCell<Option<String>>,
+    rx: Receiver<Result<Loaded, String>>,
+    cancel: Arc<AtomicBool>,
     mode: Cell<Mode>,
     top: Cell<usize>,
     left: Cell<usize>,
@@ -106,6 +147,38 @@ fn summary(identical: bool, text: Option<usize>, first_diff: Option<usize>) -> S
         // Snapshots of files open for writing: only the part read was compared.
         _ => "no differences in the part that could be read".to_string(),
     }
+}
+
+/// The note in the status line about text mode.
+fn note(no_text: Option<NoText>, approximate: bool) -> Option<&'static str> {
+    match (no_text, approximate) {
+        (Some(NoText::Binary), _) => Some("binary file: hex only"),
+        (Some(NoText::TooLarge), _) => Some("file over 64 MB: hex only"),
+        (None, true) => Some("diff simplified: it took too long"),
+        (None, false) => None,
+    }
+}
+
+/// The differing middle of two lines (after a common start and end), as ranges in each.
+fn changed_span(a: &[u16], b: &[u16]) -> Option<(Range<usize>, Range<usize>)> {
+    if a == b {
+        return None;
+    }
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let room = a.len().min(b.len()) - prefix;
+    let suffix = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take(room)
+        .take_while(|(x, y)| x == y)
+        .count();
+    Some((prefix..a.len() - suffix, prefix..b.len() - suffix))
+}
+
+/// The part of a line that fits `cols` characters.
+fn fit(line: &[u16], cols: usize) -> &[u16] {
+    &line[..line.len().min(cols)]
 }
 
 /// Character column of byte `i` of a hex row (after the offset), and of its ASCII form.
@@ -157,48 +230,79 @@ fn first_row(mode: Mode, rows: &[Row], first_diff: Option<usize>) -> Option<usiz
 fn load_side(path: &WPath) -> Result<Side, String> {
     let (data, file_size, snapshot) = viewer::load(path)?;
     let (encoding, start) = viewer::detect_encoding(data.bytes());
-    Ok(Side {
-        path: path.clone(),
+    let binary = encoding != Encoding::Utf16 && data.bytes().iter().take(64 << 10).any(|&b| b == 0);
+    let no_text = if binary {
+        Some(NoText::Binary)
+    } else if file_size > TEXT_LIMIT {
+        Some(NoText::TooLarge)
+    } else {
+        None
+    };
+    let mut side = Side {
         data,
         file_size,
         snapshot,
         encoding,
+        no_text,
         text: Vec::new(),
         lines: Vec::new(),
-    }
-    .with_text(start))
-}
-
-impl Side {
-    fn with_text(mut self, start: usize) -> Side {
-        let binary = self.encoding != Encoding::Utf16
-            && self.data.bytes().iter().take(64 << 10).any(|&b| b == 0);
-        if binary || self.file_size > TEXT_LIMIT {
-            return self;
-        }
-        self.text = viewer::decode(self.data.bytes(), self.encoding, start);
-        let base = self.text.as_ptr() as usize;
-        self.lines = filediff::split_lines(&self.text)
+    };
+    if no_text.is_none() {
+        side.text = viewer::decode(side.data.bytes(), encoding, start);
+        let base = side.text.as_ptr() as usize;
+        side.lines = filediff::split_lines(&side.text)
             .iter()
             .map(|l| {
                 let s = (l.as_ptr() as usize - base) / 2;
                 (s, s + l.len())
             })
             .collect();
-        self
     }
+    Ok(side)
+}
 
-    fn has_text(&self) -> bool {
-        !self.lines.is_empty() || self.data.bytes().is_empty()
+/// Loads and compares the two files (on the worker). Ok(None) when cancelled.
+fn compute(a: &WPath, b: &WPath, cancel: &AtomicBool) -> Result<Option<Loaded>, String> {
+    let sa = load_side(a).map_err(|e| format!("{a}: {e}"))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
     }
+    let sb = load_side(b).map_err(|e| format!("{b}: {e}"))?;
+    let Ok(first_diff) = filediff::first_difference_until(sa.data.bytes(), sb.data.bytes(), cancel)
+    else {
+        return Ok(None);
+    };
+    let identical = first_diff.is_none() && !sa.snapshot && !sb.snapshot;
+    let no_text = sa.no_text.or(sb.no_text);
+    let (rows, approximate) = if no_text.is_none() {
+        let la: Vec<&[u16]> = (0..sa.lines.len()).map(|i| sa.line(i)).collect();
+        let lb: Vec<&[u16]> = (0..sb.lines.len()).map(|i| sb.line(i)).collect();
+        filediff::diff_rows_checked(&la, &lb, DIFF_DEADLINE)
+    } else {
+        (Vec::new(), false)
+    };
+    let blocks = filediff::count_blocks(&rows);
+    Ok(Some(Loaded {
+        a: sa,
+        b: sb,
+        no_text,
+        approximate,
+        rows,
+        blocks,
+        identical,
+        first_diff,
+    }))
 }
 
 impl Compare {
     fn total_rows(&self) -> usize {
+        let Some(l) = self.loaded.get() else {
+            return 0;
+        };
         match self.mode.get() {
-            Mode::Text => self.rows.len(),
+            Mode::Text => l.rows.len(),
             Mode::Hex => {
-                let n = self.a.data.bytes().len().max(self.b.data.bytes().len());
+                let n = l.a.data.bytes().len().max(l.b.data.bytes().len());
                 n.div_ceil(HEX_BYTES)
             }
         }
@@ -206,18 +310,18 @@ impl Compare {
 
     /// First row of the next (or previous) difference from the current one (or the top).
     fn next_diff(&self, forward: bool) -> Option<usize> {
-        let (a, b) = (self.a.data.bytes(), self.b.data.bytes());
-        let base = self.current.get();
-        match (self.mode.get(), base) {
-            (Mode::Text, Some(from)) => filediff::next_block(&self.rows, from, forward),
+        let l = self.loaded.get()?;
+        let (a, b) = (l.a.data.bytes(), l.b.data.bytes());
+        match (self.mode.get(), self.current.get()) {
+            (Mode::Text, Some(from)) => filediff::next_block(&l.rows, from, forward),
             (Mode::Text, None) => {
                 let top = self.top.get();
-                let at_top = self.rows.get(top).is_some_and(|r| !r.is_same())
-                    && (top == 0 || self.rows[top - 1].is_same());
+                let at_top = l.rows.get(top).is_some_and(|r| !r.is_same())
+                    && (top == 0 || l.rows[top - 1].is_same());
                 if forward && at_top {
                     Some(top)
                 } else {
-                    filediff::next_block(&self.rows, top, forward)
+                    filediff::next_block(&l.rows, top, forward)
                 }
             }
             (Mode::Hex, Some(from)) => filediff::next_hex_row(a, b, from, forward, HEX_BYTES),
@@ -230,6 +334,17 @@ impl Compare {
                 }
             }
         }
+    }
+
+    /// The changed part of a text row, in displayed characters of each side.
+    fn row_span(&self, row: usize) -> Option<(Range<usize>, Range<usize>)> {
+        let l = self.loaded.get()?;
+        let Some(&Row::Changed(x, y)) = l.rows.get(row) else {
+            return None;
+        };
+        let da = viewer::display_units_upto(l.a.line(x), LINE_CHARS);
+        let db = viewer::display_units_upto(l.b.line(y), LINE_CHARS);
+        changed_span(&da, &db)
     }
 }
 
@@ -256,7 +371,12 @@ fn register() {
     });
 }
 
-/// Opens a compare window for `a` (left) and `b` (right). A message if one cannot be read.
+fn title_text(a: &WPath, b: &WPath, state: &str) -> Vec<u16> {
+    wide(&format!("{} <-> {} - Compare ({state})", leaf(a), leaf(b)))
+}
+
+/// Opens a compare window for `a` (left) and `b` (right); the files are read and compared
+/// on a worker thread meanwhile. Errors reading them are shown in the window.
 pub fn open(
     owner: HWND,
     a: &WPath,
@@ -265,34 +385,17 @@ pub fn open(
     dark: &DarkMode,
 ) -> Result<(), String> {
     register();
-    let sa = load_side(a).map_err(|e| format!("{a}: {e}"))?;
-    let sb = load_side(b).map_err(|e| format!("{b}: {e}"))?;
-    let first_diff = filediff::first_difference(sa.data.bytes(), sb.data.bytes());
-    let identical = first_diff.is_none() && !sa.snapshot && !sb.snapshot;
-    let text_ok = sa.has_text() && sb.has_text();
-    let rows = if text_ok {
-        let la: Vec<&[u16]> = (0..sa.lines.len()).map(|i| sa.line(i)).collect();
-        let lb: Vec<&[u16]> = (0..sb.lines.len()).map(|i| sb.line(i)).collect();
-        filediff::diff_rows(&la, &lb, DIFF_DEADLINE)
-    } else {
-        Vec::new()
-    };
-    let blocks = text_ok.then(|| filediff::count_blocks(&rows));
-    let title = wide(&format!(
-        "{} <-> {} - Compare ({})",
-        leaf(a),
-        leaf(b),
-        summary(identical, blocks, first_diff)
-    ));
+    let (tx, rx) = channel();
+    let cancel = Arc::new(AtomicBool::new(false));
     let p = &theme.palette;
     let cmp = Box::new(Compare {
-        a: sa,
-        b: sb,
-        text_ok,
-        rows,
-        identical,
-        first_diff,
-        mode: Cell::new(if text_ok { Mode::Text } else { Mode::Hex }),
+        a_path: a.clone(),
+        b_path: b.clone(),
+        loaded: OnceCell::new(),
+        error: RefCell::new(None),
+        rx,
+        cancel: cancel.clone(),
+        mode: Cell::new(Mode::Text),
         top: Cell::new(0),
         left: Cell::new(0),
         current: Cell::new(None),
@@ -311,6 +414,7 @@ pub fn open(
             byte: p.cmp_differs,
         },
     });
+    let title = title_text(a, b, "comparing...");
     let ptr = Box::into_raw(cmp);
     // SAFETY: class registered; lpParam is our state, taken over in WM_NCCREATE and freed
     // in WM_NCDESTROY.
@@ -346,19 +450,71 @@ pub fn open(
             );
         }
     }
-    if let Some(c) = state(hwnd) {
-        // Start at the first difference (already known: the files are not read again).
-        if let Some(row) = first_row(c.mode.get(), &c.rows, c.first_diff) {
-            c.current.set(Some(row));
-            scroll_to(c, hwnd, row.saturating_sub(CONTEXT));
-        }
-    }
     // SAFETY: valid HWND.
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
     }
+    let (a, b) = (a.clone(), b.clone());
+    let hwnd_raw = hwnd.0 as isize;
+    let spawned = std::thread::Builder::new()
+        .name("sc-file-compare".into())
+        .spawn(move || {
+            let result = match compute(&a, &b, &cancel) {
+                Ok(Some(l)) => Ok(l),
+                Ok(None) => return, // the window was closed
+                Err(e) => Err(e),
+            };
+            // A closed window dropped the receiver: the result is dropped here.
+            if tx.send(result).is_ok() {
+                // SAFETY: PostMessageW is thread-safe; a destroyed window just fails.
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as _)),
+                        WM_APP_LOADED,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        });
+    if let Err(e) = spawned
+        && let Some(c) = state(hwnd)
+    {
+        *c.error.borrow_mut() = Some(e.to_string());
+    }
     Ok(())
+}
+
+/// The worker's result arrived.
+fn on_loaded(c: &Compare, hwnd: HWND) {
+    let Ok(result) = c.rx.try_recv() else {
+        return;
+    };
+    let title = match result {
+        Ok(l) => {
+            c.mode.set(if l.text_ok() { Mode::Text } else { Mode::Hex });
+            let t = title_text(&c.a_path, &c.b_path, &l.summary(c.mode.get()));
+            let _ = c.loaded.set(l);
+            t
+        }
+        Err(e) => {
+            *c.error.borrow_mut() = Some(e);
+            title_text(&c.a_path, &c.b_path, "cannot read")
+        }
+    };
+    // SAFETY: valid HWND; NUL-terminated title.
+    unsafe {
+        let _ = SetWindowTextW(hwnd, PCWSTR(title.as_ptr()));
+    }
+    let first = c
+        .loaded
+        .get()
+        .and_then(|l| first_row(c.mode.get(), &l.rows, l.first_diff));
+    match first {
+        Some(row) => go_to(c, hwnd, row),
+        None => scroll_to(c, hwnd, 0),
+    }
 }
 
 fn state<'a>(hwnd: HWND) -> Option<&'a Compare> {
@@ -401,15 +557,26 @@ fn make_font(c: &Compare, hwnd: HWND) {
     }
 }
 
-fn page_rows(c: &Compare, hwnd: HWND) -> usize {
+fn client_size(hwnd: HWND) -> (i32, i32) {
     let mut rc = RECT::default();
     // SAFETY: valid HWND.
     unsafe {
         let _ = GetClientRect(hwnd, &mut rc);
     }
-    let h = c.char_h.get();
+    (rc.right - rc.left, rc.bottom - rc.top)
+}
+
+fn page_rows(c: &Compare, hwnd: HWND) -> usize {
+    let (_, h) = client_size(hwnd);
+    let ch = c.char_h.get();
     // Header line, rows, status line.
-    (((rc.bottom - rc.top) - 2 * h - 8) / h).max(1) as usize
+    ((h - 2 * ch - 8) / ch).max(1) as usize
+}
+
+/// Characters that fit in one half of the window.
+fn half_cols(c: &Compare, hwnd: HWND) -> usize {
+    let (w, _) = client_size(hwnd);
+    ((w / 2 - 8) / c.char_w.get()).max(1) as usize
 }
 
 fn update_scrollbar(c: &Compare, hwnd: HWND) {
@@ -458,6 +625,23 @@ fn scroll_to(c: &Compare, hwnd: HWND, top: usize) {
     }
 }
 
+/// Shows difference `row`: a few rows of context above it and, for a changed line, its
+/// changed part scrolled into view.
+fn go_to(c: &Compare, hwnd: HWND, row: usize) {
+    c.current.set(Some(row));
+    if c.mode.get() == Mode::Text
+        && let Some((sa, sb)) = c.row_span(row)
+    {
+        let start = sa.start.min(sb.start);
+        let visible = half_cols(c, hwnd).saturating_sub(NUM_CHARS).max(1);
+        let left = c.left.get();
+        if start < left || start >= left + visible.saturating_sub(4) {
+            c.left.set(start.saturating_sub(8));
+        }
+    }
+    scroll_to(c, hwnd, row.saturating_sub(CONTEXT));
+}
+
 /// Fills `rc` with `color` on `hdc`.
 ///
 /// # Safety
@@ -471,14 +655,29 @@ unsafe fn fill(hdc: HDC, rc: &RECT, color: COLORREF) {
     }
 }
 
+/// Draws `text` at character column `col` of a pane starting at `x`.
+///
+/// # Safety
+/// `hdc` must be a valid device context.
+unsafe fn text_at(hdc: HDC, x: i32, cw: i32, col: usize, y: i32, text: &[u16]) {
+    // SAFETY: valid DC (caller).
+    unsafe {
+        let _ = TextOutW(hdc, x + 4 + col as i32 * cw, y, text);
+    }
+}
+
 fn paint(c: &Compare, hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     // SAFETY: BeginPaint/EndPaint pair; all GDI objects created here are deleted here.
     unsafe {
         let hdc = BeginPaint(hwnd, &mut ps);
-        let mut rc = RECT::default();
-        let _ = GetClientRect(hwnd, &mut rc);
-        let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+        let (w, h) = client_size(hwnd);
+        let rc = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
         let mem = CreateCompatibleDC(Some(hdc));
         let bmp = CreateCompatibleBitmap(hdc, w.max(1), h.max(1));
         let old_bmp = SelectObject(mem, HGDIOBJ(bmp.0));
@@ -488,7 +687,8 @@ fn paint(c: &Compare, hwnd: HWND) {
         SetBkMode(mem, TRANSPARENT);
         let (ch, cw) = (c.char_h.get(), c.char_w.get());
         let half = w / 2;
-        let cols = ((half - 8) / cw).max(1) as usize;
+        let cols = half_cols(c, hwnd);
+        let loaded = c.loaded.get();
         // Header: the two file names.
         let header = RECT {
             left: 0,
@@ -498,18 +698,99 @@ fn paint(c: &Compare, hwnd: HWND) {
         };
         fill(mem, &header, k.status_bg);
         SetTextColor(mem, k.dim);
-        for (x, side) in [(4, &c.a), (half + 4, &c.b)] {
-            let mut t = format!("{}  ({} bytes)", side.path, group_thousands(side.file_size));
-            if side.snapshot {
-                t.push_str("  snapshot: open for writing elsewhere");
+        for (x, path, side) in [
+            (0, &c.a_path, loaded.map(|l| &l.a)),
+            (half, &c.b_path, loaded.map(|l| &l.b)),
+        ] {
+            let mut t = path.to_string();
+            if let Some(s) = side {
+                t.push_str(&format!("  ({} bytes)", group_thousands(s.file_size)));
+                if s.snapshot {
+                    t.push_str("  snapshot: open for writing elsewhere");
+                }
             }
-            let t: Vec<u16> = t.encode_utf16().take(cols).collect();
-            let _ = TextOutW(mem, x, 2, &t);
+            let t: Vec<u16> = t.encode_utf16().collect();
+            text_at(mem, x, cw, 0, 2, fit(&t, cols));
         }
         let y0 = ch + 6;
-        let rows = page_rows(c, hwnd);
-        let total = c.total_rows();
-        let (ba, bb) = (c.a.data.bytes(), c.b.data.bytes());
+        match loaded {
+            None => {
+                let msg = match c.error.borrow().as_ref() {
+                    Some(e) => format!("Cannot compare: {e}"),
+                    None => "Comparing... (Esc cancels)".to_string(),
+                };
+                SetTextColor(mem, k.text);
+                let msg: Vec<u16> = msg.encode_utf16().collect();
+                text_at(mem, 0, cw, 0, y0, &msg);
+            }
+            Some(l) => paint_rows(c, l, mem, hwnd, y0, half, cols),
+        }
+        // The line between the halves.
+        let sep = RECT {
+            left: half - 1,
+            top: ch + 4,
+            right: half,
+            bottom: h - ch - 4,
+        };
+        if loaded.is_some() {
+            fill(mem, &sep, k.dim);
+        }
+        // Status line.
+        let srect = RECT {
+            left: 0,
+            top: h - ch - 4,
+            right: w,
+            bottom: h,
+        };
+        fill(mem, &srect, k.status_bg);
+        SetTextColor(mem, k.dim);
+        let status = match loaded {
+            None => "Esc: close".to_string(),
+            Some(l) => {
+                let mode = match c.mode.get() {
+                    Mode::Text => format!("Text {} / {}", l.a.encoding.name(), l.b.encoding.name()),
+                    Mode::Hex => "Hex".to_string(),
+                };
+                let note = note(l.no_text, l.approximate && c.mode.get() == Mode::Text)
+                    .map_or_else(String::new, |n| format!("   ({n})"));
+                format!(
+                    "{}   {mode}{note}   N/Shift+N: next/previous difference   {}Esc: close",
+                    l.summary(c.mode.get()),
+                    if l.text_ok() { "H: text/hex   " } else { "" },
+                )
+            }
+        };
+        let s: Vec<u16> = status.encode_utf16().collect();
+        let _ = TextOutW(mem, 4, h - ch - 2, &s);
+        let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
+        SelectObject(mem, old_font);
+        SelectObject(mem, old_bmp);
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        let _ = DeleteDC(mem);
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+/// The rows of both panes.
+///
+/// # Safety
+/// `mem` must be a valid device context with the font selected.
+unsafe fn paint_rows(
+    c: &Compare,
+    l: &Loaded,
+    mem: HDC,
+    hwnd: HWND,
+    y0: i32,
+    half: i32,
+    cols: usize,
+) {
+    let k = c.colors;
+    let (ch, cw) = (c.char_h.get(), c.char_w.get());
+    let rows = page_rows(c, hwnd);
+    let total = c.total_rows();
+    let (ba, bb) = (l.a.data.bytes(), l.b.data.bytes());
+    // SAFETY: valid DC (caller).
+    unsafe {
         for r in 0..rows {
             let i = c.top.get() + r;
             if i >= total {
@@ -524,13 +805,19 @@ fn paint(c: &Compare, hwnd: HWND) {
             };
             match c.mode.get() {
                 Mode::Text => {
-                    let (la, lb, bg_a, bg_b) = match c.rows[i] {
+                    let (la, lb, bg_a, bg_b) = match l.rows[i] {
                         Row::Same(x, y) => (Some(x), Some(y), None, None),
                         Row::Removed(x) => (Some(x), None, Some(k.removed), Some(k.gap)),
                         Row::Added(y) => (None, Some(y), Some(k.gap), Some(k.added)),
                         Row::Changed(x, y) => (Some(x), Some(y), Some(k.changed), Some(k.changed)),
                     };
-                    for (x, bg, line, side) in [(0, bg_a, la, &c.a), (half, bg_b, lb, &c.b)] {
+                    let spans = c.row_span(i);
+                    let visible = cols.saturating_sub(NUM_CHARS);
+                    let left = c.left.get();
+                    for (x, bg, line, side, span) in [
+                        (0, bg_a, la, &l.a, spans.as_ref().map(|s| s.0.clone())),
+                        (half, bg_b, lb, &l.b, spans.as_ref().map(|s| s.1.clone())),
+                    ] {
                         if let Some(bg) = bg {
                             fill(mem, &band(x), bg);
                         }
@@ -539,12 +826,20 @@ fn paint(c: &Compare, hwnd: HWND) {
                         };
                         SetTextColor(mem, k.dim);
                         let num: Vec<u16> = format!("{:>6} ", n + 1).encode_utf16().collect();
-                        let _ = TextOutW(mem, x + 4, y, &num);
+                        text_at(mem, x, cw, 0, y, &num);
                         SetTextColor(mem, k.text);
-                        let t = viewer::display_units(side.line(n));
-                        let l = c.left.get().min(t.len());
-                        let shown = &t[l..(l + cols.saturating_sub(7)).min(t.len())];
-                        let _ = TextOutW(mem, x + 4 + 7 * cw, y, shown);
+                        let t = viewer::display_units_upto(side.line(n), LINE_CHARS);
+                        let from = left.min(t.len());
+                        let to = (left + visible).min(t.len());
+                        text_at(mem, x, cw, NUM_CHARS, y, &t[from..to]);
+                        // The changed part again, in the highlight color.
+                        if let Some(s) = span {
+                            let (s0, s1) = (s.start.max(from), s.end.min(to));
+                            if s0 < s1 {
+                                SetTextColor(mem, k.byte);
+                                text_at(mem, x, cw, NUM_CHARS + s0 - from, y, &t[s0..s1]);
+                            }
+                        }
                     }
                 }
                 Mode::Hex => {
@@ -555,11 +850,11 @@ fn paint(c: &Compare, hwnd: HWND) {
                         }
                         SetTextColor(mem, k.text);
                         let line = hex_line(bytes, i);
-                        let _ = TextOutW(mem, x + 4, y, &line);
+                        text_at(mem, x, cw, 0, y, fit(&line, cols));
                         if !differs || line.is_empty() {
                             continue;
                         }
-                        // Differing bytes again, in the highlight color.
+                        // Differing bytes again, in the highlight color (within the pane).
                         SetTextColor(mem, k.byte);
                         for j in 0..HEX_BYTES {
                             let at = i * HEX_BYTES + j;
@@ -570,51 +865,19 @@ fn paint(c: &Compare, hwnd: HWND) {
                                 continue;
                             }
                             let (hc, ac) = hex_byte_col(j);
-                            let hx: Vec<u16> = format!("{b:02X}").encode_utf16().collect();
-                            let _ = TextOutW(mem, x + 4 + hc as i32 * cw, y, &hx);
-                            let ach = [line.get(ac).copied().unwrap_or(0x2E)];
-                            let _ = TextOutW(mem, x + 4 + ac as i32 * cw, y, &ach);
+                            if hc + 2 <= cols {
+                                let hx: Vec<u16> = format!("{b:02X}").encode_utf16().collect();
+                                text_at(mem, x, cw, hc, y, &hx);
+                            }
+                            if ac < cols {
+                                let ach = [line.get(ac).copied().unwrap_or(0x2E)];
+                                text_at(mem, x, cw, ac, y, &ach);
+                            }
                         }
                     }
                 }
             }
         }
-        // The line between the halves.
-        let sep = RECT {
-            left: half - 1,
-            top: ch + 4,
-            right: half,
-            bottom: h - ch - 4,
-        };
-        fill(mem, &sep, k.dim);
-        // Status line.
-        let srect = RECT {
-            left: 0,
-            top: h - ch - 4,
-            right: w,
-            bottom: h,
-        };
-        fill(mem, &srect, k.status_bg);
-        SetTextColor(mem, k.dim);
-        let blocks = (c.mode.get() == Mode::Text).then(|| filediff::count_blocks(&c.rows));
-        let mode = match c.mode.get() {
-            Mode::Text => format!("Text {} / {}", c.a.encoding.name(), c.b.encoding.name()),
-            Mode::Hex => "Hex".to_string(),
-        };
-        let status = format!(
-            "{}   {}   N/Shift+N: next/previous difference   {}Esc: close",
-            summary(c.identical, blocks, c.first_diff),
-            mode,
-            if c.text_ok { "H: text/hex   " } else { "" },
-        );
-        let s: Vec<u16> = status.encode_utf16().collect();
-        let _ = TextOutW(mem, 4, h - ch - 2, &s);
-        let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
-        SelectObject(mem, old_font);
-        SelectObject(mem, old_bmp);
-        let _ = DeleteObject(HGDIOBJ(bmp.0));
-        let _ = DeleteDC(mem);
-        let _ = EndPaint(hwnd, &ps);
     }
 }
 
@@ -625,8 +888,7 @@ fn shift_down() -> bool {
 
 fn jump(c: &Compare, hwnd: HWND, forward: bool) {
     if let Some(row) = c.next_diff(forward) {
-        c.current.set(Some(row));
-        scroll_to(c, hwnd, row.saturating_sub(CONTEXT));
+        go_to(c, hwnd, row);
     }
 }
 
@@ -658,7 +920,7 @@ fn on_key(c: &Compare, hwnd: HWND, vk: VIRTUAL_KEY) -> bool {
         }
         VK_END => manual(usize::MAX),
         VK_RIGHT if c.mode.get() == Mode::Text => {
-            c.left.set((c.left.get() + 8).min(viewer::MAX_LINE_CHARS));
+            c.left.set((c.left.get() + 8).min(LINE_CHARS));
             scroll_to(c, hwnd, top);
         }
         VK_LEFT if c.mode.get() == Mode::Text => {
@@ -671,7 +933,10 @@ fn on_key(c: &Compare, hwnd: HWND, vk: VIRTUAL_KEY) -> bool {
 }
 
 fn toggle_mode(c: &Compare, hwnd: HWND) {
-    if !c.text_ok {
+    let Some(l) = c.loaded.get() else {
+        return;
+    };
+    if !l.text_ok() {
         return;
     }
     c.mode.set(match c.mode.get() {
@@ -680,11 +945,8 @@ fn toggle_mode(c: &Compare, hwnd: HWND) {
     });
     c.left.set(0);
     c.current.set(None);
-    match c.next_diff(true) {
-        Some(row) => {
-            c.current.set(Some(row));
-            scroll_to(c, hwnd, row.saturating_sub(CONTEXT));
-        }
+    match first_row(c.mode.get(), &l.rows, l.first_diff) {
+        Some(row) => go_to(c, hwnd, row),
         None => scroll_to(c, hwnd, 0),
     }
 }
@@ -741,6 +1003,8 @@ unsafe extern "system" fn wnd_proc(
             let p = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut Compare;
             if !p.is_null() {
                 let c = Box::from_raw(p);
+                // A running worker stops; its result (if any) is dropped with the receiver.
+                c.cancel.store(true, Ordering::Relaxed);
                 let f = c.font.get();
                 if !f.is_invalid() {
                     let _ = DeleteObject(HGDIOBJ(f.0));
@@ -754,6 +1018,10 @@ unsafe extern "system" fn wnd_proc(
         match msg {
             WM_CREATE => {
                 make_font(c, hwnd);
+                LRESULT(0)
+            }
+            WM_APP_LOADED => {
+                on_loaded(c, hwnd);
                 LRESULT(0)
             }
             WM_SIZE => {
@@ -827,6 +1095,39 @@ mod tests {
             summary(false, Some(0), Some(2)),
             "same text, bytes differ (line ends or encoding)"
         );
+    }
+
+    #[test]
+    fn changed_spans() {
+        let u = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        assert_eq!(
+            changed_span(&u("hello world"), &u("hello there")),
+            Some((6..11, 6..11))
+        );
+        assert_eq!(changed_span(&u("abc"), &u("abXc")), Some((2..2, 2..3)));
+        assert_eq!(changed_span(&u("same"), &u("same")), None);
+        assert_eq!(changed_span(&u("aaa"), &u("aa")), Some((2..3, 2..2)));
+    }
+
+    #[test]
+    fn notes() {
+        assert_eq!(
+            note(Some(NoText::Binary), false),
+            Some("binary file: hex only")
+        );
+        assert_eq!(
+            note(Some(NoText::TooLarge), false),
+            Some("file over 64 MB: hex only")
+        );
+        assert_eq!(note(None, true), Some("diff simplified: it took too long"));
+        assert_eq!(note(None, false), None);
+    }
+
+    #[test]
+    fn rows_fit_their_half() {
+        let line: Vec<u16> = "0123456789".encode_utf16().collect();
+        assert_eq!(fit(&line, 4).len(), 4);
+        assert_eq!(fit(&line, 40).len(), 10);
     }
 
     #[test]

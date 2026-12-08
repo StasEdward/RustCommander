@@ -80,6 +80,11 @@ pub(crate) enum Data {
     Owned(Vec<u8>),
 }
 
+// SAFETY: a Data owns its mapping (or buffer) outright; nothing else refers to the view, and
+// the mapping handle and view may be used and released from any thread. The file compare
+// loads files on a worker thread and hands them to the window this way.
+unsafe impl Send for Data {}
+
 impl Data {
     pub(crate) fn bytes(&self) -> &[u8] {
         match self {
@@ -233,7 +238,12 @@ impl Viewer {
 /// A line as drawn: tabs expanded, other control characters as a middle dot, cut at
 /// `MAX_LINE_CHARS`.
 pub(crate) fn display_units(units: &[u16]) -> Vec<u16> {
-    let mut out = Vec::with_capacity(units.len().min(MAX_LINE_CHARS));
+    display_units_upto(units, MAX_LINE_CHARS)
+}
+
+/// `display_units` cut at `limit` characters.
+pub(crate) fn display_units_upto(units: &[u16], limit: usize) -> Vec<u16> {
+    let mut out = Vec::with_capacity(units.len().min(limit));
     for &u in units {
         match u {
             0x09 => {
@@ -244,8 +254,8 @@ pub(crate) fn display_units(units: &[u16]) -> Vec<u16> {
             0..=0x1F => out.push(0x00B7),
             _ => out.push(u),
         }
-        if out.len() >= MAX_LINE_CHARS {
-            out.truncate(MAX_LINE_CHARS);
+        if out.len() >= limit {
+            out.truncate(limit);
             break;
         }
     }

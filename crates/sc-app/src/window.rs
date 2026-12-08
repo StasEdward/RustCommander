@@ -31,7 +31,7 @@ use crate::theme::Theme;
 use crate::util::{app_icons, copy_str, copy_text, format_filetime, hiword, loword, scale, wide};
 use crate::viewer;
 use sc_core::command::{self, Command};
-use sc_core::compare::{CmpState, TreeDiff, compare_level, diff_tree};
+use sc_core::compare::{CmpState, TreeDiff, compare_level, diff_tree, dirs_same, name_key};
 use sc_core::copy::{
     self as copy, JobEvent, JobQueue, JobSpec, JobState, Kind, OverwriteMode, Summary, Target,
     names,
@@ -47,7 +47,7 @@ use sc_core::portable::{self, LocationKind, SettingsLocation};
 use sc_core::settings::{
     PanelSession, Settings, TabSession, ThemeMode, WindowPlacement, push_copy_history,
 };
-use sc_core::sort::{SortKey, SortSpec, starts_with_ignore_case};
+use sc_core::sort::{self, SortKey, SortSpec, starts_with_ignore_case};
 use sc_core::watcher::{self, Watcher};
 use sc_shell::ComApartment;
 use sc_shell::contextmenu::{self, MenuHandler};
@@ -663,6 +663,9 @@ struct MainWindow {
     cmp_tx: Sender<CmpMsg>,
     cmp_rx: Receiver<CmpMsg>,
 }
+
+/// The panel status while Ctrl+Shift+F2 compares.
+const SYNC_STATUS: &str = "Comparing the folders... (Esc cancels)";
 
 /// A folder present on both sides: its name in the left and in the right panel.
 type NamePair = (Box<[u16]>, Box<[u16]>);
@@ -2380,22 +2383,30 @@ impl MainWindow {
         let run = self.new_compare_run(left.clone(), right.clone());
         let (token, cancel) = (run.token, run.cancel.clone());
         *self.compare.borrow_mut() = Some(run);
-        let (lmap, rmap) = {
+        let (mut lmap, mut rmap) = {
             let (l, r) = (self.panels[0].st(), self.panels[1].st());
             compare_level(l.model.entries(), r.model.entries())
         };
         // Folders on both sides: (left name, right name), compared on a worker.
-        let upper = |n: &[u16]| String::from_utf16_lossy(n).to_uppercase();
-        let right_names: HashMap<String, Box<[u16]>> = rmap
+        let right_names: HashMap<Vec<u32>, Box<[u16]>> = rmap
             .iter()
             .filter(|(_, s)| **s == CmpState::Pending)
-            .map(|(n, _)| (upper(n), n.clone()))
+            .map(|(n, _)| (name_key(n), n.clone()))
             .collect();
         let pairs: Vec<NamePair> = lmap
             .iter()
             .filter(|(_, s)| **s == CmpState::Pending)
-            .filter_map(|(n, _)| right_names.get(&upper(n)).map(|r| (n.clone(), r.clone())))
+            .filter_map(|(n, _)| {
+                right_names
+                    .get(&name_key(n))
+                    .map(|r| (n.clone(), r.clone()))
+            })
             .collect();
+        for (i, map) in [(0, &mut lmap), (1, &mut rmap)] {
+            if let Some(old) = self.panels[i].st().cmp.as_ref() {
+                carry_states(map, old);
+            }
+        }
         self.panels[0].st_mut().cmp = Some(lmap);
         self.panels[1].st_mut().cmp = Some(rmap);
         for p in &self.panels {
@@ -2412,14 +2423,14 @@ impl MainWindow {
             .name("sc-compare".into())
             .spawn(move || {
                 for (l, r) in pairs {
-                    let Some(d) = diff_tree(&left.join(&l), &right.join(&r), &cancel) else {
+                    let Some(same) = dirs_same(&left.join(&l), &right.join(&r), &cancel) else {
                         return;
                     };
                     let msg = CmpMsg::Folder {
                         token,
                         left: l,
                         right: r,
-                        same: d.is_same(),
+                        same,
                     };
                     if tx.send(msg).is_err() {
                         return;
@@ -2486,7 +2497,7 @@ impl MainWindow {
         let run = self.new_compare_run(left.clone(), right.clone());
         let (token, cancel) = (run.token, run.cancel.clone());
         *self.sync_run.borrow_mut() = Some(run);
-        self.set_error(idx, "Comparing the folders... (Esc cancels)".into());
+        self.set_error(idx, SYNC_STATUS.into());
         let tx = self.cmp_tx.clone();
         let hwnd_raw = self.hwnd().0 as isize;
         let spawned = std::thread::Builder::new()
@@ -2503,12 +2514,29 @@ impl MainWindow {
         }
     }
 
-    fn cancel_sync(&self, idx: usize) {
+    fn cancel_sync(&self, _idx: usize) {
         if let Some(run) = self.sync_run.borrow_mut().take() {
             run.cancel.store(true, Ordering::Relaxed);
         }
-        self.panels[idx].st_mut().error = None;
-        self.invalidate_chrome(idx);
+        self.clear_sync_status();
+    }
+
+    /// Removes "Comparing the folders..." from whichever panel shows it (the user may have
+    /// switched panels since).
+    fn clear_sync_status(&self) {
+        for i in 0..PANELS {
+            let had = {
+                let mut st = self.panels[i].st_mut();
+                let had = st.error.as_deref() == Some(SYNC_STATUS);
+                if had {
+                    st.error = None;
+                }
+                had
+            };
+            if had {
+                self.invalidate_chrome(i);
+            }
+        }
     }
 
     fn on_sync_compared(&self, token: u64, result: Option<TreeDiff>) {
@@ -2519,10 +2547,7 @@ impl MainWindow {
             }
             slot.take()
         };
-        for i in 0..PANELS {
-            self.panels[i].st_mut().error = None;
-            self.invalidate_chrome(i);
-        }
+        self.clear_sync_status();
         let (Some(run), Some(d)) = (run, result) else {
             return;
         };
@@ -3979,13 +4004,10 @@ impl MainWindow {
                 // The cursor there is on ".." or a folder: the file with the same name.
                 let st = self.panels[other].st();
                 let base = st.model.path()?;
-                let key = String::from_utf16_lossy(name).to_uppercase();
                 st.model
                     .entries()
                     .iter()
-                    .find(|e| {
-                        !e.is_dir() && String::from_utf16_lossy(&e.name).to_uppercase() == key
-                    })
+                    .find(|e| !e.is_dir() && sort::cmp_ignore_case(&e.name, name).is_eq())
                     .map(|e| base.join(&e.name))
             });
             match (mine, theirs) {
@@ -4423,6 +4445,10 @@ impl MainWindow {
             self.navigate(idx, path, opts);
         } else if refresh {
             self.refresh(idx);
+        }
+        // The other tab shows another folder (or the same one again): compare follows.
+        if self.compare.borrow().is_some() {
+            self.recompare();
         }
     }
 
@@ -6723,6 +6749,18 @@ fn footer_text(st: &TabState, theme: &Theme) -> (String, COLORREF) {
     }
 }
 
+/// Folders still being compared keep the result of the previous run meanwhile (a busy
+/// folder refreshes often; its subfolders would otherwise never stop "comparing").
+fn carry_states(new: &mut HashMap<Box<[u16]>, CmpState>, old: &HashMap<Box<[u16]>, CmpState>) {
+    for (name, state) in new.iter_mut() {
+        if *state == CmpState::Pending
+            && let Some(&prev @ (CmpState::Same | CmpState::Differs)) = old.get(name)
+        {
+            *state = prev;
+        }
+    }
+}
+
 /// What the panels show for a folder compare.
 #[derive(Debug)]
 enum Shown {
@@ -6742,7 +6780,7 @@ enum CompareStep {
 
 /// What a running compare of `run` does when the panels show `now`.
 fn compare_step(run: (&WPath, &WPath), now: &Shown) -> CompareStep {
-    let same = |a: &WPath, b: &WPath| a.to_string().eq_ignore_ascii_case(&b.to_string());
+    let same = |a: &WPath, b: &WPath| sort::cmp_ignore_case(a.as_wide(), b.as_wide()).is_eq();
     match now {
         Shown::Folders(l, r) if same(l, run.0) && same(r, run.1) => CompareStep::Recompute,
         Shown::Loading => CompareStep::Keep,
@@ -7329,6 +7367,35 @@ mod tests {
         assert_eq!(p.get(&a), Some(sc_core::archive::Password::new("1")));
         p.forget(&a);
         assert!(p.get(&a).is_none());
+    }
+
+    #[test]
+    fn folder_results_carry_over_while_comparing_again() {
+        let k = |s: &str| s.encode_utf16().collect::<Vec<u16>>().into_boxed_slice();
+        let old: HashMap<Box<[u16]>, CmpState> = [
+            (k("a"), CmpState::Same),
+            (k("b"), CmpState::Differs),
+            (k("c"), CmpState::Newer),
+        ]
+        .into_iter()
+        .collect();
+        let mut new: HashMap<Box<[u16]>, CmpState> = [
+            (k("a"), CmpState::Pending),
+            (k("b"), CmpState::Pending),
+            (k("c"), CmpState::OnlyHere),
+            (k("d"), CmpState::Pending),
+        ]
+        .into_iter()
+        .collect();
+        carry_states(&mut new, &old);
+        assert_eq!(new[&k("a")], CmpState::Same);
+        assert_eq!(new[&k("b")], CmpState::Differs);
+        assert_eq!(
+            new[&k("c")],
+            CmpState::OnlyHere,
+            "only folder results carry over"
+        );
+        assert_eq!(new[&k("d")], CmpState::Pending);
     }
 
     #[test]

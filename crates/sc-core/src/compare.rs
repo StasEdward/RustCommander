@@ -31,8 +31,14 @@ pub enum CmpState {
 /// The states of both panels' entries, keyed by each side's own names.
 pub type Level = (HashMap<Box<[u16]>, CmpState>, HashMap<Box<[u16]>, CmpState>);
 
-fn key(name: &[u16]) -> String {
-    String::from_utf16_lossy(name).to_uppercase()
+/// A name for case-insensitive matching, one UTF-16 unit at a time like NTFS (and the
+/// rest of the app): "ß" stays "ß", it does not become "SS".
+pub fn name_key(name: &[u16]) -> Vec<u32> {
+    name.iter().map(|&c| crate::sort::fold(c)).collect()
+}
+
+fn key(name: &[u16]) -> Vec<u32> {
+    name_key(name)
 }
 
 /// Files: newer/older/same/differs by time (with tolerance) and size.
@@ -54,14 +60,14 @@ fn file_state(mine: (u64, u64), theirs: (u64, u64)) -> CmpState {
 
 /// One level: the entries of the two folders.
 pub fn compare_level(left: &[Entry], right: &[Entry]) -> Level {
-    let index = |side: &[Entry]| -> HashMap<String, usize> {
+    let index = |side: &[Entry]| -> HashMap<Vec<u32>, usize> {
         side.iter()
             .enumerate()
             .map(|(i, e)| (key(&e.name), i))
             .collect()
     };
     let (li, ri) = (index(left), index(right));
-    let states = |mine: &[Entry], theirs: &[Entry], their_index: &HashMap<String, usize>| {
+    let states = |mine: &[Entry], theirs: &[Entry], their_index: &HashMap<Vec<u32>, usize>| {
         mine.iter()
             .map(|e| {
                 let state = match their_index.get(&key(&e.name)).map(|&i| &theirs[i]) {
@@ -131,6 +137,43 @@ pub fn diff_tree(left: &WPath, right: &WPath, cancel: &AtomicBool) -> Option<Tre
     Some(d)
 }
 
+/// Whether two folder trees hold the same files (Shift+F2 on a folder present on both
+/// sides). Stops at the first difference and computes no sizes. A folder that cannot be
+/// read, or a link inside, counts as a difference: nothing says it is the same. None when
+/// cancelled.
+pub fn dirs_same(left: &WPath, right: &WPath, cancel: &AtomicBool) -> Option<bool> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let (Ok(l), Ok(r)) = (list(left), list(right)) else {
+        return Some(false);
+    };
+    if l.len() != r.len() {
+        return Some(false);
+    }
+    let theirs: HashMap<Vec<u32>, &Item> = r.iter().map(|it| (key(&it.name), it)).collect();
+    for it in &l {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let Some(o) = theirs.get(&key(&it.name)) else {
+            return Some(false);
+        };
+        if it.reparse || o.reparse {
+            return Some(false);
+        }
+        let same = match (it.dir, o.dir) {
+            (true, true) => dirs_same(&left.join(&it.name), &right.join(&o.name), cancel)?,
+            (false, false) => file_state((it.size, it.mtime), (o.size, o.mtime)) == CmpState::Same,
+            _ => false,
+        };
+        if !same {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
 /// One entry of a folder as read from disk.
 struct Item {
     name: Vec<u16>,
@@ -186,7 +229,7 @@ fn walk(left: &WPath, right: &WPath, d: &mut TreeDiff, cancel: &AtomicBool) -> O
         d.skipped.push(left.clone());
         return Some(());
     };
-    let theirs: HashMap<String, &Item> = r.iter().map(|it| (key(&it.name), it)).collect();
+    let theirs: HashMap<Vec<u32>, &Item> = r.iter().map(|it| (key(&it.name), it)).collect();
     let mut matched = std::collections::HashSet::new();
     for it in &l {
         let lp = left.join(&it.name);
@@ -301,6 +344,18 @@ mod tests {
         assert_eq!(st(&r, "clash"), Some(CmpState::Differs));
         assert_eq!(st(&l, "onlydir"), Some(CmpState::OnlyHere));
         assert_eq!(st(&r, "theirs.txt"), Some(CmpState::OnlyHere));
+    }
+
+    #[test]
+    fn case_folding_matches_ntfs() {
+        // One UTF-16 unit at a time, like NTFS: "ß" does not become "SS".
+        let left = [file("Straße", 1, 1), file("Ärger.txt", 1, 1)];
+        let right = [file("STRASSE", 1, 1), file("äRGER.TXT", 1, 1)];
+        let (l, r) = compare_level(&left, &right);
+        assert_eq!(st(&l, "Straße"), Some(CmpState::OnlyHere));
+        assert_eq!(st(&r, "STRASSE"), Some(CmpState::OnlyHere));
+        assert_eq!(st(&l, "Ärger.txt"), Some(CmpState::Same));
+        assert_eq!(name_key(&w("ÄrGer")), name_key(&w("äRGER")));
     }
 
     #[test]
@@ -424,6 +479,45 @@ mod tests {
         let d = diff_tree(&t.w("L"), &t.w("R"), &AtomicBool::new(false)).unwrap();
         assert_eq!(d.skipped, vec![t.w("L\\j")]);
         assert!(d.is_same(), "{d:?}");
+    }
+
+    #[test]
+    fn dirs_same_answers_without_sizes() {
+        let t = Tmp::new("same");
+        t.file("L/a/x.txt", b"x", 10);
+        t.file("R/a/x.txt", b"x", 10);
+        t.file("L/b.txt", b"b", 10);
+        t.file("R/b.txt", b"b", 11);
+        let no = AtomicBool::new(false);
+        assert_eq!(dirs_same(&t.w("L"), &t.w("R"), &no), Some(true));
+        t.file("R/a/y.txt", b"y", 10);
+        assert_eq!(dirs_same(&t.w("L"), &t.w("R"), &no), Some(false));
+        assert_eq!(
+            dirs_same(&t.w("L"), &t.w("R"), &AtomicBool::new(true)),
+            None
+        );
+    }
+
+    #[test]
+    fn unreadable_or_link_contents_are_not_same() {
+        let t = Tmp::new("notsame");
+        t.file("target/t.txt", b"t", 10);
+        t.dir("L");
+        t.dir("R");
+        for side in ["L", "R"] {
+            let ok = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(t.0.join(side).join("j"))
+                .arg(t.0.join("target"))
+                .output()
+                .is_ok_and(|o| o.status.success());
+            assert!(ok, "mklink /J");
+        }
+        // Both sides only hold a junction: nothing could be compared.
+        assert_eq!(
+            dirs_same(&t.w("L"), &t.w("R"), &AtomicBool::new(false)),
+            Some(false)
+        );
     }
 
     #[test]

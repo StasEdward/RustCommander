@@ -65,7 +65,10 @@ function GoRow($list, $row) { Key $list 0x24; for ($i = 0; $i -lt $row; $i++) { 
 function FindCompare($p, $ms = 8000) {
   $sw = [Diagnostics.Stopwatch]::StartNew()
   while ($sw.ElapsedMilliseconds -lt $ms) {
-    foreach ($w in [FC]::Windows([uint32]$p.Id)) { if ($w.Value -like 'RustCommander.Compare|*') { return $w } }
+    # The window opens at once and says "comparing..." until the worker is done.
+    foreach ($w in [FC]::Windows([uint32]$p.Id)) {
+      if ($w.Value -like 'RustCommander.Compare|*' -and $w.Value -notlike '*(comparing...)') { return $w }
+    }
     Start-Sleep -Milliseconds 50
   }
   $null
