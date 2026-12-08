@@ -18,9 +18,7 @@ use super::{ConflictAnswer, Kind, OverwriteMode, Target};
 use crate::mask::MaskSet;
 use crate::path::WPath;
 use crate::storage::has_seek_penalty;
-use moves::{
-    E_NOT_SAME_DEVICE, E_SAME_FILE, Method, is_folder_link, link_points_to, same_file, scan_move,
-};
+use moves::{E_NOT_SAME_DEVICE, Method, is_folder_link, link_points_to, same_file, scan_move};
 #[cfg(test)]
 use moves::{file_id, same_volume};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -46,6 +44,12 @@ const E_ACCESSDENIED: i32 = 0x8007_0005u32 as i32;
 const E_PATH_NOT_FOUND: i32 = 0x8007_0003u32 as i32;
 const E_FILE_EXISTS: i32 = 0x8007_0050u32 as i32;
 const E_ALREADY_EXISTS: i32 = 0x8007_00B7u32 as i32;
+/// Reported (in `Summary::failed`) for an item whose target is its own source: a move
+/// onto itself through another path (a subst drive, a junction, an admin share), or a
+/// file link put onto the file it points to. Refused, so nothing is deleted or replaced
+/// as if it were a copy. A customer HRESULT (bit 29), so no system error has this code;
+/// the UI shows its own text for it.
+pub const E_SAME_FILE: i32 = 0xA000_0001u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_DIRECTORY_NOT_SUPPORTED)`: a file cannot replace a folder.
 const E_IS_FOLDER: i32 = 0x8007_0150u32 as i32;
 

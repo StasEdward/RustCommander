@@ -22,8 +22,8 @@ use crate::dialog::{self, BUTTON, DialogColors, EDIT, STATIC, TemplateItem, set_
 use crate::theme::{Theme, rgb};
 use crate::util::{format_filetime, scale};
 use sc_core::copy::{
-    ConflictAnswer, ConflictInfo, ErrorAnswer, ErrorInfo, JobEvent, JobHandle, JobState, Kind,
-    Progress, Summary,
+    ConflictAnswer, ConflictInfo, E_SAME_FILE, ErrorAnswer, ErrorInfo, JobEvent, JobHandle,
+    JobState, Kind, Progress, Summary,
 };
 use sc_core::format::group_thousands;
 use sc_core::path::WPath;
@@ -386,6 +386,10 @@ pub(crate) fn error_answer(id: i32, windows_copy: bool) -> Option<ErrorAnswer> {
 }
 
 fn hr_message(hr: i32) -> String {
+    if hr == E_SAME_FILE {
+        // The engine's own code: the system has no text for it.
+        return "Source and target are the same file".to_string();
+    }
     let m = windows::core::Error::from_hresult(HRESULT(hr)).message();
     let m = m.trim_end();
     if m.is_empty() {
@@ -1613,6 +1617,16 @@ mod tests {
             summary_text(Kind::Copy, &one, &|_| String::new()),
             "Cancelled. Copied 1 file."
         );
+    }
+
+    #[test]
+    fn same_file_has_its_own_text() {
+        assert_eq!(
+            hr_message(E_SAME_FILE),
+            "Source and target are the same file"
+        );
+        let exists = hr_message(0x8007_0050u32 as i32);
+        assert!(!exists.is_empty() && exists != hr_message(E_SAME_FILE));
     }
 
     #[test]

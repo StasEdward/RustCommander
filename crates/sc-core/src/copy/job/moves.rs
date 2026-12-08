@@ -14,7 +14,7 @@
 
 use super::{
     ATTR_DIRECTORY, ATTR_READONLY, BLOCKING_ATTRS, Choice, ConflictInfo, E_ACCESSDENIED,
-    E_ALREADY_EXISTS, E_FILE_EXISTS, E_IS_FOLDER, Fail, Job, JobSpec, Lane, Outcome,
+    E_ALREADY_EXISTS, E_FILE_EXISTS, E_IS_FOLDER, E_SAME_FILE, Fail, Job, JobSpec, Lane, Outcome,
     SETTABLE_ATTRS, copy_fail, lock, set_attrs, stat,
 };
 use crate::copy::Kind;
@@ -36,10 +36,6 @@ use windows::core::PCWSTR;
 
 /// `HRESULT_FROM_WIN32(ERROR_NOT_SAME_DEVICE)`: a rename cannot cross volumes.
 pub(super) const E_NOT_SAME_DEVICE: i32 = 0x8007_0011u32 as i32;
-/// `HRESULT_FROM_WIN32(ERROR_FILE_EXISTS)`, reported for a move whose existing target is
-/// its own source (seen through a subst drive, say): refused, so the source is never
-/// deleted as if it were a copy.
-pub(super) const E_SAME_FILE: i32 = 0x8007_0050u32 as i32;
 const ATTR_REPARSE_POINT: u32 = 0x400;
 const BACKSLASH: u16 = b'\\' as u16;
 
