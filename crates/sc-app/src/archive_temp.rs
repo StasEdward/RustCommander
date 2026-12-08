@@ -201,14 +201,7 @@ fn extract_now_in(
         return Err(E_DISK_FULL);
     }
     let dst = dir_w.join(&entry.entry.name);
-    extract_entry(
-        archive,
-        &index,
-        inner,
-        &dst,
-        ctl,
-        &Counters::default(),
-    )?;
+    extract_entry(archive, &index, inner, &dst, ctl, &Counters::default())?;
     area.remember(key, PathBuf::from(dst.to_string_lossy()));
     Ok(dst)
 }

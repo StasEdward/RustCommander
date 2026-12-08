@@ -2,6 +2,8 @@
 #![windows_subsystem = "windows"]
 
 #[cfg(windows)]
+mod archive_temp;
+#[cfg(windows)]
 mod cmdbar;
 #[cfg(windows)]
 mod copy_dialog;
@@ -17,8 +19,6 @@ mod drivebar;
 mod icons;
 #[cfg(windows)]
 mod inline_edit;
-#[cfg(windows)]
-mod archive_temp;
 #[cfg(windows)]
 mod listview;
 #[cfg(windows)]
