@@ -8,7 +8,8 @@ Every decision below is the builder's call, modelled on Total Commander.
 - Compares the folders shown in the two panels (disk folders only; refused inside archives
   and when both show the same folder). Shift+F2 again turns it off.
 - Names match case-insensitively. For each entry of each panel:
-  - **only here** (no entry with that name on the other side, or a file there and a folder here);
+  - **only here** (no entry with that name on the other side); a file against a folder of
+    the same name **differs**;
   - files on both sides: times within 2 s (FAT precision) → **same** if sizes match, else
     **differs**; otherwise **newer** / **older**;
   - folders on both sides: compared recursively on a worker thread → **same** or **differs**
