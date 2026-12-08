@@ -1,10 +1,12 @@
 //! Scan: expands the selected sources into a flat copy plan.
 
 use super::Target;
+use crate::archive::{ArchiveIndex, LinkKind};
 use crate::entry::{ATTR_DIRECTORY, ATTR_REPARSE_POINT};
 use crate::listing::enumerate;
 use crate::mask::MaskSet;
 use crate::path::WPath;
+use std::collections::HashMap;
 use std::os::windows::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -149,6 +151,84 @@ pub fn scan(sources: &[WPath], target: &Target, mask: &MaskSet, cancel: &AtomicB
 
 /// Sets `has_files` up the tree and, unless everything is copied, drops folders with no
 /// planned file below them.
+/// The plan for extracting `items` (display paths `archive\inner`) from an archive: same
+/// shape and rules as [`scan`] (mask on files only, empty folders kept only with a
+/// match-all mask), built from the archive's index. Symbolic links inside the archive go
+/// to `links_skipped`; an item the index does not have goes to `unreadable`.
+pub fn plan_from_archive(
+    index: &ArchiveIndex,
+    archive: &WPath,
+    items: &[WPath],
+    target: &Target,
+    mask: &MaskSet,
+) -> Plan {
+    const E_NOT_FOUND: i32 = 0x8007_0002_u32 as i32;
+    let mut plan = Plan::default();
+    let mut parents: Vec<Option<usize>> = Vec::new();
+    let prefix = archive.as_wide().len() + 1;
+    for item in items {
+        let wide = item.as_wide();
+        let inner = wide.get(prefix..).unwrap_or_default();
+        let subtree = index.subtree(inner);
+        if subtree.is_empty() {
+            plan.unreadable.push((item.clone(), E_NOT_FOUND));
+            continue;
+        }
+        let top_target = match target {
+            Target::Into(dir) => dir.join(&leaf_name(item)),
+            Target::As(p) => p.clone(),
+        };
+        // Inner path → index in plan.dirs, for the files' parents.
+        let mut dir_of: HashMap<Vec<u16>, usize> = HashMap::new();
+        for (path, e) in subtree {
+            let rel = &path[inner.len()..];
+            let rel = rel.strip_prefix(&[u16::from(b'\\')][..]).unwrap_or(rel);
+            let dst = if rel.is_empty() {
+                top_target.clone()
+            } else {
+                rel.split(|&c| c == u16::from(b'\\'))
+                    .fold(top_target.clone(), |p, c| p.join(c))
+            };
+            let mut src = archive.as_wide().to_vec();
+            src.push(u16::from(b'\\'));
+            src.extend_from_slice(&path);
+            let Some(src) = WPath::parse_wide(&src) else {
+                continue;
+            };
+            let parent = path
+                .iter()
+                .rposition(|&c| c == u16::from(b'\\'))
+                .and_then(|i| dir_of.get(&path[..i]).copied());
+            if e.entry.is_dir() {
+                dir_of.insert(path.clone(), plan.dirs.len());
+                parents.push(parent);
+                plan.dirs.push(PlanDir {
+                    source: src,
+                    target: dst,
+                    attrs: e.entry.attrs,
+                    mtime: e.entry.mtime,
+                    has_files: false,
+                });
+            } else if matches!(e.link, Some(LinkKind::Symlink(_))) {
+                plan.links_skipped.push(src);
+            } else if mask.matches(&e.entry.name) {
+                plan.bytes += e.entry.size;
+                plan.files.push(PlanFile {
+                    source: src,
+                    target: dst,
+                    size: e.entry.size,
+                    mtime: e.entry.mtime,
+                    attrs: e.entry.attrs,
+                    is_link: false,
+                    dir_index: parent,
+                });
+            }
+        }
+    }
+    finish(&mut plan, &parents, mask.is_match_all());
+    plan
+}
+
 fn finish(plan: &mut Plan, parents: &[Option<usize>], keep_empty: bool) {
     for f in &plan.files {
         let mut cur = f.dir_index;

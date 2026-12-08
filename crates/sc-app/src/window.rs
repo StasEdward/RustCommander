@@ -3396,6 +3396,7 @@ impl MainWindow {
         let spec = JobSpec {
             kind: if is_move { Kind::Move } else { Kind::Copy },
             sources,
+            source_archive: None,
             target,
             mask: MaskSet::parse(&choice.mask),
             mode: choice.mode,

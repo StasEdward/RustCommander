@@ -29,6 +29,8 @@ pub const E_NOT_ARCHIVE: i32 = 0xA000_0010_u32 as i32;
 pub const E_UNSUPPORTED: i32 = 0xA000_0011_u32 as i32;
 pub const E_ENCRYPTED: i32 = 0xA000_0012_u32 as i32;
 pub const E_DAMAGED: i32 = 0xA000_0013_u32 as i32;
+/// Something would write into an archive (move out of it, copy into it, rename, delete).
+pub const E_READ_ONLY: i32 = 0xA000_0015_u32 as i32;
 
 /// User-facing text for an archive error code; None for other codes.
 pub fn error_text(hr: i32) -> Option<&'static str> {
@@ -37,6 +39,8 @@ pub fn error_text(hr: i32) -> Option<&'static str> {
         E_UNSUPPORTED => "The archive uses a compression method that is not supported",
         E_ENCRYPTED => "Encrypted archives are not supported yet",
         E_DAMAGED => "The archive is damaged",
+        E_READ_ONLY => "Archives are read-only",
+        extract::E_LINK_NOT_COPIED => "Symbolic link inside the archive, not copied",
         _ => return None,
     })
 }
