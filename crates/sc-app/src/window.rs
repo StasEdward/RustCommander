@@ -2227,7 +2227,9 @@ impl MainWindow {
         let wrong = hresult != E_PASSWORD_REQUIRED;
         match dialog::password(self.hwnd(), &self.dark, self.dialog_colors(), &name, wrong) {
             Some(password) => {
-                self.passwords.borrow_mut().set(loc.archive.clone(), password);
+                self.passwords
+                    .borrow_mut()
+                    .set(loc.archive.clone(), password);
                 self.navigate(idx, pending.path, pending.opts);
             }
             None => {
@@ -6271,8 +6273,14 @@ mod tests {
         let part = |n: u8| WPath::parse(&format!(r"C:\x\s.part{n}.rar")).unwrap();
         let mut p = Passwords::default();
         p.set(part(2), sc_core::archive::Password::new("pw"));
-        assert!(p.get(&part(1)).is_some(), "the same set, entered from another volume");
-        assert!(p.prune(&[part(3)]).is_empty(), "a tab on another volume still shows it");
+        assert!(
+            p.get(&part(1)).is_some(),
+            "the same set, entered from another volume"
+        );
+        assert!(
+            p.prune(&[part(3)]).is_empty(),
+            "a tab on another volume still shows it"
+        );
         p.forget(&part(1));
         assert!(p.get(&part(2)).is_none());
     }

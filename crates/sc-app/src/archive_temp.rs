@@ -439,7 +439,11 @@ mod tests {
             .join("rar");
         let set = r.0.join("set");
         std::fs::create_dir_all(&set).unwrap();
-        for n in ["multivol.part1.rar", "multivol.part2.rar", "multivol.part3.rar"] {
+        for n in [
+            "multivol.part1.rar",
+            "multivol.part2.rar",
+            "multivol.part3.rar",
+        ] {
             std::fs::copy(data.join(n), set.join(n)).unwrap();
         }
         let area = TempArea::new(r.0.join("area"), 4242);

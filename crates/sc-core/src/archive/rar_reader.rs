@@ -585,7 +585,10 @@ mod tests {
             missing_start,
         };
         let damage = rars::Error::TooShort;
-        assert_eq!(map_err_for(&damage, &set(true, true), false), E_VOLUME_MISSING);
+        assert_eq!(
+            map_err_for(&damage, &set(true, true), false),
+            E_VOLUME_MISSING
+        );
         assert_eq!(map_err_for(&damage, &set(false, true), false), E_DAMAGED);
         assert_eq!(map_err_for(&damage, &set(true, false), false), E_DAMAGED);
     }

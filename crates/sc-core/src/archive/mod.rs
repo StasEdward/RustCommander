@@ -191,7 +191,11 @@ pub fn detect_by_content(path: &WPath) -> Option<Format> {
 /// first volume of its set (`x.part3.rar` -> `x.part1.rar`, `x.r01` -> `x.rar`), so every
 /// volume of a set shares them; any other archive is itself.
 pub fn set_key(archive: &WPath) -> WPath {
-    let name = archive.as_wide().rsplit(|&c| c == u16::from(b'\\')).next().unwrap_or(&[]);
+    let name = archive
+        .as_wide()
+        .rsplit(|&c| c == u16::from(b'\\'))
+        .next()
+        .unwrap_or(&[]);
     if detect_by_name(name) != Some(Format::Rar) {
         return archive.clone();
     }

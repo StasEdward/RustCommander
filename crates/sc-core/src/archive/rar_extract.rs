@@ -703,6 +703,84 @@ mod tests {
     }
 
     #[test]
+    fn esc_during_long_unwanted_solid_data_stops_the_pass() {
+        let t = TempDir::new("rx-esc-solid");
+        let p = solid_big_then_small(&t);
+        let set = Arc::new(
+            crate::archive::rar_reader::open_listed(&wpath(&p), None, &AtomicBool::new(false))
+                .unwrap()
+                .0,
+        );
+        let ctl = Control::default();
+        let started = std::time::Instant::now();
+        let mut called = false;
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                ctl.cancel(); // Esc while the 8 MiB nobody wants is being decoded
+            });
+            let r = rar_pass(
+                &set,
+                true,
+                &|k| (k == 1).then_some(0),
+                &|| ctl.is_cancelled(),
+                &|| false,
+                None,
+                &mut |_, _| {
+                    called = true;
+                    Ok(true)
+                },
+            );
+            assert_eq!(r, Ok(()));
+        });
+        assert!(!called, "the wanted file is not reached after Esc");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn esc_during_a_wanted_file_leaves_no_file() {
+        let t = TempDir::new("rx-esc-member");
+        let p = solid_big_then_small(&t);
+        let ix = index(&p, None);
+        let set = Arc::new(
+            crate::archive::rar_reader::open_listed(&wpath(&p), None, &AtomicBool::new(false))
+                .unwrap()
+                .0,
+        );
+        let entry = ix.get(&w("big.txt")).unwrap();
+        let ctl = Control::default();
+        let dst = t.file("big.out");
+        let mut result = Ok(());
+        let started = std::time::Instant::now();
+        rar_pass(
+            &set,
+            true,
+            &|k| (k == 0).then_some(0),
+            &|| ctl.is_cancelled(),
+            &|| false,
+            None,
+            &mut |_, r| {
+                let mut first = [0u8; 4096];
+                r.read_exact(&mut first).unwrap();
+                ctl.cancel(); // Esc while the wanted file is being written
+                result = crate::archive::extract::write_entry(
+                    r,
+                    entry,
+                    &wpath(&p),
+                    &wpath(&dst),
+                    &ctl,
+                    &Counters::default(),
+                );
+                Ok(false)
+            },
+        )
+        .unwrap();
+        assert_eq!(result, Err(E_ABORTED));
+        assert!(!dst.exists(), "the partial file is removed");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
     fn zeroed_check_value_is_no_check() {
         // WinRAR 5.21 and older wrote an all-zero check value: only the checksum can tell,
         // and a wrong password must not read as plain damage.
