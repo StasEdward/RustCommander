@@ -30,6 +30,9 @@ pub enum OverwriteMode {
     SkipAll,
     OverwriteOlder,
     RenameAll,
+    /// Synchronization: overwrite only a target older than the source by more than 2 s
+    /// (`compare::TIME_TOLERANCE`), with the times read just before copying.
+    OverwriteOlderSync,
 }
 
 /// Where the items go.

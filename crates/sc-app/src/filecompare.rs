@@ -144,6 +144,16 @@ fn hex_line(bytes: &[u8], row: usize) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
+/// The row of the first difference, without reading the files again (`first_diff` is the
+/// first differing byte, already found).
+fn first_row(mode: Mode, rows: &[Row], first_diff: Option<usize>) -> Option<usize> {
+    match mode {
+        Mode::Text if rows.first().is_some_and(|r| !r.is_same()) => Some(0),
+        Mode::Text => filediff::next_block(rows, 0, true),
+        Mode::Hex => first_diff.map(|off| off / HEX_BYTES),
+    }
+}
+
 fn load_side(path: &WPath) -> Result<Side, String> {
     let (data, file_size, snapshot) = viewer::load(path)?;
     let (encoding, start) = viewer::detect_encoding(data.bytes());
@@ -337,8 +347,8 @@ pub fn open(
         }
     }
     if let Some(c) = state(hwnd) {
-        // Start at the first difference.
-        if let Some(row) = c.next_diff(true) {
+        // Start at the first difference (already known: the files are not read again).
+        if let Some(row) = first_row(c.mode.get(), &c.rows, c.first_diff) {
             c.current.set(Some(row));
             scroll_to(c, hwnd, row.saturating_sub(CONTEXT));
         }
@@ -817,6 +827,25 @@ mod tests {
             summary(false, Some(0), Some(2)),
             "same text, bytes differ (line ends or encoding)"
         );
+    }
+
+    #[test]
+    fn first_rows() {
+        let rows = [
+            Row::Same(0, 0),
+            Row::Same(1, 1),
+            Row::Changed(2, 2),
+            Row::Same(3, 3),
+        ];
+        assert_eq!(first_row(Mode::Text, &rows, Some(9)), Some(2));
+        assert_eq!(first_row(Mode::Text, &[Row::Removed(0)], Some(0)), Some(0));
+        assert_eq!(first_row(Mode::Text, &rows[..2], None), None);
+        assert_eq!(
+            first_row(Mode::Hex, &[], Some(0x45)),
+            Some(4),
+            "from the known offset"
+        );
+        assert_eq!(first_row(Mode::Hex, &[], None), None);
     }
 
     #[test]

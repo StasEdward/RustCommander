@@ -1782,8 +1782,10 @@ impl<'a> Job<'a> {
             return c;
         }
         // Selected folder links are never handed over: some other unfinished item must be.
+        // Mirror items go to different folders; Windows copy takes one target folder.
         let windows_copy_allowed = may_hand_over
             && self.archive.is_none()
+            && !matches!(self.spec.target, Target::Mirror { .. })
             && needs_admin
             && self.spec.mask.is_match_all()
             && (0..self.spec.sources.len()).any(|k| {
@@ -2194,6 +2196,60 @@ mod tests {
             mask: MaskSet::parse("*.*"),
             mode,
         }
+    }
+
+    #[test]
+    fn sync_mode_skips_a_target_saved_after_the_comparison() {
+        let t = Tmp::new("mirror_newer");
+        t.file(r"L\a.txt", b"listed as newer");
+        t.file(r"R\a.txt", b"edited since");
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(t.path(r"L\a.txt"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let mut s = spec(
+            vec![t.w(r"L\a.txt")],
+            t.w("R"),
+            OverwriteMode::OverwriteOlderSync,
+        );
+        s.target = Target::Mirror {
+            from: t.w("L"),
+            to: t.w("R"),
+        };
+        let out = run(s, no_questions);
+        assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        assert_eq!(std::fs::read(t.path(r"R\a.txt")).unwrap(), b"edited since");
+        assert_eq!(out.summary.skipped, vec![t.w(r"L\a.txt")]);
+    }
+
+    #[test]
+    fn mirror_never_offers_windows_copy() {
+        let t = Tmp::new("mirror_wincopy");
+        t.file(r"L\sub\a.txt", b"a");
+        let dst = t.dir(r"R\sub");
+        let Some(_deny) = DenyCreate::new(&dst) else {
+            eprintln!("skipped: icacls could not set a deny entry here");
+            return;
+        };
+        let mut s = spec(
+            vec![t.w(r"L\sub\a.txt")],
+            t.w("R"),
+            OverwriteMode::OverwriteOlderSync,
+        );
+        s.target = Target::Mirror {
+            from: t.w("L"),
+            to: t.w("R"),
+        };
+        let out = run(s, |h, ev| {
+            if let JobEvent::Error(_) = ev {
+                h.answer_error(ErrorAnswer::Skip);
+            }
+        });
+        assert_eq!(out.errors.len(), 1, "{:?}", out.errors);
+        assert!(!out.errors[0].windows_copy_allowed, "{:?}", out.errors[0]);
     }
 
     #[test]

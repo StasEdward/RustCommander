@@ -2286,19 +2286,34 @@ impl MainWindow {
     /// The two folders a compare or synchronization works on: both panels on disk folders
     /// (not archives, search results or a loading tab) and not the same folder.
     fn compare_paths(&self) -> std::result::Result<(WPath, WPath), String> {
-        let side = |i: usize| {
-            let st = self.panels[i].st();
-            let ok = st.archive.is_none() && st.feed.is_none() && st.pending.is_none();
-            st.model.path().filter(|_| ok).cloned()
-        };
-        let refuse = || "Compare works with two different folders on disk".to_string();
-        let (Some(l), Some(r)) = (side(0), side(1)) else {
-            return Err(refuse());
-        };
-        if l.to_string().eq_ignore_ascii_case(&r.to_string()) {
-            return Err(refuse());
+        match self.shown_folders() {
+            Shown::Folders(l, r) => Ok((l, r)),
+            Shown::Loading => Err("Wait until both panels have loaded".to_string()),
+            Shown::Refused => {
+                Err("Compare works with two folders on disk, neither inside the other".to_string())
+            }
         }
-        Ok((l, r))
+    }
+
+    fn shown_folders(&self) -> Shown {
+        let mut paths = Vec::new();
+        for panel in &self.panels {
+            let st = panel.st();
+            if st.pending.is_some() {
+                return Shown::Loading;
+            }
+            match st.model.path() {
+                Some(p) if st.archive.is_none() && st.feed.is_none() => paths.push(p.clone()),
+                _ => return Shown::Refused,
+            }
+        }
+        let r = paths.pop().unwrap_or_else(|| unreachable!());
+        let l = paths.pop().unwrap_or_else(|| unreachable!());
+        if folders_ok(&l, &r) {
+            Shown::Folders(l, r)
+        } else {
+            Shown::Refused
+        }
     }
 
     fn new_compare_run(&self, left: WPath, right: WPath) -> CompareRun {
@@ -2345,21 +2360,20 @@ impl MainWindow {
 
     /// Compares (again) the folders shown now; off when a panel shows another folder.
     fn recompare(&self) {
-        let Ok((left, right)) = self.compare_paths() else {
-            self.compare_off();
-            return;
+        let shown = self.shown_folders();
+        let step = match self.compare.borrow().as_ref() {
+            Some(run) => compare_step((&run.left, &run.right), &shown),
+            None => return,
         };
-        let same_folders = self.compare.borrow().as_ref().is_some_and(|run| {
-            run.left.to_string().eq_ignore_ascii_case(&left.to_string())
-                && run
-                    .right
-                    .to_string()
-                    .eq_ignore_ascii_case(&right.to_string())
-        });
-        if !same_folders {
-            self.compare_off();
-            return;
-        }
+        let (left, right) = match (step, shown) {
+            (CompareStep::Recompute, Shown::Folders(l, r)) => (l, r),
+            // A panel is refreshing (after a copy both are): its Done compares again.
+            (CompareStep::Keep, _) => return,
+            _ => {
+                self.compare_off();
+                return;
+            }
+        };
         if let Some(old) = self.compare.borrow_mut().take() {
             old.cancel.store(true, Ordering::Relaxed);
         }
@@ -2527,12 +2541,14 @@ impl MainWindow {
         }
         let text = wide(&sync_question(&run.left, &run.right, &d));
         // SAFETY: valid HWND and NUL-terminated strings; no borrow is held.
+        // No is the default: the question comes when the comparison ends, and an Enter
+        // meant for the panel must not start copying.
         let answer = unsafe {
             MessageBoxW(
                 Some(self.hwnd()),
                 PCWSTR(text.as_ptr()),
                 APP_TITLE,
-                MB_YESNO | MB_ICONQUESTION,
+                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
             )
         };
         if answer != IDYES {
@@ -2557,7 +2573,9 @@ impl MainWindow {
                     to: to.clone(),
                 },
                 mask: MaskSet::parse("*.*"),
-                mode: OverwriteMode::OverwriteAll,
+                // Times are checked again at copy time: a file saved on the target since
+                // the comparison is skipped, not replaced.
+                mode: OverwriteMode::OverwriteOlderSync,
             };
             self.start_copy_job(idx, from.clone(), spec, false);
         }
@@ -6705,6 +6723,39 @@ fn footer_text(st: &TabState, theme: &Theme) -> (String, COLORREF) {
     }
 }
 
+/// What the panels show for a folder compare.
+#[derive(Debug)]
+enum Shown {
+    Folders(WPath, WPath),
+    /// A panel is (re)loading: nothing to compare yet.
+    Loading,
+    /// Not two disk folders.
+    Refused,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CompareStep {
+    Recompute,
+    Keep,
+    Off,
+}
+
+/// What a running compare of `run` does when the panels show `now`.
+fn compare_step(run: (&WPath, &WPath), now: &Shown) -> CompareStep {
+    let same = |a: &WPath, b: &WPath| a.to_string().eq_ignore_ascii_case(&b.to_string());
+    match now {
+        Shown::Folders(l, r) if same(l, run.0) && same(r, run.1) => CompareStep::Recompute,
+        Shown::Loading => CompareStep::Keep,
+        _ => CompareStep::Off,
+    }
+}
+
+/// Two folders can be compared or synchronized: not the same, neither inside the other.
+fn folders_ok(left: &WPath, right: &WPath) -> bool {
+    use sc_core::copy::names::is_inside;
+    !is_inside(left, right) && !is_inside(right, left)
+}
+
 /// Text color of an entry in folder compare; None keeps the normal color.
 fn cmp_color(state: Option<CmpState>, pal: &crate::theme::Palette) -> Option<COLORREF> {
     match state? {
@@ -7278,6 +7329,38 @@ mod tests {
         assert_eq!(p.get(&a), Some(sc_core::archive::Password::new("1")));
         p.forget(&a);
         assert!(p.get(&a).is_none());
+    }
+
+    #[test]
+    fn compare_steps() {
+        let a = WPath::parse(r"C:\a").unwrap();
+        let b = WPath::parse(r"D:\b").unwrap();
+        let other = WPath::parse(r"D:\other").unwrap();
+        let run = (&a, &b);
+        assert_eq!(
+            compare_step(run, &Shown::Folders(a.clone(), b.clone())),
+            CompareStep::Recompute
+        );
+        assert_eq!(
+            compare_step(run, &Shown::Loading),
+            CompareStep::Keep,
+            "a refresh"
+        );
+        assert_eq!(
+            compare_step(run, &Shown::Folders(a.clone(), other)),
+            CompareStep::Off
+        );
+        assert_eq!(compare_step(run, &Shown::Refused), CompareStep::Off);
+    }
+
+    #[test]
+    fn nested_folders_are_refused() {
+        let p = |s: &str| WPath::parse(s).unwrap();
+        assert!(folders_ok(&p(r"C:\a"), &p(r"D:\a")));
+        assert!(folders_ok(&p(r"C:\a"), &p(r"C:\ab")));
+        assert!(!folders_ok(&p(r"C:\a"), &p(r"C:\A")));
+        assert!(!folders_ok(&p(r"C:\a"), &p(r"C:\a\b")));
+        assert!(!folders_ok(&p(r"C:\a\b"), &p(r"C:\a")));
     }
 
     #[test]
