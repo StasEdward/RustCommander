@@ -124,3 +124,15 @@ Same dev PC. Release build of the committed `crates/sc-core/examples/archive_ben
 - A zip lists from its central directory, so the time grows with the entry count, not the data size.
 - A tar.gz has no directory: listing has to decompress the whole stream (about 450 MB/s here, single-threaded gzip). The listing runs on a worker thread (leaving the archive before it is ready cancels the read), and the index is cached (8 archives, checked against size and modified time), so going back into the same archive is instant.
 - Release exe: 1,150,464 bytes before (commit 9976e16), 1,911,808 bytes after (+761,344 bytes, +66%). The growth is the decompressors (deflate, deflate64, bzip2, LZMA/XZ, 7z), all pure Rust; the exe still needs no DLLs beyond Windows.
+
+## RAR archives (2026-12-08)
+Same dev PC. Release build of `crates/sc-core/examples/archive_bench.rs` (median of 3), which now also writes RAR archives with `rars` (a dev-dependency only) and times `build_index` and one extraction.
+
+| what | median |
+|---|---|
+| index of a RAR5 with 10,000 small files in 100 folders (stored, 0.6 MB) | 73 ms |
+| extract one 128 MiB member of a compressed RAR5 (73 MB archive) | 316 ms (about 405 MiB/s) |
+
+- Listing a RAR reads headers only; 10,000 entries take about twice the zip time.
+- The archives were written by `rars`, not by WinRAR (none on this PC); its compression differs from WinRAR's, so the extraction speed is indicative only. No comparison with 7-Zip: none is installed.
+- Release exe: 1,947,136 bytes before (the rename, commit 38bdedb), 3,517,440 bytes after (+1,570,304 bytes, +81%). The growth is the RAR decoder family (RAR 1.3 to 7 codecs, filters, PPMd), AES/SHA/HMAC for encrypted archives and BLAKE2sp. Still one file with no DLLs.

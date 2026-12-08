@@ -21,6 +21,8 @@ rars = { version = "0.13.3", default-features = false, features = ["encryption"]
 zeroize = "1"
 
 [dev-dependencies]
+# Writing RAR only for tests and the archive_bench example (not in the exe).
+rars = { version = "0.13.3", default-features = false, features = ["encryption", "write"] }
 lzma-rust2 = { version = "0.25", features = ["encoder"] }
 sevenz-rust2 = { version = "=0.25", default-features = false, features = ["compress"] }
 

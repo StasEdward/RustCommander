@@ -32,8 +32,14 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
   Ctrl+PgDn opens any file whose content is one of these formats. Inside, Enter runs a file,
   F3 views it and F4 edits it (from a private temp copy that is removed at exit, so edits are
   not saved back), and F5 extracts to the other panel with the copy engine (progress, pause,
-  conflicts). Writing commands (F6, F7, F8, rename, attributes) are refused. RAR and
-  password-protected archives are not supported yet.
+  conflicts). Writing commands (F6, F7, F8, rename, attributes) are refused.
+- **RAR archives** (RAR 1.3 to RAR 7, solid or not) open the same way, read-only, with the
+  pure Rust `rars` decoder. Enter on any volume of a set (`x.part2.rar`, `x.r00`) opens the
+  whole set; a file split across volumes shows once with its full size, and when a volume is
+  missing the rest still works. Password-protected RAR archives ask for the password (names
+  encrypted: when you enter; only files encrypted: on Enter/F3/F4/F5); it is kept in memory
+  while a tab shows the archive and never saved. Ctrl+PgDn opens a RAR self-extractor
+  (`.exe`). Passwords for zip and 7z are not supported yet.
 - **Other file operations through the Windows shell** (`IFileOperation`): rename, delete to
   the Recycle Bin, new folder. Rename happens in place (Shift+F6, or click the name of the
   file under the cursor once more): Enter or clicking elsewhere applies it, Esc cancels.
@@ -196,13 +202,13 @@ Done:
 - Quick filter and folder sizes.
 - Command line, menu bar, drive bar, button bar.
 - Dark theme.
-- Browsing zip, 7z and tar archives (read-only).
+- Browsing zip, 7z, tar and RAR archives (read-only), RAR volume sets and passwords.
 
 Planned or not done yet:
 - NTFS MFT/USN-based instant search index.
 - Configurable fonts, colors and hotkeys.
 - Sorting by computed folder size.
-- Saving edits back into zip archives; RAR archives.
+- Saving edits back into zip archives; passwords for zip and 7z.
 - FTP, multi-rename, file compare, checksums.
 
 ## License
