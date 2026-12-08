@@ -13,6 +13,8 @@
 //! `try_borrow` and fall back to harmless defaults instead of panicking.
 
 use crate::cmdbar::{self, BUTTONS, BarAction};
+use crate::copy_dialog;
+use crate::copy_window;
 use crate::darkmode::{self, DarkMode, TitleBarStatus, UndocStatus};
 use crate::dialog::{self, DialogColors};
 use crate::drivebar::{self, Drive, DriveInfo, DriveSlot, IconCache, InfoButton};
@@ -26,6 +28,10 @@ use crate::theme::Theme;
 use crate::util::{app_icons, copy_str, copy_text, format_filetime, hiword, loword, scale, wide};
 use crate::viewer;
 use sc_core::command::{self, Command};
+use sc_core::copy::{
+    self as copy, JobEvent, JobQueue, JobSpec, JobState, Kind, OverwriteMode, Summary, Target,
+    names,
+};
 use sc_core::dirsize::{SizeEvent, SizeRequest, spawn_sizes};
 use sc_core::entry::Entry;
 use sc_core::format::{attr_string, group_thousands, short_size};
@@ -34,7 +40,9 @@ use sc_core::mask::MaskSet;
 use sc_core::panel::{PanelModel, Row};
 use sc_core::path::WPath;
 use sc_core::portable::{self, LocationKind, SettingsLocation};
-use sc_core::settings::{PanelSession, Settings, TabSession, ThemeMode, WindowPlacement};
+use sc_core::settings::{
+    PanelSession, Settings, TabSession, ThemeMode, WindowPlacement, push_copy_history,
+};
 use sc_core::sort::{SortKey, SortSpec, starts_with_ignore_case};
 use sc_core::watcher::{self, Watcher};
 use sc_shell::ComApartment;
@@ -60,10 +68,10 @@ use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Controls::{
     CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_NOTIFYITEMDRAW, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES,
-    ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVIF_IMAGE,
-    LVIF_TEXT, LVITEMW, LVN_COLUMNCLICK, LVN_GETDISPINFOW, LVN_ODFINDITEMW, NM_CUSTOMDRAW,
-    NM_DBLCLK, NM_SETFOCUS, NMCUSTOMDRAW, NMHDR, NMLISTVIEW, NMLVCUSTOMDRAW, NMLVDISPINFOW,
-    NMLVFINDITEMW, TCN_SELCHANGE, WM_MOUSELEAVE,
+    ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX,
+    InitCommonControlsEx, LVIF_IMAGE, LVIF_TEXT, LVITEMW, LVN_COLUMNCLICK, LVN_GETDISPINFOW,
+    LVN_ODFINDITEMW, NM_CUSTOMDRAW, NM_DBLCLK, NM_SETFOCUS, NMCUSTOMDRAW, NMHDR, NMLISTVIEW,
+    NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVFINDITEMW, TCN_SELCHANGE, WM_MOUSELEAVE,
 };
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, AreDpiAwarenessContextsEqual,
@@ -101,6 +109,8 @@ const WM_APP_DIRSIZE: u32 = WM_APP + 6;
 const WM_APP_DRIVEINFO: u32 = WM_APP + 7;
 /// The in-place rename box finished: wparam 1 = accept, 0 = cancel; lparam = the box.
 const WM_APP_INLINE_END: u32 = WM_APP + 8;
+/// Copy job events are waiting in `job_rx`.
+const WM_APP_COPY_EVENT: u32 = WM_APP + 9;
 /// List view timers (ids chosen not to clash with the control's own).
 const TIMER_LONG_PRESS: usize = 0x5C01;
 const TIMER_SLOW_CLICK: usize = 0x5C02;
@@ -409,6 +419,26 @@ struct MainWindow {
     slow_click: Cell<Option<(usize, usize)>>,
     /// The in-place rename box while it is open.
     inline_rename: RefCell<Option<InlineRename>>,
+    /// Copy/move jobs not finished yet, by job id.
+    copy_jobs: RefCell<HashMap<u64, CopyJob>>,
+    job_tx: Sender<(u64, JobEvent)>,
+    job_rx: Receiver<(u64, JobEvent)>,
+    /// F2 Queue: these jobs run one after another.
+    queue: JobQueue,
+    /// Exit is waiting for the cancelled jobs to finish.
+    exiting: Cell<bool>,
+}
+
+/// A copy/move job: its progress window and what is needed once it has finished.
+struct CopyJob {
+    hwnd: HWND,
+    kind: Kind,
+    /// Panel and folder the sources came from.
+    panel: usize,
+    base: WPath,
+    /// Target folder, and the new name of a single item ("copy under this name").
+    dest: WPath,
+    new_name: Option<Vec<u16>>,
 }
 
 #[derive(Clone, Copy)]
@@ -463,6 +493,7 @@ pub fn run() -> Result<()> {
     let (op_tx, op_rx) = channel();
     let (size_tx, size_rx) = channel();
     let (info_tx, info_rx) = channel();
+    let (job_tx, job_rx) = channel();
     let state = Box::new(MainWindow {
         hwnd: Cell::new(HWND::default()),
         settings: RefCell::new(settings),
@@ -508,6 +539,11 @@ pub fn run() -> Result<()> {
         right_press: Cell::new(None),
         slow_click: Cell::new(None),
         inline_rename: RefCell::new(None),
+        copy_jobs: RefCell::new(HashMap::new()),
+        job_tx,
+        job_rx,
+        queue: JobQueue::new(),
+        exiting: Cell::new(false),
     });
 
     // SAFETY: no preconditions; NULL module name means the exe itself.
@@ -606,7 +642,7 @@ pub fn run() -> Result<()> {
     unsafe {
         // GetMessageW returns -1 on error; treat it like WM_QUIT.
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            if search::is_dialog_message(&msg) {
+            if search::is_dialog_message(&msg) || copy_window::is_dialog_message(&msg) {
                 continue;
             }
             let _ = TranslateMessage(&msg);
@@ -623,7 +659,11 @@ pub fn run() -> Result<()> {
 fn init_common_controls() {
     let icc = INITCOMMONCONTROLSEX {
         dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-        dwICC: ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_BAR_CLASSES,
+        dwICC: ICC_STANDARD_CLASSES
+            | ICC_LISTVIEW_CLASSES
+            | ICC_TAB_CLASSES
+            | ICC_BAR_CLASSES
+            | ICC_PROGRESS_CLASS,
     };
     // SAFETY: icc is a valid, fully initialized struct.
     unsafe {
@@ -1133,6 +1173,13 @@ impl MainWindow {
                 }
                 LRESULT(0)
             }
+            WM_APP_COPY_EVENT => {
+                let events: Vec<(u64, JobEvent)> = self.job_rx.try_iter().collect();
+                for (id, ev) in events {
+                    self.on_copy_event(id, ev);
+                }
+                LRESULT(0)
+            }
             WM_APP_DIRCHANGED => {
                 self.on_dir_changed(wparam.0, lparam.0 as u64);
                 LRESULT(0)
@@ -1273,6 +1320,9 @@ impl MainWindow {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_CLOSE => {
+                if !self.stop_copy_jobs() {
+                    return LRESULT(0);
+                }
                 self.save_settings();
                 // SAFETY: plain forwarding (destroys the window).
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -1369,6 +1419,7 @@ impl MainWindow {
                 }
             }
             search::apply_theme(&theme, &self.dark);
+            copy_window::apply_theme(&theme, &self.dark);
             let combo = self.combo.get();
             if !combo.is_invalid() {
                 cmdbar::apply_theme(combo, &theme, &self.dark);
@@ -3260,9 +3311,26 @@ impl MainWindow {
         }
     }
 
-    /// F5 / F6: copy or move to the other panel (the target can be edited; a plain name
-    /// for a single item copies/renames it within the same folder).
+    /// Files and folders among `names` (entries of panel `idx`), for the F5/F6 prompt.
+    fn count_kinds(&self, idx: usize, names: &[Vec<u16>]) -> (usize, usize) {
+        let st = self.panels[idx].st();
+        let wanted: HashSet<&[u16]> = names.iter().map(Vec::as_slice).collect();
+        let folders = st
+            .model
+            .entries()
+            .iter()
+            .filter(|e| e.is_dir() && wanted.contains(&*e.name))
+            .count();
+        (names.len().saturating_sub(folders), folders)
+    }
+
+    /// F5 / F6: copy or move to the other panel. The TC-style dialog edits the target (with
+    /// history), the file mask and the overwrite mode; a plain name for a single item
+    /// copies/renames it within the same folder, a relative path goes under the source folder.
     fn copy_or_move(&self, idx: usize, is_move: bool) {
+        if self.exiting.get() {
+            return; // exit is waiting for the running jobs to stop
+        }
         let Some((base, names)) = self.selection(idx) else {
             return;
         };
@@ -3270,50 +3338,277 @@ impl MainWindow {
             .st()
             .model
             .path()
-            .map(|p| p.to_string())
+            .map(|p| folder_text(&p.to_string()))
             .unwrap_or_default();
         let verb = if is_move { "Move" } else { "Copy" };
-        let prompt = format!("{verb} {} to:", Self::describe(&names));
-        let Some(target) = self.ask(verb, &prompt, &other, None) else {
+        let (files, folders) = self.count_kinds(idx, &names);
+        let single = match names.as_slice() {
+            [one] => Some(String::from_utf16_lossy(one)),
+            _ => None,
+        };
+        let prompt = copy_dialog::prompt_text(verb, single.as_deref(), files, folders);
+        let history = self.settings.borrow().copy_history.clone();
+        let colors = self.dialog_colors();
+        // No borrow is held: the dialog's modal loop re-enters our window procedure.
+        let Some(choice) = copy_dialog::show(
+            self.hwnd(),
+            &self.dark,
+            colors,
+            &copy_dialog::CopyDialogInit {
+                title: verb,
+                prompt: &prompt,
+                target: &other,
+                history: &history,
+                mask: copy_dialog::DEFAULT_MASK,
+                mode: OverwriteMode::default(),
+            },
+        ) else {
             return;
         };
-        let (dest, new_name) = if let Some(abs) = WPath::parse(&target) {
-            (abs, None)
-        } else if names.len() == 1 && !target.contains(['\\', '/']) {
-            (
-                base.clone(),
-                Some(target.encode_utf16().collect::<Vec<u16>>()),
-            )
-        } else {
-            self.set_error(idx, format!("{verb}: \"{target}\" is not a full path"));
-            return;
-        };
-        if new_name.is_none() && dest == base {
-            self.set_error(
-                idx,
-                format!("{verb}: source and target folder are the same"),
-            );
+        if choice.target.is_empty() {
             return;
         }
-        let sources = names
-            .iter()
-            .map(|n| base.join(n).as_wide().to_vec())
-            .collect();
-        let dest = dest.as_wide().to_vec();
-        let op = if is_move {
-            FileOp::Move {
-                sources,
-                dest,
-                new_name,
-            }
-        } else {
-            FileOp::Copy {
-                sources,
-                dest,
-                new_name,
+        // F6 to the same name in another case renames in place (TC); for F5 the copy would
+        // be the file itself, so resolve_target refuses it below.
+        if is_move && let Some(new_name) = copy_dialog::case_only_rename(&choice.target, &names) {
+            let op = FileOp::Rename {
+                source: base.join(&names[0]).as_wide().to_vec(),
+                new_name: new_name.clone(),
+            };
+            self.run_op(idx, op, Some(new_name), false);
+            return;
+        }
+        let sources: Vec<WPath> = names.iter().map(|n| base.join(n)).collect();
+        let input = copy_dialog::absolutize(&choice.target, &base);
+        let target = match names::resolve_target(&input, &base, &sources, &wpath_is_dir) {
+            Ok(t) => t,
+            Err(e) => {
+                self.set_error(idx, format!("{verb}: {e}"));
+                return;
             }
         };
-        self.run_op(idx, op, None, true);
+        // The resolved absolute target goes to the history, not the text as typed.
+        self.remember_copy_target(&match &target {
+            Target::Into(dir) => folder_text(&dir.to_string()),
+            Target::As(path) => path.to_string(),
+        });
+        // The engine creates a missing target folder on its own thread.
+        let spec = JobSpec {
+            kind: if is_move { Kind::Move } else { Kind::Copy },
+            sources,
+            target,
+            mask: MaskSet::parse(&choice.mask),
+            mode: choice.mode,
+        };
+        self.start_copy_job(idx, base, spec, choice.queue);
+    }
+
+    /// Starts a copy/move job (or queues it with `queue`) and opens its progress window.
+    /// `idx`/`base` are the source panel and folder: refreshed and unmarked when it is done.
+    fn start_copy_job(&self, idx: usize, base: WPath, spec: JobSpec, queue: bool) {
+        if self.exiting.get() {
+            // Exit is waiting for the running jobs: none may start (the F5/F6 dialog may
+            // have been open when it began).
+            return;
+        }
+        let verb = match spec.kind {
+            Kind::Copy => "Copy",
+            Kind::Move => "Move",
+        };
+        let (dest, new_name) = match &spec.target {
+            Target::Into(dir) => (dir.clone(), None),
+            Target::As(path) => match path.parent() {
+                Some((parent, leaf)) => (parent, Some(leaf)),
+                None => {
+                    self.set_error(idx, format!("{verb}: invalid target path"));
+                    return;
+                }
+            },
+        };
+        let from = match spec.sources.as_slice() {
+            [one] => one.to_string(),
+            many => format!("{} items in {base}", many.len()),
+        };
+        let to = match &spec.target {
+            Target::Into(dir) => folder_text(&dir.to_string()),
+            Target::As(path) => path.to_string(),
+        };
+        let kind = spec.kind;
+        let hwnd_raw = self.hwnd().0 as isize;
+        let wake: Arc<dyn Fn() + Send + Sync> =
+            Arc::new(move || post(hwnd_raw, WM_APP_COPY_EVENT, 0, 0));
+        let job = if queue {
+            self.queue.push(spec, self.job_tx.clone(), wake)
+        } else {
+            copy::start(spec, self.job_tx.clone(), wake)
+        };
+        let id = job.id();
+        let opened = {
+            let theme = self.theme.borrow();
+            copy_window::open(self.hwnd(), job.clone(), kind, &theme, &self.dark)
+        };
+        let hwnd = match opened {
+            Ok(h) => h,
+            Err(e) => {
+                // Nobody could answer its questions: stop it.
+                job.cancel();
+                self.set_error(idx, format!("{verb}: {}", e.message().trim_end()));
+                return;
+            }
+        };
+        copy_window::set_route(hwnd, &from, &to);
+        // Its events are posted, so none is handled before this entry exists.
+        self.copy_jobs.borrow_mut().insert(
+            id,
+            CopyJob {
+                hwnd,
+                kind,
+                panel: idx,
+                base,
+                dest,
+                new_name,
+            },
+        );
+    }
+
+    /// Routes a job event to its progress window; `Finished` also refreshes the panels.
+    fn on_copy_event(&self, id: u64, ev: JobEvent) {
+        let Some(hwnd) = self.copy_jobs.borrow().get(&id).map(|j| j.hwnd) else {
+            return;
+        };
+        match ev {
+            JobEvent::Finished(summary) => {
+                let job = self.copy_jobs.borrow_mut().remove(&id);
+                copy_window::on_event(hwnd, JobEvent::Finished(summary.clone()));
+                if let Some(job) = job {
+                    self.on_copy_finished(job, &summary);
+                }
+            }
+            other => copy_window::on_event(hwnd, other),
+        }
+    }
+
+    /// Like `on_op_done`: drive info and both panels refreshed, the selection unmarked
+    /// when the job completed; items handed to Windows copy go to `IFileOperation` now.
+    fn on_copy_finished(&self, job: CopyJob, summary: &Summary) {
+        if self.exiting.get() {
+            return;
+        }
+        let idx = job.panel;
+        self.request_drive_info(0);
+        self.request_drive_info(1);
+        if summary.state == JobState::Done {
+            let mut st = self.panels[idx].st_mut();
+            if st.model.path() == Some(&job.base) {
+                st.model.unmark_all();
+            }
+        }
+        self.refresh(idx);
+        self.refresh(1 - idx);
+        if summary.windows_copy.is_empty() {
+            return;
+        }
+        // No disk access here: the file operation's own thread creates a missing
+        // destination folder (through the shell, which may ask for elevation).
+        let sources: Vec<Vec<u16>> = summary
+            .windows_copy
+            .iter()
+            .map(|p| p.as_wide().to_vec())
+            .collect();
+        // A new name only makes sense for the single item it was given for.
+        let new_name = job.new_name.filter(|_| sources.len() == 1);
+        let dest = job.dest.as_wide().to_vec();
+        let op = match job.kind {
+            Kind::Copy => FileOp::Copy {
+                sources,
+                dest,
+                new_name,
+            },
+            Kind::Move => FileOp::Move {
+                sources,
+                dest,
+                new_name,
+            },
+        };
+        self.run_op(idx, op, None, false);
+    }
+
+    /// Exit with copy jobs running: asks, then cancels them all and waits, handling
+    /// messages, until every job has finished: one still inside a copy removes its partial
+    /// file only once it stops, so the process must not end before. No job can start
+    /// meanwhile. Returns whether the window may close.
+    fn stop_copy_jobs(&self) -> bool {
+        if self.exiting.get() {
+            return false; // already waiting
+        }
+        let n = self.copy_jobs.borrow().len();
+        if n == 0 {
+            return true;
+        }
+        let text = if n == 1 {
+            "1 operation is running. Stop it and exit?".to_string()
+        } else {
+            format!("{n} operations are running. Stop them and exit?")
+        };
+        let text = wide(&text);
+        // SAFETY: valid HWND and NUL-terminated strings.
+        let answer = unsafe {
+            MessageBoxW(
+                Some(self.hwnd()),
+                PCWSTR(text.as_ptr()),
+                APP_TITLE,
+                MB_YESNO | MB_ICONWARNING,
+            )
+        };
+        if answer != IDYES {
+            return false;
+        }
+        self.exiting.set(true);
+        let title = wide("StasevCommander — stopping operations...");
+        // SAFETY: valid HWND; NUL-terminated text for the duration of the call.
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd(), PCWSTR(title.as_ptr()));
+        }
+        let windows: Vec<HWND> = self.copy_jobs.borrow().values().map(|j| j.hwnd).collect();
+        for h in windows {
+            copy_window::cancel(h);
+        }
+        let mut quit = None;
+        let mut msg = MSG::default();
+        // SAFETY: a plain message pump on the UI thread, like the main loop. A WM_QUIT is
+        // held until the jobs are done, then put back for the main loop.
+        unsafe {
+            while !self.copy_jobs.borrow().is_empty() {
+                MsgWaitForMultipleObjects(None, false, 100, QS_ALLINPUT);
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_QUIT {
+                        quit = Some(msg.wParam.0 as i32);
+                        continue;
+                    }
+                    if search::is_dialog_message(&msg) || copy_window::is_dialog_message(&msg) {
+                        continue;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                // Also without the wake message (a full queue would lose it).
+                let events: Vec<(u64, JobEvent)> = self.job_rx.try_iter().collect();
+                for (id, ev) in events {
+                    self.on_copy_event(id, ev);
+                }
+            }
+            if let Some(code) = quit {
+                PostQuitMessage(code);
+            }
+        }
+        true
+    }
+
+    /// Puts an F5/F6 target first in the history and saves it at once (like the command
+    /// line history), so it survives a crash.
+    fn remember_copy_target(&self, target: &str) {
+        push_copy_history(&mut self.settings.borrow_mut().copy_history, target);
+        self.save_settings();
     }
 
     /// Shift+F6, or a slow second click on the cursor row: rename the item under the
@@ -5118,6 +5413,25 @@ fn path_exists(path: &WPath) -> bool {
     let p = path.to_extended();
     // SAFETY: NUL-terminated path.
     unsafe { GetFileAttributesW(PCWSTR(p.as_ptr())) != INVALID_FILE_ATTRIBUTES }
+}
+
+fn wpath_is_dir(path: &WPath) -> bool {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+    };
+    let p = path.to_extended();
+    // SAFETY: NUL-terminated path.
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(p.as_ptr())) };
+    attrs != INVALID_FILE_ATTRIBUTES && attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+}
+
+/// A folder as F5/F6 shows it: with a trailing `\`, which means "into this folder".
+fn folder_text(path: &str) -> String {
+    if path.ends_with('\\') {
+        path.to_string()
+    } else {
+        format!("{path}\\")
+    }
 }
 
 fn draw_text(hdc: HDC, text: &str, rc: &mut RECT, format: DRAW_TEXT_FORMAT) {

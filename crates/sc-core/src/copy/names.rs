@@ -1,0 +1,263 @@
+//! Pure rules of the copy engine: target parsing, auto-rename, conflict policy.
+
+use super::{ConflictAnswer, OverwriteMode, Target};
+use crate::path::WPath;
+use crate::sort::starts_with_ignore_case;
+
+const BACKSLASH: u16 = b'\\' as u16;
+
+const ERR_SAME: &str = "source and target folder are the same";
+const ERR_INSIDE: &str = "the target is inside the source folder";
+
+fn eq_ignore_case(a: &[u16], b: &[u16]) -> bool {
+    a.len() == b.len() && starts_with_ignore_case(a, b)
+}
+
+/// True if `path` equals `folder` or lies under it (case-insensitive, per component).
+fn is_inside(path: &WPath, folder: &WPath) -> bool {
+    let (p, f) = (path.as_wide(), folder.as_wide());
+    if !starts_with_ignore_case(p, f) {
+        return false;
+    }
+    p.len() == f.len() || f.last() == Some(&BACKSLASH) || p[f.len()] == BACKSLASH
+}
+
+/// Decides what the user's target text means. `is_dir` tells whether a path is an existing folder.
+pub fn resolve_target(
+    input: &str,
+    base: &WPath,
+    sources: &[WPath],
+    is_dir: &dyn Fn(&WPath) -> bool,
+) -> Result<Target, String> {
+    let trimmed = input.trim();
+    let ends_with_sep = trimmed.ends_with('\\') || trimmed.ends_with('/');
+    let is_plain_name = !trimmed.is_empty() && !trimmed.contains(['\\', '/', ':']);
+    let path = if is_plain_name {
+        let name: Vec<u16> = trimmed.encode_utf16().collect();
+        base.join(&name)
+    } else {
+        WPath::parse(trimmed).ok_or_else(|| "invalid target path".to_string())?
+    };
+
+    let target = if ends_with_sep || is_dir(&path) {
+        Target::Into(path)
+    } else if sources.len() == 1 {
+        Target::As(path)
+    } else if sources.len() > 1 {
+        Target::Into(path)
+    } else {
+        return Err("nothing to copy".to_string());
+    };
+
+    match &target {
+        Target::Into(folder) => {
+            if eq_ignore_case(folder.as_wide(), base.as_wide()) {
+                return Err(ERR_SAME.to_string());
+            }
+            if sources.iter().any(|s| is_inside(folder, s)) {
+                return Err(ERR_INSIDE.to_string());
+            }
+        }
+        Target::As(full) => {
+            if sources
+                .iter()
+                .any(|s| eq_ignore_case(s.as_wide(), full.as_wide()))
+            {
+                return Err(ERR_SAME.to_string());
+            }
+            if sources.iter().any(|s| is_inside(full, s)) {
+                return Err(ERR_INSIDE.to_string());
+            }
+        }
+    }
+    Ok(target)
+}
+
+/// Returns `name (2).ext`, `name (3).ext`, ... until `exists` says the name is free.
+/// Folders (and files without an extension) get the counter appended to the whole name.
+pub fn auto_rename(name: &[u16], is_dir: bool, exists: &dyn Fn(&[u16]) -> bool) -> Vec<u16> {
+    let dot = b'.' as u16;
+    let split = if is_dir {
+        name.len()
+    } else {
+        match name.iter().rposition(|&c| c == dot) {
+            Some(i) if i > 0 => i,
+            _ => name.len(),
+        }
+    };
+    let (stem, ext) = name.split_at(split);
+    let mut n = 2u32;
+    loop {
+        let mut candidate = stem.to_vec();
+        candidate.extend(format!(" ({n})").encode_utf16());
+        candidate.extend_from_slice(ext);
+        if !exists(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// What to do with one item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    Copy,
+    Overwrite,
+    Skip,
+    /// Rename the new item; the caller fills in the name (see [`auto_rename`]).
+    Rename(Vec<u16>),
+    AskUser,
+}
+
+/// Conflict decision for an existing destination, given modification times.
+pub fn decide(mode: OverwriteMode, src_mtime: u64, dst_mtime: u64) -> Decision {
+    match mode {
+        OverwriteMode::Ask => Decision::AskUser,
+        OverwriteMode::OverwriteAll => Decision::Overwrite,
+        OverwriteMode::SkipAll => Decision::Skip,
+        OverwriteMode::OverwriteOlder => {
+            if src_mtime > dst_mtime {
+                Decision::Overwrite
+            } else {
+                Decision::Skip
+            }
+        }
+        OverwriteMode::RenameAll => Decision::Rename(Vec::new()),
+    }
+}
+
+/// Turns a prompt answer into a decision; the "all" answers update `mode`.
+/// `Cancel` yields `Skip`; the caller must check for it before calling.
+pub fn apply_answer(mode: &mut OverwriteMode, answer: ConflictAnswer) -> Decision {
+    match answer {
+        ConflictAnswer::Overwrite => Decision::Overwrite,
+        ConflictAnswer::OverwriteAll => {
+            *mode = OverwriteMode::OverwriteAll;
+            Decision::Overwrite
+        }
+        ConflictAnswer::Skip | ConflictAnswer::Cancel => Decision::Skip,
+        ConflictAnswer::SkipAll => {
+            *mode = OverwriteMode::SkipAll;
+            Decision::Skip
+        }
+        ConflictAnswer::OverwriteAllOlder => {
+            *mode = OverwriteMode::OverwriteOlder;
+            // Needs the item's times: the caller re-runs `decide` with the updated mode.
+            Decision::AskUser
+        }
+        ConflictAnswer::Rename => Decision::Rename(Vec::new()),
+        ConflictAnswer::RenameAll => {
+            *mode = OverwriteMode::RenameAll;
+            Decision::Rename(Vec::new())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(s: &str) -> WPath {
+        WPath::parse(s).unwrap()
+    }
+    fn w(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+    fn no_dirs(_: &WPath) -> bool {
+        false
+    }
+
+    #[test]
+    fn trailing_backslash_means_into() {
+        let r = resolve_target("D:\\x\\", &p("C:\\a"), &[p("C:\\a\\f.txt")], &no_dirs);
+        assert_eq!(r, Ok(Target::Into(p("D:\\x"))));
+    }
+
+    #[test]
+    fn existing_folder_means_into() {
+        let d = |x: &WPath| *x == p("D:\\x");
+        let r = resolve_target("D:\\x", &p("C:\\a"), &[p("C:\\a\\f.txt")], &d);
+        assert_eq!(r, Ok(Target::Into(p("D:\\x"))));
+    }
+
+    #[test]
+    fn single_full_path_means_as() {
+        let r = resolve_target(
+            "D:\\x\\new.txt",
+            &p("C:\\a"),
+            &[p("C:\\a\\f.txt")],
+            &no_dirs,
+        );
+        assert_eq!(r, Ok(Target::As(p("D:\\x\\new.txt"))));
+    }
+
+    #[test]
+    fn many_sources_missing_path_means_into() {
+        let s = [p("C:\\a\\f.txt"), p("C:\\a\\g.txt")];
+        let r = resolve_target("D:\\new", &p("C:\\a"), &s, &no_dirs);
+        assert_eq!(r, Ok(Target::Into(p("D:\\new"))));
+    }
+
+    #[test]
+    fn plain_name_single_source_renames_in_base() {
+        let r = resolve_target("b.txt", &p("C:\\a"), &[p("C:\\a\\f.txt")], &no_dirs);
+        assert_eq!(r, Ok(Target::As(p("C:\\a\\b.txt"))));
+    }
+
+    #[test]
+    fn same_folder_is_refused() {
+        let r = resolve_target("c:\\A\\", &p("C:\\a"), &[p("C:\\a\\f.txt")], &no_dirs);
+        assert_eq!(r, Err("source and target folder are the same".to_string()));
+    }
+
+    #[test]
+    fn target_inside_source_is_refused() {
+        let r = resolve_target("C:\\a\\sub\\", &p("C:\\"), &[p("C:\\a")], &no_dirs);
+        assert_eq!(r, Err("the target is inside the source folder".to_string()));
+        // A sibling that merely shares a prefix is fine.
+        let r = resolve_target("C:\\ab\\", &p("C:\\"), &[p("C:\\a")], &no_dirs);
+        assert_eq!(r, Ok(Target::Into(p("C:\\ab"))));
+    }
+
+    #[test]
+    fn auto_rename_counts_up() {
+        let taken = [w("a.txt"), w("a (2).txt")];
+        let exists = |n: &[u16]| taken.iter().any(|t| t == n);
+        assert_eq!(auto_rename(&w("a.txt"), false, &exists), w("a (3).txt"));
+        assert_eq!(auto_rename(&w("d"), true, &|_| false), w("d (2)"));
+        assert_eq!(auto_rename(&w("v1.2"), true, &|_| false), w("v1.2 (2)"));
+    }
+
+    #[test]
+    fn overwrite_older_compares_times() {
+        assert_eq!(
+            decide(OverwriteMode::OverwriteOlder, 2, 1),
+            Decision::Overwrite
+        );
+        assert_eq!(decide(OverwriteMode::OverwriteOlder, 1, 2), Decision::Skip);
+        assert_eq!(decide(OverwriteMode::OverwriteOlder, 1, 1), Decision::Skip);
+    }
+
+    #[test]
+    fn all_answers_update_mode() {
+        let mut m = OverwriteMode::Ask;
+        assert_eq!(
+            apply_answer(&mut m, ConflictAnswer::SkipAll),
+            Decision::Skip
+        );
+        assert_eq!(m, OverwriteMode::SkipAll);
+        assert_eq!(
+            apply_answer(&mut m, ConflictAnswer::OverwriteAll),
+            Decision::Overwrite
+        );
+        assert_eq!(m, OverwriteMode::OverwriteAll);
+        assert_eq!(
+            apply_answer(&mut m, ConflictAnswer::RenameAll),
+            Decision::Rename(Vec::new())
+        );
+        assert_eq!(m, OverwriteMode::RenameAll);
+        let mut m = OverwriteMode::Ask;
+        apply_answer(&mut m, ConflictAnswer::OverwriteAllOlder);
+        assert_eq!(m, OverwriteMode::OverwriteOlder);
+    }
+}

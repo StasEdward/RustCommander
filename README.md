@@ -20,10 +20,17 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
 - **Fast listings.** A virtual list view, with folders read on worker threads, so folders with
   100,000+ entries stay responsive and the UI never waits for the disk. Panels refresh
   automatically when files change.
-- **File operations through the Windows shell** (`IFileOperation`): copy, move, rename, delete
-  to the Recycle Bin, new folder. Rename happens in place (Shift+F6, or click the name of the
+- **Copy and move (F5/F6) with an own engine.** A Total Commander style dialog: target with
+  history, an "Only files of this type" mask, and "If the file exists" mode. OK starts the job,
+  F2 puts it in a queue. Each job gets its own non-modal progress window with Pause/Resume and
+  Cancel, so the panels stay usable while it runs. Conflicts ask per file: Overwrite, Skip,
+  Overwrite all older, Rename, with an "all" variant for each. Errors can be retried or
+  skipped. It is faster than Explorer's copy on many small files (see
+  [docs/metrics.md](docs/metrics.md)).
+- **Other file operations through the Windows shell** (`IFileOperation`): rename, delete to
+  the Recycle Bin, new folder. Rename happens in place (Shift+F6, or click the name of the
   file under the cursor once more): Enter or clicking elsewhere applies it, Esc cancels.
-  Conflict and elevation dialogs work as in Explorer. The
+  Elevation dialogs work as in Explorer. The
   Explorer context menu is available too (right click, Shift+F10, Menu key).
 - **Search** (Alt+F7). Searches by name masks (`*.rs;*.toml | target*`) and by content (UTF-8
   and UTF-16), with size, date and depth filters. It runs on several threads, about as fast as

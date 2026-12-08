@@ -93,3 +93,22 @@ Dev PC: 32 logical CPUs, all drives SSD (2× NVMe, 1× SATA), warm cache, releas
 - **EcoQoS opt-out** (`SetProcessInformation(ProcessPowerThrottling)`): read back from outside as control=1 state=0. No measurable effect on this desktop; it matters for background windows on battery / efficiency power modes.
 - **Seek-penalty detection** (`IOCTL_STORAGE_QUERY_PROPERTY`, no admin): reports false for all three SSDs here, None for network paths. On an HDD name search and folder sizes use 2 threads and content search 1. Not measured (no HDD on this PC).
 - Release exe: 912,384 bytes.
+
+## Copy engine vs IFileOperation (2026-12-08)
+Dev PC: 32 logical CPUs (available_parallelism); C: Corsair MP700 PRO XT NVMe, D: Samsung 990 PRO NVMe, E: Samsung 870 EVO SATA. Release build of the committed `examples/copy_bench.rs`, median of 3, targets deleted between runs, sources written with real bytes. Small set = one folder of 2,000 x 4 KiB files (one top-level item); large = one 2 GiB file. IFileOperation runs with owner 0 and the flags `fileop` already uses. Within each run the new engine goes first, then IFileOperation (the order is fixed, not alternated); for the 2 GiB file the target is opened and flushed (`FlushFileBuffers`) after each copy and that time is added, for both engines.
+
+| set | path | engine | median |
+|---|---|---|---|
+| 2,000 x 4 KiB folder | C: -> C: | new engine | 522 ms |
+| 2,000 x 4 KiB folder | C: -> C: | IFileOperation | 3,852 ms |
+| 2,000 x 4 KiB folder | C: -> D: | new engine | 160 ms |
+| 2,000 x 4 KiB folder | C: -> D: | IFileOperation | 3,526 ms |
+| 2 GiB file | C: -> C: | new engine | 525 ms |
+| 2 GiB file | C: -> C: | IFileOperation | 957 ms |
+| 2 GiB file | C: -> D: | new engine | 538 ms |
+| 2 GiB file | C: -> D: | IFileOperation | 1,152 ms |
+
+- Small files: the new engine is 7x (same disk) and 22x (C: -> D:) faster, as expected. Part of that gap is not engine speed: IFileOperation also builds its progress UI and undo records and runs shell hooks per item, and the new engine does none of that.
+- Large file: the expected "within +/-10%" did not hold; the new engine is 1.8x (same disk) and 2.1x (C: -> D:) faster after the flush step. Not tuned. Treat this as unreliable as a speed claim. The two engines do not write the same way: the new engine copies files of 256 MiB and more with `COPY_FILE_NO_BUFFERING`, so its 2 GiB copy uses unbuffered I/O that bypasses the page cache and the flush has little left to do, while IFileOperation copies through the cache, so its time is mostly writing into the page cache plus whatever is still dirty when the flush runs. The first run of the new engine is also slower (749 and 831 ms) than the rest. The difference may come from these write paths, not from copy speed alone.
+- Warm cache only: source files were just written and are in the page cache; cold-cache reads are not measured.
+- Only 3 runs per cell, one machine.

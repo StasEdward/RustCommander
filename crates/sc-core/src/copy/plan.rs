@@ -1,0 +1,442 @@
+//! Scan: expands the selected sources into a flat copy plan.
+
+use super::Target;
+use crate::entry::{ATTR_DIRECTORY, ATTR_REPARSE_POINT};
+use crate::listing::enumerate;
+use crate::mask::MaskSet;
+use crate::path::WPath;
+use std::os::windows::fs::MetadataExt;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanDir {
+    pub source: WPath,
+    pub target: WPath,
+    pub attrs: u32,
+    pub mtime: u64,
+    /// A planned file lives in this folder or below it.
+    pub has_files: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanFile {
+    pub source: WPath,
+    pub target: WPath,
+    pub size: u64,
+    pub mtime: u64,
+    pub attrs: u32,
+    /// A file symbolic link: copied as a link, not through it.
+    pub is_link: bool,
+    /// Index into `Plan::dirs` of the parent folder; `None` for top-level files.
+    pub dir_index: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Plan {
+    /// Creation order: a parent comes before its children.
+    pub dirs: Vec<PlanDir>,
+    pub files: Vec<PlanFile>,
+    /// Folder links found below the selected items; they are not copied.
+    pub links_skipped: Vec<WPath>,
+    /// Selected items that could not be looked at (gone, say) and folders that could not
+    /// be listed (access denied, a dangling link), with the HRESULT. Everything else is
+    /// planned; a folder listed here is in `dirs` with nothing planned below it.
+    pub unreadable: Vec<(WPath, i32)>,
+    pub bytes: u64,
+}
+
+/// Never fails as a whole: what cannot be read goes to [`Plan::unreadable`].
+pub fn scan(sources: &[WPath], target: &Target, mask: &MaskSet, cancel: &AtomicBool) -> Plan {
+    let mut plan = Plan::default();
+    // Parent index of each planned dir, for the bottom-up `has_files` pass.
+    let mut parents: Vec<Option<usize>> = Vec::new();
+
+    for source in sources {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let md = match std::fs::symlink_metadata(source.to_string_lossy()) {
+            Ok(md) => md,
+            Err(e) => {
+                plan.unreadable.push((source.clone(), hresult(&e)));
+                continue;
+            }
+        };
+        let attrs = md.file_attributes();
+        let mtime = md.last_write_time();
+        let dest = match target {
+            Target::As(path) => path.clone(),
+            Target::Into(dir) => dir.join(&leaf_name(source)),
+        };
+        if attrs & ATTR_DIRECTORY == 0 {
+            if mask.matches(&leaf_name(source)) {
+                let is_link = attrs & ATTR_REPARSE_POINT != 0 && md.file_type().is_symlink();
+                plan.bytes += md.len();
+                plan.files.push(PlanFile {
+                    source: source.clone(),
+                    target: dest,
+                    size: md.len(),
+                    mtime,
+                    attrs,
+                    is_link,
+                    dir_index: None,
+                });
+            }
+            continue;
+        }
+        // A selected folder (a link included) is walked; links below it are skipped.
+        let root = plan.dirs.len();
+        plan.dirs.push(PlanDir {
+            source: source.clone(),
+            target: dest,
+            attrs,
+            mtime,
+            has_files: false,
+        });
+        parents.push(None);
+        let mut stack = vec![root];
+        while let Some(idx) = stack.pop() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let (dir_src, dir_dst) = (plan.dirs[idx].source.clone(), plan.dirs[idx].target.clone());
+            let mut entries = Vec::new();
+            let listed = enumerate(&dir_src, &mut |e| {
+                entries.push(e);
+                true
+            });
+            if let Err(hr) = listed {
+                // Nothing below it is planned; the rest of the tree still is.
+                plan.unreadable.push((dir_src, hr));
+                continue;
+            }
+            let mut children = Vec::new();
+            for e in entries {
+                let child_src = dir_src.join(&e.name);
+                if e.is_dir() {
+                    if e.is_link() {
+                        plan.links_skipped.push(child_src);
+                        continue;
+                    }
+                    children.push(plan.dirs.len());
+                    plan.dirs.push(PlanDir {
+                        source: child_src,
+                        target: dir_dst.join(&e.name),
+                        attrs: e.attrs,
+                        mtime: e.mtime,
+                        has_files: false,
+                    });
+                    parents.push(Some(idx));
+                } else if mask.matches(&e.name) {
+                    plan.bytes += e.size;
+                    plan.files.push(PlanFile {
+                        source: child_src,
+                        target: dir_dst.join(&e.name),
+                        size: e.size,
+                        mtime: e.mtime,
+                        attrs: e.attrs,
+                        is_link: e.is_link(),
+                        dir_index: Some(idx),
+                    });
+                }
+            }
+            stack.extend(children.into_iter().rev());
+        }
+    }
+    finish(&mut plan, &parents, mask.is_match_all());
+    plan
+}
+
+/// Sets `has_files` up the tree and, unless everything is copied, drops folders with no
+/// planned file below them.
+fn finish(plan: &mut Plan, parents: &[Option<usize>], keep_empty: bool) {
+    for f in &plan.files {
+        let mut cur = f.dir_index;
+        while let Some(i) = cur {
+            if plan.dirs[i].has_files {
+                break;
+            }
+            plan.dirs[i].has_files = true;
+            cur = parents[i];
+        }
+    }
+    if keep_empty {
+        return;
+    }
+    let mut remap = vec![None; plan.dirs.len()];
+    let mut kept = Vec::new();
+    for (i, d) in std::mem::take(&mut plan.dirs).into_iter().enumerate() {
+        if d.has_files {
+            remap[i] = Some(kept.len());
+            kept.push(d);
+        }
+    }
+    plan.dirs = kept;
+    for f in &mut plan.files {
+        f.dir_index = f.dir_index.and_then(|i| remap[i]);
+    }
+}
+
+fn leaf_name(p: &WPath) -> Vec<u16> {
+    match p.parent() {
+        Some((_, name)) => name,
+        // A drive root: use the drive letter as the folder name.
+        None => p
+            .as_wide()
+            .iter()
+            .copied()
+            .filter(|&c| c != 0x5C && c != 0x3A)
+            .collect(),
+    }
+}
+
+fn hresult(e: &std::io::Error) -> i32 {
+    match e.raw_os_error() {
+        Some(code) => (0x8007_0000u32 | (code as u32 & 0xFFFF)) as i32,
+        None => 0x8000_4005u32 as i32, // E_FAIL-like
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    struct Tmp(PathBuf);
+    impl Tmp {
+        fn new(tag: &str) -> Tmp {
+            let p = std::env::temp_dir().join(format!("sc_plan_{tag}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Tmp(p)
+        }
+        fn file(&self, rel: &str, len: usize) {
+            let p = self.0.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, vec![b'x'; len]).unwrap();
+        }
+        fn dir(&self, rel: &str) {
+            std::fs::create_dir_all(self.0.join(rel)).unwrap();
+        }
+        fn junction(&self, link: &str, to: &str) {
+            let out = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(self.0.join(link))
+                .arg(self.0.join(to))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "mklink failed");
+        }
+        fn w(&self, rel: &str) -> WPath {
+            wp(&self.0.join(rel))
+        }
+    }
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn wp(p: &Path) -> WPath {
+        WPath::parse(&p.to_string_lossy()).unwrap()
+    }
+
+    fn all() -> MaskSet {
+        MaskSet::parse("*.*")
+    }
+
+    fn run(srcs: &[WPath], t: &Target, mask: &MaskSet) -> Plan {
+        scan(srcs, t, mask, &AtomicBool::new(false))
+    }
+
+    fn rels(plan_paths: Vec<&WPath>, root: &Tmp) -> Vec<String> {
+        let prefix = root.0.to_string_lossy().to_string();
+        plan_paths
+            .iter()
+            .map(|p| {
+                p.to_string_lossy()
+                    .strip_prefix(&prefix)
+                    .unwrap()
+                    .trim_start_matches('\\')
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nested_tree_maps_to_target() {
+        let t = Tmp::new("nested");
+        t.file("src/a/x.txt", 3);
+        t.file("src/a/s/y.txt", 5);
+        t.dir("dst");
+        let p = run(&[t.w("src\\a")], &Target::Into(t.w("dst")), &all());
+        assert_eq!(
+            rels(p.dirs.iter().map(|d| &d.target).collect(), &t),
+            ["dst\\a", "dst\\a\\s"]
+        );
+        assert_eq!(p.files.len(), 2);
+        assert_eq!(p.bytes, 8);
+        let x = p.files.iter().find(|f| f.size == 3).unwrap();
+        assert_eq!(rels(vec![&x.target], &t), ["dst\\a\\x.txt"]);
+        assert_eq!(x.dir_index, Some(0));
+        let y = p.files.iter().find(|f| f.size == 5).unwrap();
+        assert_eq!(rels(vec![&y.target], &t), ["dst\\a\\s\\y.txt"]);
+        assert_eq!(y.dir_index, Some(1));
+    }
+
+    #[test]
+    fn selected_file_is_top_level() {
+        let t = Tmp::new("topfile");
+        t.file("f.txt", 4);
+        let p = run(&[t.w("f.txt")], &Target::Into(t.w("dst")), &all());
+        assert_eq!(p.files.len(), 1);
+        assert_eq!(p.files[0].dir_index, None);
+        assert!(p.dirs.is_empty());
+        assert!(!p.files[0].is_link);
+    }
+
+    #[test]
+    fn mask_filters_files_not_dirs() {
+        let t = Tmp::new("maskf");
+        t.file("a/x.txt", 1);
+        t.file("a/z.bin", 1);
+        t.file("a/s/y.txt", 1);
+        let p = run(
+            &[t.w("a")],
+            &Target::Into(t.w("dst")),
+            &MaskSet::parse("*.txt"),
+        );
+        assert_eq!(p.files.len(), 2);
+        assert!(
+            p.files
+                .iter()
+                .all(|f| f.source.to_string_lossy().ends_with(".txt"))
+        );
+        assert_eq!(p.dirs.len(), 2);
+        assert!(p.dirs.iter().all(|d| d.has_files));
+        assert_eq!(p.bytes, 2);
+    }
+
+    #[test]
+    fn mask_drops_dirs_without_matches() {
+        let t = Tmp::new("maskd");
+        t.dir("a/e");
+        t.file("a/b/z.bin", 1);
+        t.file("a/c/k.txt", 1);
+        let p = run(
+            &[t.w("a")],
+            &Target::Into(t.w("dst")),
+            &MaskSet::parse("*.txt"),
+        );
+        assert_eq!(
+            rels(p.dirs.iter().map(|d| &d.source).collect(), &t),
+            ["a", "a\\c"]
+        );
+        assert_eq!(p.files.len(), 1);
+        assert_eq!(p.files[0].dir_index, Some(1));
+    }
+
+    #[test]
+    fn selected_file_not_matching_mask_is_dropped() {
+        let t = Tmp::new("maskt");
+        t.file("z.bin", 1);
+        let p = run(
+            &[t.w("z.bin")],
+            &Target::Into(t.w("dst")),
+            &MaskSet::parse("*.txt"),
+        );
+        assert!(p.files.is_empty());
+    }
+
+    #[test]
+    fn match_all_keeps_empty_dirs() {
+        let t = Tmp::new("matchall");
+        t.dir("a/e");
+        let p = run(&[t.w("a")], &Target::Into(t.w("dst")), &all());
+        assert_eq!(
+            rels(p.dirs.iter().map(|d| &d.source).collect(), &t),
+            ["a", "a\\e"]
+        );
+        assert!(!p.dirs[1].has_files);
+    }
+
+    #[test]
+    fn nested_junction_not_followed() {
+        let t = Tmp::new("njunc");
+        t.file("a/s/q.txt", 1);
+        t.junction("a\\j", "a\\s");
+        let p = run(&[t.w("a")], &Target::Into(t.w("dst")), &all());
+        assert_eq!(p.links_skipped, [t.w("a\\j")]);
+        assert!(
+            p.files
+                .iter()
+                .all(|f| !f.source.to_string_lossy().contains("\\j\\"))
+        );
+        assert_eq!(p.files.len(), 1);
+        assert_eq!(
+            rels(p.dirs.iter().map(|d| &d.source).collect(), &t),
+            ["a", "a\\s"]
+        );
+    }
+
+    #[test]
+    fn selected_junction_followed_one_level() {
+        let t = Tmp::new("sjunc");
+        t.file("real/f.txt", 2);
+        t.junction("real\\inner", "real");
+        t.junction("j", "real");
+        let p = run(&[t.w("j")], &Target::Into(t.w("dst")), &all());
+        assert_eq!(p.files.len(), 1);
+        assert_eq!(p.links_skipped, [t.w("j\\inner")]);
+        assert_eq!(rels(vec![&p.dirs[0].target], &t), ["dst\\j"]);
+    }
+
+    #[test]
+    fn as_target_renames_single_item() {
+        let t = Tmp::new("astarget");
+        t.file("a/x.txt", 1);
+        let p = run(&[t.w("a")], &Target::As(t.w("dst\\new")), &all());
+        assert_eq!(p.dirs[0].target, t.w("dst\\new"));
+        assert_eq!(p.files[0].target, t.w("dst\\new\\x.txt"));
+    }
+
+    #[test]
+    fn missing_source_is_unreadable_and_the_rest_is_planned() {
+        const E_FILE_NOT_FOUND: i32 = 0x8007_0002u32 as i32;
+        let t = Tmp::new("missing");
+        t.file("a/x.txt", 1);
+        let p = run(&[t.w("nope"), t.w("a")], &Target::Into(t.w("dst")), &all());
+        assert_eq!(p.unreadable, [(t.w("nope"), E_FILE_NOT_FOUND)]);
+        assert_eq!(p.files.len(), 1);
+        assert_eq!(rels(p.dirs.iter().map(|d| &d.source).collect(), &t), ["a"]);
+    }
+
+    #[test]
+    fn dangling_selected_link_is_unreadable() {
+        let t = Tmp::new("dangling");
+        t.dir("gone");
+        t.junction("j", "gone");
+        std::fs::remove_dir(t.0.join("gone")).unwrap();
+        t.file("b/y.txt", 2);
+        let p = run(&[t.w("j"), t.w("b")], &Target::Into(t.w("dst")), &all());
+        assert_eq!(p.unreadable.len(), 1, "{:?}", p.unreadable);
+        assert_eq!(p.unreadable[0].0, t.w("j"));
+        // The link's folder is planned, with nothing below it; `b` is planned in full.
+        assert_eq!(
+            rels(p.dirs.iter().map(|d| &d.source).collect(), &t),
+            ["j", "b"]
+        );
+        assert_eq!(p.files.len(), 1);
+        assert_eq!(p.bytes, 2);
+    }
+
+    #[test]
+    fn cancel_stops_scan() {
+        let t = Tmp::new("cancel");
+        t.file("a/x.txt", 1);
+        let cancel = AtomicBool::new(false);
+        cancel.store(true, Ordering::Relaxed);
+        let p = scan(&[t.w("a")], &Target::Into(t.w("dst")), &all(), &cancel);
+        assert!(p.files.is_empty());
+    }
+}

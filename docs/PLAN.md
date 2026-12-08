@@ -56,7 +56,7 @@ Notes:
 
 ### 1.3 Other decisions (2026-12-07)
 
-- File operations: `IFileOperation` now; a TC-style own copy queue (pause, background queue, speed limit) is a possible later milestone, not planned yet.
+- File operations: F5/F6 use an own TC-style copy engine and queue (done: dialog, background windows, pause, F2 queue, conflicts); F8/Del, rename and new folder still use `IFileOperation`. A speed limit is not planned yet.
 - Hotkeys: follow Total Commander defaults (F3-F8, Alt+F7, Ctrl+T/W, Ctrl+Tab, Insert/Space selection, Num+/Num-, Ctrl+R refresh, Ctrl+Q quick view later). Hotkey table is data-driven so it can be remapped in settings.
 - Portable mode: settings file next to the exe (`StasevCommander.ini` or `.toml`). If that folder is not writable (for example under `Program Files`), fall back to `%APPDATA%\StasevCommander` and show the active path in About.
 
@@ -229,7 +229,7 @@ Quality:
 ## 7. Decisions log (all initial questions answered)
 
 1. ~~Minimum Windows version~~ Decided 2026-12-07: support Windows 10 and 11 (see section 1.1).
-2. ~~Copy engine~~ Decided: `IFileOperation` now, own queue maybe later (section 1.3).
+2. ~~Copy engine~~ Done: own TC-style copy queue for F5/F6; F8/Del, rename and new folder still use `IFileOperation`.
 3. ~~Hotkeys~~ Decided: Total Commander defaults, remappable (section 1.3).
 4. ~~Portable mode~~ Decided: yes, with `%APPDATA%` fallback (section 1.3).
 5. ~~Dark theme~~ Decided: built in from M0 (section 1.2).

@@ -20,3 +20,6 @@ windows = { workspace = true, features = [
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+sc-core.workspace = true

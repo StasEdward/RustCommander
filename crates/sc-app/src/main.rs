@@ -4,6 +4,10 @@
 #[cfg(windows)]
 mod cmdbar;
 #[cfg(windows)]
+mod copy_dialog;
+#[cfg(windows)]
+mod copy_window;
+#[cfg(windows)]
 mod darkmode;
 #[cfg(windows)]
 mod dialog;

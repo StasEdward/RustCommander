@@ -122,6 +122,7 @@ dependencies = [
 name = "sc-shell"
 version = "0.1.0"
 dependencies = [
+ "sc-core",
  "windows",
 ]
 
