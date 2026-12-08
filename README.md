@@ -21,7 +21,9 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
   100,000+ entries stay responsive and the UI never waits for the disk. Panels refresh
   automatically when files change.
 - **File operations through the Windows shell** (`IFileOperation`): copy, move, rename, delete
-  to the Recycle Bin, new folder. Conflict and elevation dialogs work as in Explorer. The
+  to the Recycle Bin, new folder. Rename happens in place (Shift+F6, or click the name of the
+  file under the cursor once more): Enter or clicking elsewhere applies it, Esc cancels.
+  Conflict and elevation dialogs work as in Explorer. The
   Explorer context menu is available too (right click, Shift+F10, Menu key).
 - **Search** (Alt+F7). Searches by name masks (`*.rs;*.toml | target*`) and by content (UTF-8
   and UTF-16), with size, date and depth filters. It runs on several threads, about as fast as
@@ -36,6 +38,9 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
   `\` and `..` buttons. F-key button bar at the bottom.
 - **Marking:**
   - Insert, Space, Shift+arrows.
+  - Right mouse button, as in Total Commander: a click marks or unmarks the file, dragging
+    marks every row passed over, holding the button for half a second opens the Explorer
+    context menu.
   - Select/unselect by mask (Num+ / Num-), invert, same extension.
   - Copy names or paths to the clipboard.
   - Quick filter (Ctrl+S).

@@ -223,6 +223,18 @@ impl PanelModel {
         }
     }
 
+    /// Sets the mark of a row (right-button drag marking); ".." is left alone.
+    /// Returns true if the mark changed.
+    pub fn set_mark(&mut self, row: usize, value: bool) -> bool {
+        match self.entry_index(row) {
+            Some(i) if self.marked[i as usize] != value => {
+                self.marked[i as usize] = value;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Marks every visible entry (the quick filter limits it).
     pub fn mark_all(&mut self, include_dirs: bool) {
         for &i in &self.view {
@@ -354,6 +366,13 @@ mod tests {
         assert_eq!(m.row_count(), 2);
         assert_eq!(row_name(&m, 0), "..");
         assert!(!m.toggle_mark(0), ".. cannot be marked");
+        assert!(!m.set_mark(0, true), ".. cannot be marked");
+        assert!(m.set_mark(1, true));
+        assert!(!m.set_mark(1, true), "already marked: no change");
+        assert!(m.is_marked(1));
+        assert!(m.set_mark(1, false));
+        assert!(!m.is_marked(1));
+        assert!(!m.set_mark(9, true), "row out of range");
     }
 
     #[test]

@@ -510,42 +510,70 @@ mod tests {
         let read = |text: &str| Settings::from_ini(&Ini::parse(text)).window;
         assert_eq!(read(""), None);
         // A key missing, not a number, inverted, too small, absurdly large.
-        assert_eq!(read("[Window]
+        assert_eq!(
+            read(
+                "[Window]
 Left=0
 Top=0
 Right=800
-"), None);
-        assert_eq!(read("[Window]
+"
+            ),
+            None
+        );
+        assert_eq!(
+            read(
+                "[Window]
 Left=x
 Top=0
 Right=800
 Bottom=600
-"), None);
-        assert_eq!(read("[Window]
+"
+            ),
+            None
+        );
+        assert_eq!(
+            read(
+                "[Window]
 Left=800
 Top=0
 Right=0
 Bottom=600
-"), None);
-        assert_eq!(read("[Window]
+"
+            ),
+            None
+        );
+        assert_eq!(
+            read(
+                "[Window]
 Left=0
 Top=0
 Right=50
 Bottom=600
-"), None);
-        assert_eq!(read("[Window]
+"
+            ),
+            None
+        );
+        assert_eq!(
+            read(
+                "[Window]
 Left=0
 Top=0
 Right=9000000
 Bottom=600
-"), None);
+"
+            ),
+            None
+        );
         // Maximized is optional.
-        let p = read("[Window]
+        let p = read(
+            "[Window]
 Left=10
 Top=20
 Right=810
 Bottom=620
-").unwrap();
+",
+        )
+        .unwrap();
         assert_eq!((p.width(), p.height(), p.maximized), (800, 600, false));
     }
 
@@ -564,7 +592,10 @@ Bottom=620
         // On a monitor that is gone (far left): moved in, size kept.
         assert_eq!(p(-1800, 50, -1000, 650).fit_into(work), p(0, 50, 800, 650));
         // Hanging off the bottom-right: pushed back in.
-        assert_eq!(p(1500, 900, 2300, 1500).fit_into(work), p(1120, 440, 1920, 1040));
+        assert_eq!(
+            p(1500, 900, 2300, 1500).fit_into(work),
+            p(1120, 440, 1920, 1040)
+        );
         // Bigger than the work area: shrunk to it.
         assert_eq!(p(-10, -10, 3000, 2000).fit_into(work), p(0, 0, 1920, 1040));
         // Work area with an offset (taskbar on the left, second monitor).

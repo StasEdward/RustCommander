@@ -17,6 +17,7 @@ use crate::darkmode::{self, DarkMode, TitleBarStatus, UndocStatus};
 use crate::dialog::{self, DialogColors};
 use crate::drivebar::{self, Drive, DriveInfo, DriveSlot, IconCache, InfoButton};
 use crate::icons::Icons;
+use crate::inline_edit;
 use crate::listview::{self, COL_ATTR, COL_DATE, COL_EXT, COL_NAME, COL_SIZE};
 use crate::menu::{self, Cmd};
 use crate::search::{self, Feed, WM_APP_SEARCH_FEED, WM_APP_SEARCH_GOTO};
@@ -61,8 +62,8 @@ use windows::Win32::UI::Controls::{
     CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_NOTIFYITEMDRAW, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES,
     ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVIF_IMAGE,
     LVIF_TEXT, LVITEMW, LVN_COLUMNCLICK, LVN_GETDISPINFOW, LVN_ODFINDITEMW, NM_CUSTOMDRAW,
-    NM_DBLCLK, NM_RCLICK, NM_SETFOCUS, NMCUSTOMDRAW, NMHDR, NMLISTVIEW, NMLVCUSTOMDRAW,
-    NMLVDISPINFOW, NMLVFINDITEMW, TCN_SELCHANGE, WM_MOUSELEAVE,
+    NM_DBLCLK, NM_SETFOCUS, NMCUSTOMDRAW, NMHDR, NMLISTVIEW, NMLVCUSTOMDRAW, NMLVDISPINFOW,
+    NMLVFINDITEMW, TCN_SELCHANGE, WM_MOUSELEAVE,
 };
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, AreDpiAwarenessContextsEqual,
@@ -70,12 +71,12 @@ use windows::Win32::UI::HiDpi::{
     GetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, GetKeyboardState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE,
-    TRACKMOUSEEVENT, ToUnicode, TrackMouseEvent, VIRTUAL_KEY, VK_ADD, VK_APPS, VK_BACK, VK_CONTROL,
-    VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F10,
-    VK_F11, VK_F12, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_MENU, VK_MULTIPLY, VK_OEM_5,
-    VK_OEM_COMMA, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_SHIFT, VK_SPACE,
-    VK_SUBTRACT, VK_TAB, VK_UP,
+    GetDoubleClickTime, GetFocus, GetKeyState, GetKeyboardState, ReleaseCapture, SetCapture,
+    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, ToUnicode, TrackMouseEvent, VIRTUAL_KEY, VK_ADD, VK_APPS,
+    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6,
+    VK_F7, VK_F8, VK_F10, VK_F11, VK_F12, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_MENU,
+    VK_MULTIPLY, VK_OEM_5, VK_OEM_COMMA, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU,
+    VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     DLLVERSIONINFO, DefSubclassProc, RemoveWindowSubclass, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC,
@@ -98,6 +99,13 @@ const WM_APP_DIRCHANGED: u32 = WM_APP + 5;
 const WM_APP_DIRSIZE: u32 = WM_APP + 6;
 /// Drive label/space results are waiting in `info_rx`.
 const WM_APP_DRIVEINFO: u32 = WM_APP + 7;
+/// The in-place rename box finished: wparam 1 = accept, 0 = cancel; lparam = the box.
+const WM_APP_INLINE_END: u32 = WM_APP + 8;
+/// List view timers (ids chosen not to clash with the control's own).
+const TIMER_LONG_PRESS: usize = 0x5C01;
+const TIMER_SLOW_CLICK: usize = 0x5C02;
+/// Holding the right button this long opens the context menu instead of marking.
+const LONG_PRESS_MS: u32 = 500;
 /// WM_DEVICECHANGE events that add or remove a volume.
 const DBT_DEVICEARRIVAL: usize = 0x8000;
 const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
@@ -389,6 +397,36 @@ struct MainWindow {
     /// Last frame of the window while neither minimized nor maximized (screen pixels):
     /// saved at exit so the next start opens at the same place.
     normal_rect: Cell<Option<RECT>>,
+    /// Right button held on a list (TC-style: short press marks, drag marks a range,
+    /// long press opens the context menu).
+    right_press: Cell<Option<RightPress>>,
+    /// Click on the cursor row of the focused list: (panel, row) waiting for the
+    /// double-click time to pass before the in-place rename starts.
+    slow_click: Cell<Option<(usize, usize)>>,
+    /// The in-place rename box while it is open.
+    inline_rename: RefCell<Option<InlineRename>>,
+}
+
+#[derive(Clone, Copy)]
+struct RightPress {
+    panel: usize,
+    /// Row pressed on (None: below the last row).
+    row: Option<usize>,
+    /// Row the mouse was last over.
+    last: Option<usize>,
+    /// Set once the mouse left the first row: the mark every row passed over gets.
+    drag: Option<bool>,
+}
+
+struct InlineRename {
+    panel: usize,
+    edit: HWND,
+    base: WPath,
+    /// Name as listed (relative "sub\name" in search feeds): only the part after
+    /// `leaf_start` is edited.
+    name: Vec<u16>,
+    leaf_start: usize,
+    old: String,
 }
 
 pub fn run() -> Result<()> {
@@ -463,6 +501,9 @@ pub fn run() -> Result<()> {
         pending_surrogate: Cell::new(None),
         swallow_char: Cell::new(None),
         normal_rect: Cell::new(None),
+        right_press: Cell::new(None),
+        slow_click: Cell::new(None),
+        inline_rename: RefCell::new(None),
     });
 
     // SAFETY: no preconditions; NULL module name means the exe itself.
@@ -633,7 +674,12 @@ fn fit_to_monitor(p: WindowPlacement, slack: i32) -> WindowPlacement {
         return p;
     }
     let w = mi.rcWork;
-    p.fit_into((w.left - slack, w.top - slack, w.right + slack, w.bottom + slack))
+    p.fit_into((
+        w.left - slack,
+        w.top - slack,
+        w.right + slack,
+        w.bottom + slack,
+    ))
 }
 
 /// Outer window size for a desired client size (in 96-DPI units) at `dpi`.
@@ -737,7 +783,43 @@ unsafe extern "system" fn list_subclass(
     unsafe {
         let app = &*(refdata as *const MainWindow);
         match msg {
+            // TC-style right button: the list's own handling (a modal drag loop, then
+            // NM_RCLICK) is skipped entirely.
+            WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => {
+                app.on_right_down(id, point_from_lparam(lparam));
+                return LRESULT(0);
+            }
+            WM_RBUTTONUP => {
+                app.on_right_up(id);
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE if app.right_press.get().is_some_and(|p| p.panel == id) => {
+                app.on_right_drag(id, point_from_lparam(lparam));
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED => app.cancel_right_press(id),
+            WM_TIMER if wparam.0 == TIMER_LONG_PRESS => {
+                app.on_long_press(id);
+                return LRESULT(0);
+            }
+            WM_TIMER if wparam.0 == TIMER_SLOW_CLICK => {
+                app.on_slow_click(id);
+                return LRESULT(0);
+            }
+            WM_LBUTTONDOWN => {
+                let candidate = app.slow_click_candidate(id, point_from_lparam(lparam));
+                // Returns once the button is released or a drag started.
+                let r = DefSubclassProc(hwnd, msg, wparam, lparam);
+                if let Some(row) = candidate {
+                    app.arm_slow_click(id, row);
+                }
+                return r;
+            }
+            WM_LBUTTONDBLCLK => app.disarm_slow_click(),
+            // The box does not follow the rows: finish the rename before they move.
+            WM_MOUSEWHEEL | WM_VSCROLL | WM_HSCROLL => app.end_inline_rename(true, None),
             WM_KEYDOWN | WM_SYSKEYDOWN => {
+                app.disarm_slow_click();
                 // F10 arrives as WM_SYSKEYDOWN without Alt, so check the Alt state: the
                 // keyboard, or the message's own context bit (bit 29, KF_ALTDOWN).
                 let alt = key_down(VK_MENU) || (msg == WM_SYSKEYDOWN && (lparam.0 >> 29) & 1 == 1);
@@ -1127,8 +1209,13 @@ impl MainWindow {
                 }
                 LRESULT(0)
             }
+            WM_APP_INLINE_END => {
+                self.end_inline_rename(wparam.0 == 1, Some(HWND(lparam.0 as _)));
+                LRESULT(0)
+            }
             WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
-                // Only the command line's edit box and dropdown list are our children.
+                // Our edit children: the command line (edit box and dropdown list) and the
+                // in-place rename box.
                 let Ok(theme) = self.theme.try_borrow() else {
                     // SAFETY: plain forwarding.
                     return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -1301,6 +1388,8 @@ impl MainWindow {
     }
 
     fn layout(&self) {
+        // The rename box is not moved with the rows: finish it first.
+        self.end_inline_rename(true, None);
         let (width, height) = self.client.get();
         if width <= 0 || height <= 0 {
             return;
@@ -3214,16 +3303,23 @@ impl MainWindow {
         self.run_op(idx, op, None, true);
     }
 
-    /// Shift+F6: rename the item under the cursor.
+    /// Shift+F6, or a slow second click on the cursor row: rename the item under the
+    /// cursor in place (TC style). The box covers the name and extension columns and
+    /// starts with the name without its extension selected.
     fn rename(&self, idx: usize) {
+        // Only one box at a time: a box still open elsewhere is accepted first.
+        self.end_inline_rename(true, None);
         let panel = &self.panels[idx];
-        let cursor = listview::cursor(panel.list());
+        let list = panel.list();
+        let Some(row) = listview::cursor(list) else {
+            return;
+        };
         let (base, name, stem_len) = {
             let st = panel.st();
             let Some(base) = st.model.path().cloned() else {
                 return;
             };
-            match cursor.and_then(|r| st.model.row(r)) {
+            match st.model.row(row) {
                 Some(Row::Entry(_, e)) => (base, e.name.to_vec(), e.stem().len()),
                 _ => return,
             }
@@ -3233,27 +3329,292 @@ impl MainWindow {
             .iter()
             .rposition(|&c| c == u16::from(b'\\'))
             .map_or(0, |p| p + 1);
-        let (prefix, leaf) = name.split_at(leaf_start);
         let stem_len = stem_len.saturating_sub(leaf_start);
-        let old = String::from_utf16_lossy(leaf);
-        let Some(new) = self.ask("Rename", "New name:", &old, Some((0, stem_len))) else {
+        let old = String::from_utf16_lossy(&name[leaf_start..]);
+        listview::set_cursor(list, row);
+        let (Some(name_rc), Some(ext_rc)) = (
+            listview::cell_rect(list, row, COL_NAME, true),
+            listview::cell_rect(list, row, COL_EXT, false),
+        ) else {
             return;
         };
-        if new == old {
+        // A little taller than the row, so the text fits inside the border.
+        let pad = scale(2, self.dpi());
+        let mut corners = [
+            POINT {
+                x: name_rc.left,
+                y: name_rc.top - pad,
+            },
+            POINT {
+                x: ext_rc.right.max(name_rc.right),
+                y: name_rc.bottom + pad,
+            },
+        ];
+        // SAFETY: valid HWNDs and points.
+        unsafe {
+            for pt in &mut corners {
+                let _ = ClientToScreen(list, pt);
+                let _ = ScreenToClient(self.hwnd(), pt);
+            }
+        }
+        let rc = RECT {
+            left: corners[0].x,
+            top: corners[0].y,
+            right: corners[1].x,
+            bottom: corners[1].y,
+        };
+        let font = self.theme.borrow().font;
+        match inline_edit::create(
+            self.hwnd(),
+            rc,
+            &old,
+            (0, stem_len),
+            font,
+            self.hwnd(),
+            WM_APP_INLINE_END,
+        ) {
+            Ok(edit) => {
+                *self.inline_rename.borrow_mut() = Some(InlineRename {
+                    panel: idx,
+                    edit,
+                    base,
+                    name,
+                    leaf_start,
+                    old,
+                });
+            }
+            Err(e) => self.set_error(idx, format!("Rename: {}", e.message().trim_end())),
+        }
+    }
+
+    /// Closes the rename box. `from` is the box that asked (a late request from a box
+    /// that is already gone is ignored); None closes whatever box is open.
+    fn end_inline_rename(&self, accept: bool, from: Option<HWND>) {
+        let r = {
+            let Ok(mut slot) = self.inline_rename.try_borrow_mut() else {
+                return;
+            };
+            match &*slot {
+                Some(r) if from.is_none_or(|h| h == r.edit) => slot.take(),
+                _ => None,
+            }
+        };
+        let Some(r) = r else {
+            return;
+        };
+        let new = inline_edit::text(r.edit);
+        // SAFETY: valid HWNDs. Focus goes back to the list before the box is destroyed
+        // (its WM_KILLFOCUS then posts a request that finds no box and is ignored).
+        unsafe {
+            if GetFocus() == r.edit {
+                let _ = SetFocus(Some(self.panels[r.panel].list()));
+            }
+            let _ = DestroyWindow(r.edit);
+        }
+        let new = new.trim();
+        if !accept || new.is_empty() || new == r.old {
             return;
         }
-        if new.contains(['\\', '/']) {
-            self.set_error(idx, "Rename: the name must not contain a path".into());
+        if !inline_edit::is_valid_name(new) {
+            self.set_error(
+                r.panel,
+                "Rename: a name cannot contain \\ / : * ? \" < > |".into(),
+            );
             return;
         }
         let new_w: Vec<u16> = new.encode_utf16().collect();
         let op = FileOp::Rename {
-            source: base.join(&name).as_wide().to_vec(),
+            source: r.base.join(&r.name).as_wide().to_vec(),
             new_name: new_w.clone(),
         };
-        let mut focus = prefix.to_vec();
+        let mut focus = r.name[..r.leaf_start].to_vec();
         focus.extend_from_slice(&new_w);
-        self.run_op(idx, op, Some(focus), false);
+        self.run_op(r.panel, op, Some(focus), false);
+    }
+
+    // ----- TC-style mouse: right button marks, slow click renames ---------------------
+
+    fn on_right_down(&self, idx: usize, pt: POINT) {
+        self.disarm_slow_click();
+        let list = self.panels[idx].list();
+        let row = listview::hit_test(list, pt).map(|(r, _)| r);
+        // SAFETY: valid HWND. Activates the panel (NM_SETFOCUS) like any click.
+        unsafe {
+            let _ = SetFocus(Some(list));
+        }
+        if let Some(r) = row {
+            listview::set_cursor(list, r);
+        }
+        self.right_press.set(Some(RightPress {
+            panel: idx,
+            row,
+            last: row,
+            drag: None,
+        }));
+        // SAFETY: valid HWND; the capture is released on button up, the timer killed.
+        unsafe {
+            SetCapture(list);
+            SetTimer(Some(list), TIMER_LONG_PRESS, LONG_PRESS_MS, None);
+        }
+    }
+
+    /// Dragging with the right button held marks (or unmarks) every row passed over:
+    /// the first row's mark is inverted and that state is given to all of them.
+    fn on_right_drag(&self, idx: usize, pt: POINT) {
+        let Some(mut p) = self.right_press.get() else {
+            return;
+        };
+        let (Some(start), Some(last)) = (p.row, p.last) else {
+            return;
+        };
+        let list = self.panels[idx].list();
+        let Some(row) = listview::row_for_drag(list, pt.y) else {
+            return;
+        };
+        let value = match p.drag {
+            Some(v) => v,
+            None if row == last => return,
+            None => {
+                // SAFETY: valid HWND. No long press once a drag started.
+                unsafe {
+                    let _ = KillTimer(Some(list), TIMER_LONG_PRESS);
+                }
+                !self.panels[idx].st().model.is_marked(start)
+            }
+        };
+        {
+            let mut st = self.panels[idx].st_mut();
+            for r in last.min(row)..=last.max(row) {
+                st.model.set_mark(r, value);
+            }
+        }
+        listview::set_cursor(list, row);
+        listview::invalidate(list);
+        self.invalidate_chrome(idx);
+        p.drag = Some(value);
+        p.last = Some(row);
+        self.right_press.set(Some(p));
+    }
+
+    fn on_right_up(&self, idx: usize) {
+        let p = self.right_press.take();
+        let list = self.panels[idx].list();
+        // SAFETY: valid HWND. right_press is already cleared, so the resulting
+        // WM_CAPTURECHANGED does nothing.
+        unsafe {
+            let _ = KillTimer(Some(list), TIMER_LONG_PRESS);
+            let _ = ReleaseCapture();
+        }
+        // A short press without a drag toggles the mark of the row.
+        if let Some(RightPress {
+            row: Some(r),
+            drag: None,
+            ..
+        }) = p
+        {
+            self.toggle_mark(idx, r);
+        }
+    }
+
+    /// The right button is still down after LONG_PRESS_MS: Explorer context menu for the
+    /// marked items (if the row is marked) or the row itself, as on a plain right click.
+    fn on_long_press(&self, idx: usize) {
+        let list = self.panels[idx].list();
+        // SAFETY: valid HWND.
+        unsafe {
+            let _ = KillTimer(Some(list), TIMER_LONG_PRESS);
+        }
+        let Some(p) = self.right_press.take() else {
+            return;
+        };
+        if p.drag.is_some() {
+            return;
+        }
+        let mut pt = POINT::default();
+        // SAFETY: valid out pointer; right_press is cleared, so WM_CAPTURECHANGED from
+        // ReleaseCapture does nothing.
+        unsafe {
+            let _ = ReleaseCapture();
+            if GetCursorPos(&mut pt).is_err() {
+                return;
+            }
+        }
+        // The button is still held: open the menu just off the pointer, so releasing it
+        // does not pick the item under the pointer (the menu tracks the right button).
+        let off = scale(2, self.dpi());
+        pt.x += off;
+        pt.y += off;
+        self.context_menu(idx, pt);
+    }
+
+    fn cancel_right_press(&self, idx: usize) {
+        if self.right_press.get().is_some_and(|p| p.panel == idx) {
+            self.right_press.set(None);
+            // SAFETY: valid HWND.
+            unsafe {
+                let _ = KillTimer(Some(self.panels[idx].list()), TIMER_LONG_PRESS);
+            }
+        }
+    }
+
+    /// A plain left click on the name of the row that already has the cursor, in the
+    /// list that already has the focus, may start an in-place rename.
+    fn slow_click_candidate(&self, idx: usize, pt: POINT) -> Option<usize> {
+        let list = self.panels[idx].list();
+        // SAFETY: no preconditions.
+        if unsafe { GetFocus() } != list
+            || key_down(VK_SHIFT)
+            || key_down(VK_CONTROL)
+            || key_down(VK_MENU)
+        {
+            return None;
+        }
+        let (row, col) = listview::hit_test(list, pt)?;
+        if (col != COL_NAME && col != COL_EXT) || listview::cursor(list) != Some(row) {
+            return None;
+        }
+        matches!(
+            self.panels[idx].try_st()?.model.row(row),
+            Some(Row::Entry(..))
+        )
+        .then_some(row)
+    }
+
+    /// Starts the rename only after the double-click time, so a double click still opens.
+    fn arm_slow_click(&self, idx: usize, row: usize) {
+        let list = self.panels[idx].list();
+        if listview::cursor(list) != Some(row) {
+            return;
+        }
+        self.slow_click.set(Some((idx, row)));
+        // SAFETY: valid HWND; no preconditions.
+        unsafe {
+            SetTimer(Some(list), TIMER_SLOW_CLICK, GetDoubleClickTime(), None);
+        }
+    }
+
+    fn disarm_slow_click(&self) {
+        if let Some((idx, _)) = self.slow_click.take() {
+            // SAFETY: valid HWND.
+            unsafe {
+                let _ = KillTimer(Some(self.panels[idx].list()), TIMER_SLOW_CLICK);
+            }
+        }
+    }
+
+    fn on_slow_click(&self, idx: usize) {
+        let list = self.panels[idx].list();
+        // SAFETY: valid HWND.
+        unsafe {
+            let _ = KillTimer(Some(list), TIMER_SLOW_CLICK);
+        }
+        let Some((panel, row)) = self.slow_click.take() else {
+            return;
+        };
+        // SAFETY: no preconditions.
+        if panel == idx && listview::cursor(list) == Some(row) && unsafe { GetFocus() } == list {
+            self.rename(idx);
+        }
     }
 
     /// F7: new folder in the active panel.
@@ -4104,13 +4465,6 @@ impl MainWindow {
                 self.set_sort_column(idx, nm.iSubItem.max(0) as usize);
             }
             NM_DBLCLK => self.open_cursor(idx),
-            NM_RCLICK => {
-                let mut pt = POINT::default();
-                // SAFETY: valid out pointer.
-                if unsafe { GetCursorPos(&mut pt) }.is_ok() {
-                    self.context_menu(idx, pt);
-                }
-            }
             NM_SETFOCUS => {
                 self.active.set(idx);
                 self.invalidate_chrome(0);

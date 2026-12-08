@@ -11,6 +11,7 @@ mod dialog;
 mod drivebar;
 #[cfg(windows)]
 mod icons;
+mod inline_edit;
 #[cfg(windows)]
 mod listview;
 #[cfg(windows)]
