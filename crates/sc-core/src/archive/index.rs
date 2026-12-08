@@ -1,0 +1,694 @@
+//! The listing of an archive as folders: every entry normalized and sanitized, missing
+//! parent folders synthesized, name collisions resolved, links classified. Built once per
+//! archive (see `cache`), then every folder listing is a hash lookup.
+
+use super::{E_NOT_ARCHIVE, Format, detect_by_content, names};
+use crate::entry::Entry;
+use crate::path::WPath;
+use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
+
+/// Where an entry's data is, for the reader that extracts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Locator {
+    /// Index in the zip central directory.
+    Zip(usize),
+    /// Index in the 7z archive's file list.
+    SevenZ(usize),
+    /// Position in a tar stream: the entry's ordinal and (for an uncompressed tar) the
+    /// byte offset of its data.
+    Tar { ordinal: u64, data_offset: u64 },
+    /// A hard link whose target is not in the archive: extracting it fails.
+    Missing,
+    /// A folder (nothing to read).
+    Folder,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkKind {
+    /// A symbolic link with its target text: listed, never extracted.
+    Symlink(String),
+    /// A hard link (tar) to another entry, whose contents it shares.
+    Hard(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct IndexEntry {
+    /// Sanitized name, unpacked size, mtime (FILETIME, UTC) and attributes.
+    pub entry: Entry,
+    pub locator: Locator,
+    pub link: Option<LinkKind>,
+    /// The entry's data is encrypted: extracting it gives `E_ENCRYPTED`.
+    pub encrypted: bool,
+}
+
+/// One entry as a format reader reports it, before normalization.
+#[derive(Debug, Clone)]
+pub(crate) struct RawEntry {
+    pub name: String,
+    pub kind: RawKind,
+    pub size: u64,
+    /// FILETIME (UTC), 0 when unknown.
+    pub mtime: u64,
+    /// Windows attributes (read-only, hidden, system, archive); the directory bit is set
+    /// by the index from `kind`.
+    pub attrs: u32,
+    pub locator: Locator,
+    pub encrypted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RawKind {
+    File,
+    Dir,
+    Symlink(String),
+    HardLink(String),
+    /// Devices, FIFOs and other entries that are not shown.
+    Special,
+}
+
+pub struct ArchiveIndex {
+    pub format: Format,
+    /// Folder (upper-cased inner path, "" = root) → its entries.
+    folders: HashMap<Vec<u16>, Vec<IndexEntry>>,
+}
+
+const SEP: u16 = b'\\' as u16;
+/// IO_REPARSE_TAG_SYMLINK: symbolic links inside archives show as links in the panel.
+const TAG_SYMLINK: u32 = 0xA000_000C;
+
+fn upper(s: &[u16]) -> Vec<u16> {
+    String::from_utf16_lossy(s)
+        .to_uppercase()
+        .encode_utf16()
+        .collect()
+}
+
+fn join(parent: &[u16], name: &[u16]) -> Vec<u16> {
+    let mut p = parent.to_vec();
+    if !p.is_empty() {
+        p.push(SEP);
+    }
+    p.extend_from_slice(name);
+    p
+}
+
+impl ArchiveIndex {
+    /// Entries of the folder `inner` (components joined by `\`, "" = root).
+    pub fn list(&self, inner: &[u16]) -> Option<&[IndexEntry]> {
+        self.folders.get(&upper(inner)).map(Vec::as_slice)
+    }
+
+    /// `inner` itself and, for a folder, everything below it, with inner paths. Folders
+    /// come before their contents.
+    pub fn subtree(&self, inner: &[u16]) -> Vec<(Vec<u16>, &IndexEntry)> {
+        let mut out = Vec::new();
+        let Some(top) = self.get(inner) else {
+            return out;
+        };
+        out.push((inner.to_vec(), top));
+        if top.entry.is_dir() {
+            self.collect(inner, &mut out);
+        }
+        out
+    }
+
+    fn collect<'a>(&'a self, dir: &[u16], out: &mut Vec<(Vec<u16>, &'a IndexEntry)>) {
+        for e in self.list(dir).unwrap_or_default() {
+            let path = join(dir, &e.entry.name);
+            out.push((path.clone(), e));
+            if e.entry.is_dir() {
+                self.collect(&path, out);
+            }
+        }
+    }
+
+    /// Sum of the unpacked sizes of all files in the subtrees of `items`.
+    pub fn total_declared(&self, items: &[Vec<u16>]) -> u64 {
+        items
+            .iter()
+            .flat_map(|i| self.subtree(i))
+            .filter(|(_, e)| !e.entry.is_dir())
+            .map(|(_, e)| e.entry.size)
+            .sum()
+    }
+
+    /// The entry at `inner` (a file or folder), if any.
+    pub fn get(&self, inner: &[u16]) -> Option<&IndexEntry> {
+        let split = inner.iter().rposition(|&c| c == SEP);
+        let (parent, name) = match split {
+            Some(i) => (&inner[..i], &inner[i + 1..]),
+            None => (&inner[..0], inner),
+        };
+        let key = upper(name);
+        self.list(parent)?
+            .iter()
+            .find(|e| upper(&e.entry.name) == key)
+    }
+}
+
+/// Reads the archive's catalogue and builds its index. Errors are archive HRESULTs
+/// (`E_NOT_ARCHIVE`, `E_DAMAGED`, `E_ENCRYPTED`) or Win32 HRESULTs for I/O failures.
+pub fn build_index(path: &WPath, cancel: &AtomicBool) -> Result<ArchiveIndex, i32> {
+    // Open first so a missing or locked file reports its own error, not "not an archive".
+    drop(super::open_read(path).map_err(|e| super::io_hr(&e))?);
+    let format = detect_by_content(path).ok_or(E_NOT_ARCHIVE)?;
+    let raw = match format {
+        Format::Zip => super::zip_reader::read_zip(path, format, cancel)?,
+        Format::SevenZ => super::sevenz_reader::read_7z(path, format, cancel)?,
+        _ => super::tar_reader::read_tar(path, format, cancel)?,
+    };
+    Ok(from_raw(format, raw))
+}
+
+/// A folder while the index is being built: children in archive order, looked up by
+/// their upper-cased name. A node can be a folder and hold files of the same name.
+#[derive(Default)]
+struct Dir {
+    children: Vec<Node>,
+    by_key: HashMap<String, usize>,
+    /// Date and attributes of an explicit folder entry (synthesized folders have none).
+    meta: Option<(u64, u32)>,
+}
+
+struct Node {
+    name: String,
+    dir: Option<Dir>,
+    /// Files whose sanitized name matches this node (case-insensitively), each with its
+    /// own spelling.
+    files: Vec<(String, RawEntry)>,
+}
+
+impl Dir {
+    fn node(&mut self, name: &str) -> &mut Node {
+        let key = name.to_uppercase();
+        let i = match self.by_key.get(&key) {
+            Some(&i) => i,
+            None => {
+                self.children.push(Node {
+                    name: name.to_string(),
+                    dir: None,
+                    files: Vec::new(),
+                });
+                self.by_key.insert(key, self.children.len() - 1);
+                self.children.len() - 1
+            }
+        };
+        &mut self.children[i]
+    }
+
+    fn dir(&mut self, name: &str) -> &mut Dir {
+        self.node(name).dir.get_or_insert_with(Dir::default)
+    }
+}
+
+fn hidden_noise(comps: &[String]) -> bool {
+    comps
+        .first()
+        .is_some_and(|c| c.eq_ignore_ascii_case("__MACOSX"))
+        || comps
+            .last()
+            .is_some_and(|c| c.eq_ignore_ascii_case(".DS_Store"))
+}
+
+pub(crate) fn from_raw(format: Format, raw: Vec<RawEntry>) -> ArchiveIndex {
+    // Files by normalized path, for resolving hard links.
+    let mut files: HashMap<String, (Locator, u64, u64)> = HashMap::new();
+    let mut entries = Vec::with_capacity(raw.len());
+    for r in raw {
+        if r.kind == RawKind::Special {
+            continue;
+        }
+        let Some(comps) = names::normalize(&r.name) else {
+            continue;
+        };
+        if hidden_noise(&comps) {
+            continue;
+        }
+        if r.kind == RawKind::File {
+            files.insert(
+                comps.join("\\").to_uppercase(),
+                (r.locator, r.size, r.mtime),
+            );
+        }
+        entries.push((comps, r));
+    }
+    let mut root = Dir::default();
+    for (comps, mut r) in entries {
+        if let RawKind::HardLink(target) = &r.kind {
+            let key = names::normalize(target).map(|c| c.join("\\").to_uppercase());
+            match key.and_then(|k| files.get(&k)) {
+                Some(&(loc, size, mtime)) => {
+                    r.locator = loc;
+                    r.size = size;
+                    r.mtime = mtime;
+                }
+                None => {
+                    r.locator = Locator::Missing;
+                    r.size = 0;
+                }
+            }
+        }
+        let (last, parents) = comps.split_last().expect("normalize never returns empty");
+        let mut dir = &mut root;
+        for c in parents {
+            dir = dir.dir(c);
+        }
+        if r.kind == RawKind::Dir {
+            dir.dir(last).meta = Some((r.mtime, r.attrs));
+        } else {
+            dir.node(last).files.push((last.clone(), r));
+        }
+    }
+    let mut folders = HashMap::new();
+    emit(&root, &[], &mut folders);
+    ArchiveIndex { format, folders }
+}
+
+/// Gives a name not used yet in this folder (case-insensitive): `name`, or `name (2)`…
+fn unique(name: &str, is_dir: bool, used: &mut std::collections::HashSet<Vec<u16>>) -> Vec<u16> {
+    let w: Vec<u16> = name.encode_utf16().collect();
+    let pick = if used.contains(&upper(&w)) {
+        crate::copy::names::auto_rename(&w, is_dir, &|n| used.contains(&upper(n)))
+    } else {
+        w
+    };
+    used.insert(upper(&pick));
+    pick
+}
+
+/// Writes the listing of `dir` (at inner path `path`) and its subfolders into `out`.
+/// Returns the newest date in it, used for synthesized folders.
+fn emit(dir: &Dir, path: &[u16], out: &mut HashMap<Vec<u16>, Vec<IndexEntry>>) -> u64 {
+    use crate::entry::{ATTR_DIRECTORY, ATTR_REPARSE_POINT};
+    let mut used = std::collections::HashSet::new();
+    let mut list = Vec::new();
+    let mut newest = 0;
+    for node in &dir.children {
+        if let Some(sub) = &node.dir {
+            let name = unique(&node.name, true, &mut used);
+            let inner_newest = emit(sub, &join(path, &name), out);
+            let (mtime, attrs) = sub.meta.unwrap_or((inner_newest, 0));
+            newest = newest.max(mtime);
+            list.push(IndexEntry {
+                entry: Entry::new(
+                    &name,
+                    0,
+                    mtime,
+                    (attrs & !ATTR_REPARSE_POINT) | ATTR_DIRECTORY,
+                ),
+                locator: Locator::Folder,
+                link: None,
+                encrypted: false,
+            });
+        }
+        for (fname, r) in &node.files {
+            let name = unique(fname, false, &mut used);
+            newest = newest.max(r.mtime);
+            let attrs = r.attrs & !(ATTR_DIRECTORY | ATTR_REPARSE_POINT);
+            let (attrs, link) = match &r.kind {
+                RawKind::Symlink(t) => (
+                    attrs | ATTR_REPARSE_POINT,
+                    Some(LinkKind::Symlink(t.clone())),
+                ),
+                RawKind::HardLink(t) => (attrs, Some(LinkKind::Hard(t.clone()))),
+                _ => (attrs, None),
+            };
+            let mut entry = Entry::new(&name, r.size, r.mtime, attrs);
+            if link
+                .as_ref()
+                .is_some_and(|l| matches!(l, LinkKind::Symlink(_)))
+            {
+                entry.reparse_tag = TAG_SYMLINK;
+            }
+            list.push(IndexEntry {
+                entry,
+                locator: r.locator,
+                link,
+                encrypted: r.encrypted,
+            });
+        }
+    }
+    out.insert(upper(path), list);
+    newest
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::archive::{E_DAMAGED, E_ENCRYPTED};
+    use std::io::Write;
+
+    pub(crate) fn w(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    pub(crate) struct TempDir(pub std::path::PathBuf);
+    impl TempDir {
+        pub(crate) fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("sc-arc-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            TempDir(p)
+        }
+        pub(crate) fn file(&self, name: &str) -> std::path::PathBuf {
+            self.0.join(name)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub(crate) fn wpath(p: &std::path::Path) -> WPath {
+        WPath::parse(&p.to_string_lossy()).unwrap()
+    }
+
+    /// The standard test tree: `a\b\c.txt` ("hello c"), `d.txt` ("dd"), empty folder `e`.
+    pub(crate) fn make_zip(p: &std::path::Path) {
+        let mut z = zip::ZipWriter::new(std::fs::File::create(p).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        z.start_file("a/b/c.txt", o).unwrap();
+        z.write_all(b"hello c").unwrap();
+        z.start_file("d.txt", o).unwrap();
+        z.write_all(b"dd").unwrap();
+        z.add_directory("e/", o).unwrap();
+        z.finish().unwrap();
+    }
+
+    pub(crate) fn tar_tree() -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        let mut add = |name: &str, data: &[u8]| {
+            let mut h = tar::Header::new_ustar();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_mtime(1_700_000_000);
+            h.set_cksum();
+            b.append_data(&mut h, name, data).unwrap();
+        };
+        add("a/b/c.txt", b"hello c");
+        add("d.txt", b"dd");
+        let mut h = tar::Header::new_ustar();
+        h.set_entry_type(tar::EntryType::Directory);
+        h.set_size(0);
+        h.set_mode(0o755);
+        h.set_cksum();
+        b.append_data(&mut h, "e/", &[][..]).unwrap();
+        b.into_inner().unwrap()
+    }
+
+    pub(crate) fn make_7z(p: &std::path::Path) {
+        use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
+        let mut wr = ArchiveWriter::create(p).unwrap();
+        wr.push_archive_entry(ArchiveEntry::new_directory("a"), None::<&[u8]>)
+            .unwrap();
+        wr.push_archive_entry(ArchiveEntry::new_directory("a/b"), None::<&[u8]>)
+            .unwrap();
+        wr.push_archive_entry(ArchiveEntry::new_file("a/b/c.txt"), Some(&b"hello c"[..]))
+            .unwrap();
+        wr.push_archive_entry(ArchiveEntry::new_file("d.txt"), Some(&b"dd"[..]))
+            .unwrap();
+        wr.push_archive_entry(ArchiveEntry::new_directory("e"), None::<&[u8]>)
+            .unwrap();
+        wr.finish().unwrap();
+    }
+
+    fn names_of(ix: &ArchiveIndex, inner: &str) -> Vec<String> {
+        let mut v: Vec<String> = ix
+            .list(&w(inner))
+            .unwrap_or_default()
+            .iter()
+            .map(|e| String::from_utf16_lossy(&e.entry.name))
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn index_of(p: &std::path::Path) -> ArchiveIndex {
+        build_index(&wpath(p), &AtomicBool::new(false)).unwrap()
+    }
+
+    fn raw(name: &str, kind: RawKind) -> RawEntry {
+        RawEntry {
+            name: name.into(),
+            kind,
+            size: 1,
+            mtime: 0,
+            attrs: 0,
+            locator: Locator::Zip(0),
+            encrypted: false,
+        }
+    }
+
+    #[test]
+    fn lists_nested_zip_with_synth_folders() {
+        let t = TempDir::new("nested");
+        let p = t.file("t.zip");
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&p).unwrap());
+        z.start_file("a/b/c.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        z.write_all(b"hello c").unwrap();
+        z.finish().unwrap();
+        let ix = index_of(&p);
+        assert_eq!(ix.format, Format::Zip);
+        assert_eq!(names_of(&ix, ""), ["a"]);
+        assert!(ix.list(&w("")).unwrap()[0].entry.is_dir());
+        assert_eq!(names_of(&ix, "a"), ["b"]);
+        let c = &ix.list(&w("A\\B")).unwrap()[0];
+        assert_eq!(String::from_utf16_lossy(&c.entry.name), "c.txt");
+        assert_eq!(c.entry.size, 7);
+        assert!(c.entry.mtime > 0);
+        assert!(!c.entry.is_dir());
+    }
+
+    #[test]
+    fn hides_macos_noise() {
+        let ix = from_raw(
+            Format::Zip,
+            vec![
+                raw("__MACOSX/x", RawKind::File),
+                raw("a/.DS_Store", RawKind::File),
+                raw("a/ok.txt", RawKind::File),
+            ],
+        );
+        assert_eq!(names_of(&ix, ""), ["a"]);
+        assert_eq!(names_of(&ix, "a"), ["ok.txt"]);
+    }
+
+    #[test]
+    fn case_collision_and_file_folder_clash() {
+        let ix = from_raw(
+            Format::Zip,
+            vec![
+                raw("a.txt", RawKind::File),
+                raw("A.TXT", RawKind::File),
+                raw("x", RawKind::File),
+                raw("x/y", RawKind::File),
+            ],
+        );
+        let names = names_of(&ix, "");
+        assert_eq!(names.len(), 4, "{names:?}");
+        assert!(names.contains(&"a.txt".to_string()));
+        assert!(names.contains(&"A (2).TXT".to_string()), "{names:?}");
+        assert!(names.contains(&"x".to_string()));
+        assert!(names.contains(&"x (2)".to_string()), "{names:?}");
+        let x_dir = ix
+            .list(&w(""))
+            .unwrap()
+            .iter()
+            .find(|e| e.entry.is_dir())
+            .unwrap();
+        assert_eq!(String::from_utf16_lossy(&x_dir.entry.name), "x");
+        assert_eq!(names_of(&ix, "x"), ["y"]);
+    }
+
+    #[test]
+    fn empty_and_folder_only_archives() {
+        let t = TempDir::new("empty");
+        let p = t.file("e.zip");
+        zip::ZipWriter::new(std::fs::File::create(&p).unwrap())
+            .finish()
+            .unwrap();
+        assert!(index_of(&p).list(&w("")).unwrap().is_empty());
+        let ix = from_raw(
+            Format::Zip,
+            vec![raw("only/", RawKind::Dir), raw("only/sub", RawKind::Dir)],
+        );
+        assert_eq!(names_of(&ix, ""), ["only"]);
+        assert_eq!(names_of(&ix, "only"), ["sub"]);
+        assert!(ix.list(&w("only\\sub")).unwrap().is_empty());
+    }
+
+    /// A zip written by hand with a CP437 name (0x81 = 'ü') and no UTF-8 flag.
+    #[test]
+    fn cp437_names_decode() {
+        let name: &[u8] = b"m\x81ller.txt";
+        let data: &[u8] = b"x";
+        let crc = {
+            let mut c = flate2::Crc::new();
+            c.update(data);
+            c.sum()
+        };
+        let mut z = Vec::new();
+        let local = |z: &mut Vec<u8>| {
+            z.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            z.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0x21, 0]); // ver, flags=0, stored, time, date
+            z.extend_from_slice(&crc.to_le_bytes());
+            z.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            z.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            z.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z.extend_from_slice(name);
+            z.extend_from_slice(data);
+        };
+        local(&mut z);
+        let cd_start = z.len() as u32;
+        z.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        z.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0x21, 0]);
+        z.extend_from_slice(&crc.to_le_bytes());
+        z.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        z.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]); // extra, comment, disk, internal attrs
+        z.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        z.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+        z.extend_from_slice(name);
+        let cd_len = z.len() as u32 - cd_start;
+        z.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        z.extend_from_slice(&[0, 0, 0, 0, 1, 0, 1, 0]);
+        z.extend_from_slice(&cd_len.to_le_bytes());
+        z.extend_from_slice(&cd_start.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        let t = TempDir::new("cp437");
+        let p = t.file("old.zip");
+        std::fs::write(&p, z).unwrap();
+        assert_eq!(names_of(&index_of(&p), ""), ["müller.txt"]);
+    }
+
+    #[test]
+    fn tar_links_and_specials() {
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_ustar();
+        h.set_size(5);
+        h.set_cksum();
+        b.append_data(&mut h, "real.txt", &b"12345"[..]).unwrap();
+        let mut link = |ty: tar::EntryType, name: &str, target: &str| {
+            let mut h = tar::Header::new_ustar();
+            h.set_entry_type(ty);
+            h.set_size(0);
+            h.set_link_name(target).unwrap();
+            h.set_cksum();
+            b.append_data(&mut h, name, &[][..]).unwrap();
+        };
+        link(tar::EntryType::Link, "hard.txt", "real.txt");
+        link(tar::EntryType::Symlink, "sym", "real.txt");
+        link(tar::EntryType::Link, "dangling", "nowhere.txt");
+        let mut h = tar::Header::new_ustar();
+        h.set_entry_type(tar::EntryType::Fifo);
+        h.set_size(0);
+        h.set_cksum();
+        b.append_data(&mut h, "pipe", &[][..]).unwrap();
+        let t = TempDir::new("links");
+        let p = t.file("l.tar");
+        std::fs::write(&p, b.into_inner().unwrap()).unwrap();
+        let ix = index_of(&p);
+        assert_eq!(
+            names_of(&ix, ""),
+            ["dangling", "hard.txt", "real.txt", "sym"]
+        );
+        let hard = ix.get(&w("hard.txt")).unwrap();
+        let real = ix.get(&w("real.txt")).unwrap();
+        assert_eq!(hard.link, Some(LinkKind::Hard("real.txt".into())));
+        assert_eq!(hard.entry.size, 5);
+        assert_eq!(hard.locator, real.locator);
+        let sym = ix.get(&w("sym")).unwrap();
+        assert_eq!(sym.link, Some(LinkKind::Symlink("real.txt".into())));
+        assert_eq!(ix.get(&w("dangling")).unwrap().locator, Locator::Missing);
+    }
+
+    #[test]
+    fn tar_gz_bz2_xz_and_7z_list() {
+        let t = TempDir::new("formats");
+        let tarb = tar_tree();
+        let write = |name: &str, f: &dyn Fn(std::fs::File)| {
+            let p = t.file(name);
+            f(std::fs::File::create(&p).unwrap());
+            p
+        };
+        let plain = write("t.tar", &|mut f| f.write_all(&tarb).unwrap());
+        let gz = write("t.tgz", &|f| {
+            let mut e = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            e.write_all(&tarb).unwrap();
+            e.finish().unwrap();
+        });
+        let bz = write("t.tbz", &|f| {
+            let mut e = bzip2::write::BzEncoder::new(f, bzip2::Compression::default());
+            e.write_all(&tarb).unwrap();
+            e.finish().unwrap();
+        });
+        let xz = write("t.txz", &|f| {
+            let mut e = lzma_rust2::XzWriter::new(f, lzma_rust2::XzOptions::default()).unwrap();
+            e.write_all(&tarb).unwrap();
+            e.finish().unwrap();
+        });
+        let sz = t.file("t.7z");
+        make_7z(&sz);
+        let zp = t.file("t.zip");
+        make_zip(&zp);
+        for (p, fmt) in [
+            (&plain, Format::Tar),
+            (&gz, Format::TarGz),
+            (&bz, Format::TarBz2),
+            (&xz, Format::TarXz),
+            (&sz, Format::SevenZ),
+            (&zp, Format::Zip),
+        ] {
+            let ix = index_of(p);
+            assert_eq!(ix.format, fmt);
+            assert_eq!(names_of(&ix, ""), ["a", "d.txt", "e"], "{fmt:?}");
+            assert_eq!(names_of(&ix, "a\\b"), ["c.txt"], "{fmt:?}");
+            assert_eq!(ix.get(&w("a\\b\\c.txt")).unwrap().entry.size, 7, "{fmt:?}");
+            assert_eq!(ix.total_declared(&[w("a"), w("d.txt")]), 9, "{fmt:?}");
+            let sub: Vec<String> = ix
+                .subtree(&w("a"))
+                .iter()
+                .map(|(p, _)| String::from_utf16_lossy(p))
+                .collect();
+            assert_eq!(sub, ["a", "a\\b", "a\\b\\c.txt"], "{fmt:?}");
+        }
+    }
+
+    #[test]
+    fn encrypted_zip_entry_marked() {
+        let ix = from_raw(
+            Format::Zip,
+            vec![RawEntry {
+                encrypted: true,
+                ..raw("secret.txt", RawKind::File)
+            }],
+        );
+        assert!(ix.get(&w("secret.txt")).unwrap().encrypted);
+        let _ = E_ENCRYPTED;
+    }
+
+    #[test]
+    fn not_an_archive_errors() {
+        let t = TempDir::new("bad");
+        let txt = t.file("x.zip");
+        std::fs::write(&txt, "not a zip at all").unwrap();
+        assert_eq!(
+            build_index(&wpath(&txt), &AtomicBool::new(false)).err(),
+            Some(E_NOT_ARCHIVE)
+        );
+        let good = t.file("g.zip");
+        make_zip(&good);
+        let bytes = std::fs::read(&good).unwrap();
+        let cut = t.file("cut.zip");
+        std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
+        assert_eq!(
+            build_index(&wpath(&cut), &AtomicBool::new(false)).err(),
+            Some(E_DAMAGED)
+        );
+    }
+}

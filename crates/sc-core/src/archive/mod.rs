@@ -1,7 +1,13 @@
 //! Read-only access to archives (zip, 7z, tar, tar.gz/bz2/xz) so a panel can browse them
 //! like folders and the copy engine can extract from them.
 
+pub mod index;
 pub mod names;
+mod sevenz_reader;
+mod tar_reader;
+mod zip_reader;
+
+pub use index::{ArchiveIndex, IndexEntry, LinkKind, Locator, build_index};
 
 use crate::path::WPath;
 
@@ -95,6 +101,55 @@ pub(crate) fn open_read(path: &WPath) -> std::io::Result<std::fs::File> {
     let wide = path.to_extended();
     let os = String::from_utf16_lossy(&wide[..wide.len().saturating_sub(1)]);
     std::fs::File::open(os)
+}
+
+/// HRESULT for an I/O error (HRESULT_FROM_WIN32 of the OS code, E_FAIL without one).
+pub(crate) fn io_hr(e: &std::io::Error) -> i32 {
+    match e.raw_os_error() {
+        Some(code) if code > 0 => (0x8007_0000_u32 | (code as u32 & 0xFFFF)) as i32,
+        _ => 0x8000_4005_u32 as i32,
+    }
+}
+
+/// FILETIME (UTC) for Unix seconds; 0 for dates before 1601 or unknown.
+pub(crate) fn unix_to_filetime(secs: i64) -> u64 {
+    const EPOCH_DIFF: i64 = 11_644_473_600;
+    u64::try_from(secs.saturating_add(EPOCH_DIFF))
+        .map(|s| s.saturating_mul(10_000_000))
+        .unwrap_or(0)
+}
+
+/// FILETIME (UTC) for a local date and time as stored in zip (DOS) headers; 0 when the
+/// date is invalid.
+#[cfg(windows)]
+pub(crate) fn local_to_filetime(y: u16, mo: u8, d: u8, h: u8, mi: u8, s: u8) -> u64 {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime};
+    let local = SYSTEMTIME {
+        wYear: y,
+        wMonth: u16::from(mo),
+        wDay: u16::from(d),
+        wHour: u16::from(h),
+        wMinute: u16::from(mi),
+        wSecond: u16::from(s),
+        ..Default::default()
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut ft = FILETIME::default();
+    // SAFETY: plain conversions between stack structs; None = the current time zone.
+    unsafe {
+        if TzSpecificLocalTimeToSystemTime(None, &local, &mut utc).is_err()
+            || SystemTimeToFileTime(&utc, &mut ft).is_err()
+        {
+            return 0;
+        }
+    }
+    (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn local_to_filetime(_: u16, _: u8, _: u8, _: u8, _: u8, _: u8) -> u64 {
+    0
 }
 
 /// Reads until `buf` is full or the stream ends (errors count as the end).
