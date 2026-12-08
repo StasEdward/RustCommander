@@ -14,7 +14,9 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
 ## Features
 
 - **Two panels with tabs.** Each panel has its own tabs (Ctrl+T, Ctrl+W, Ctrl+Tab), with
-  back/forward history per tab. Tabs are restored on the next start.
+  back/forward history per tab. Tabs are restored on the next start, and so is the window
+  position, size and maximized state. A window saved on a monitor that is no longer there opens
+  on the nearest one.
 - **Fast listings.** A virtual list view, with folders read on worker threads, so folders with
   100,000+ entries stay responsive and the UI never waits for the disk. Panels refresh
   automatically when files change.
@@ -60,6 +62,10 @@ git clone <repository-url>
 cd StasevCommander
 cargo build --release
 ```
+
+Or run `build.cmd` (double-click works) / `.\build.ps1` from the repository root. It finds
+`cargo`, builds the release exe and prints its path, size and version. Options: `-Check`
+(clippy + tests first), `-Debug` (debug build), `-Run` (start the exe afterwards).
 
 The executable is `target\release\StasevCommander.exe`. It is a single file with no installer;
 copy it anywhere and run it.

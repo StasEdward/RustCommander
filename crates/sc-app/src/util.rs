@@ -1,9 +1,9 @@
 //! Small helpers shared by the UI modules.
 
-use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use windows::Win32::Foundation::{FILETIME, HINSTANCE, SYSTEMTIME};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-use windows::Win32::UI::Controls::LVITEMW;
-use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+use windows::Win32::UI::Controls::{LIM_LARGE, LIM_SMALL, LVITEMW, LoadIconMetric};
+use windows::Win32::UI::WindowsAndMessaging::{HICON, MB_ICONERROR, MB_OK, MessageBoxW};
 use windows::core::{PCWSTR, w};
 
 /// UTF-16, NUL-terminated copy of `s` for Win32 calls.
@@ -14,6 +14,16 @@ pub fn wide(s: &str) -> Vec<u16> {
 /// Scales a value given at 96 DPI to `dpi`, rounding like MulDiv.
 pub fn scale(value: i32, dpi: u32) -> i32 {
     ((value as i64 * dpi as i64 + 48) / 96) as i32
+}
+
+/// The application icon (resource 1 in app.rc) at the system's large and small icon sizes,
+/// for a window class's hIcon / hIconSm. The icons live for the whole process.
+pub fn app_icons(hinstance: HINSTANCE) -> (HICON, HICON) {
+    let load = |lim| {
+        // SAFETY: resource ID 1 is an ICON in our own module (see resources/app.rc).
+        unsafe { LoadIconMetric(Some(hinstance), PCWSTR(1 as _), lim) }.unwrap_or_default()
+    };
+    (load(LIM_LARGE), load(LIM_SMALL))
 }
 
 pub fn loword(v: usize) -> u32 {

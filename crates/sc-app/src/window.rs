@@ -22,7 +22,7 @@ use crate::menu::{self, Cmd};
 use crate::search::{self, Feed, WM_APP_SEARCH_FEED, WM_APP_SEARCH_GOTO};
 use crate::tabs;
 use crate::theme::Theme;
-use crate::util::{copy_str, copy_text, format_filetime, hiword, loword, scale, wide};
+use crate::util::{app_icons, copy_str, copy_text, format_filetime, hiword, loword, scale, wide};
 use crate::viewer;
 use sc_core::command::{self, Command};
 use sc_core::dirsize::{SizeEvent, SizeRequest, spawn_sizes};
@@ -33,7 +33,7 @@ use sc_core::mask::MaskSet;
 use sc_core::panel::{PanelModel, Row};
 use sc_core::path::WPath;
 use sc_core::portable::{self, LocationKind, SettingsLocation};
-use sc_core::settings::{PanelSession, Settings, TabSession, ThemeMode};
+use sc_core::settings::{PanelSession, Settings, TabSession, ThemeMode, WindowPlacement};
 use sc_core::sort::{SortKey, SortSpec, starts_with_ignore_case};
 use sc_core::watcher::{self, Watcher};
 use sc_shell::ComApartment;
@@ -50,7 +50,8 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
     DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
     DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
-    EndPaint, FillRect, GetDC, HBRUSH, HDC, HGDIOBJ, InvalidateRect, PAINTSTRUCT, RDW_ALLCHILDREN,
+    EndPaint, FillRect, GetDC, GetMonitorInfoW, HBRUSH, HDC, HGDIOBJ, InvalidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, PAINTSTRUCT, RDW_ALLCHILDREN,
     RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RedrawWindow, ReleaseDC, SRCCOPY, ScreenToClient,
     SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT, UpdateWindow,
 };
@@ -385,6 +386,9 @@ struct MainWindow {
     pending_surrogate: Cell<Option<u16>>,
     /// Character of a key the panel handled: its WM_CHAR is dropped when it arrives.
     swallow_char: Cell<Option<u16>>,
+    /// Last frame of the window while neither minimized nor maximized (screen pixels):
+    /// saved at exit so the next start opens at the same place.
+    normal_rect: Cell<Option<RECT>>,
 }
 
 pub fn run() -> Result<()> {
@@ -406,6 +410,9 @@ pub fn run() -> Result<()> {
     let dark = DarkMode::new(settings.undocumented_dark_mode);
     // SAFETY: no preconditions.
     let system_dpi = unsafe { GetDpiForSystem() };
+    let saved_window = settings
+        .window
+        .map(|p| fit_to_monitor(p, scale(WINDOW_EDGE_SLACK, system_dpi)));
     let is_dark = effective_dark(settings.theme_mode);
     // Must be set before any window exists so menus pick it up.
     dark.set_app_dark(is_dark);
@@ -455,13 +462,21 @@ pub fn run() -> Result<()> {
         quick_search: RefCell::new((Vec::new(), None)),
         pending_surrogate: Cell::new(None),
         swallow_char: Cell::new(None),
+        normal_rect: Cell::new(None),
     });
 
     // SAFETY: no preconditions; NULL module name means the exe itself.
     let hinstance = unsafe { GetModuleHandleW(None) }?;
     register_class(hinstance.into())?;
 
-    let (w, h) = window_size_for_client(INITIAL_SIZE, system_dpi);
+    // Saved position, or let Windows pick one with the default size.
+    let (x, y, w, h) = match saved_window {
+        Some(p) => (p.left, p.top, p.width(), p.height()),
+        None => {
+            let (w, h) = window_size_for_client(INITIAL_SIZE, system_dpi);
+            (CW_USEDEFAULT, CW_USEDEFAULT, w, h)
+        }
+    };
     // Owned by the window once created (destroyed with it).
     let main_menu = menu::build()?;
     // Ownership goes to the window for its lifetime and comes back after the loop.
@@ -474,8 +489,8 @@ pub fn run() -> Result<()> {
             CLASS_NAME,
             APP_TITLE,
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            x,
+            y,
             w,
             h,
             None,
@@ -504,8 +519,11 @@ pub fn run() -> Result<()> {
             (t.is_dark, t.dpi)
         };
         // The window may have been placed on a monitor whose DPI differs from the system DPI.
+        // A restored frame keeps its saved pixel size; only the default size is rescaled.
         if dpi != old_dpi {
             app.set_theme(Theme::new(is_dark, dpi));
+        }
+        if dpi != old_dpi && saved_window.is_none() {
             let (w, h) = window_size_for_client(INITIAL_SIZE, dpi);
             // SAFETY: valid HWND; re-enters wndproc (WM_SIZE), no borrows are held.
             unsafe {
@@ -525,7 +543,13 @@ pub fn run() -> Result<()> {
         let first = app.panels[0].list();
         // SAFETY: valid HWNDs.
         unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWDEFAULT);
+            // SW_SHOWDEFAULT follows the shortcut's "Run" setting; a window closed while
+            // maximized comes back maximized (and restores to its saved frame).
+            let show = match saved_window {
+                Some(p) if p.maximized => SW_SHOWMAXIMIZED,
+                _ => SW_SHOWDEFAULT,
+            };
+            let _ = ShowWindow(hwnd, show);
             let _ = UpdateWindow(hwnd);
             let _ = SetFocus(Some(first));
         }
@@ -562,11 +586,14 @@ fn init_common_controls() {
 }
 
 fn register_class(hinstance: HINSTANCE) -> Result<()> {
+    let (icon, icon_small) = app_icons(hinstance);
     let wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(wndproc),
         hInstance: hinstance,
+        hIcon: icon,
+        hIconSm: icon_small,
         // SAFETY: loading a predefined system cursor.
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }?,
         // No class brush: we paint everything ourselves, so there is no white erase flash.
@@ -579,6 +606,34 @@ fn register_class(hinstance: HINSTANCE) -> Result<()> {
         return Err(windows::core::Error::from_thread());
     }
     Ok(())
+}
+
+/// How far (96-DPI units) a restored frame may stick out of the work area. The frame
+/// includes invisible resize borders, so a window flush with a screen edge has a slightly
+/// negative left; without slack it would creep a few pixels on every start.
+const WINDOW_EDGE_SLACK: i32 = 16;
+
+/// The saved frame moved (and shrunk if needed) into the work area of the nearest monitor,
+/// so a window saved on a monitor that is now gone or smaller stays reachable.
+fn fit_to_monitor(p: WindowPlacement, slack: i32) -> WindowPlacement {
+    let rc = RECT {
+        left: p.left,
+        top: p.top,
+        right: p.right,
+        bottom: p.bottom,
+    };
+    // SAFETY: rc is a valid RECT; DEFAULTTONEAREST always returns a monitor.
+    let monitor = unsafe { MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: mi is sized correctly.
+    if !unsafe { GetMonitorInfoW(monitor, &mut mi) }.as_bool() {
+        return p;
+    }
+    let w = mi.rcWork;
+    p.fit_into((w.left - slack, w.top - slack, w.right + slack, w.bottom + slack))
 }
 
 /// Outer window size for a desired client size (in 96-DPI units) at `dpi`.
@@ -904,7 +959,13 @@ impl MainWindow {
                 self.paint();
                 LRESULT(0)
             }
+            WM_MOVE => {
+                self.remember_normal_rect();
+                // SAFETY: plain forwarding.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
             WM_SIZE => {
+                self.remember_normal_rect();
                 self.client.set((
                     loword(lparam.0 as usize) as i32,
                     hiword(lparam.0 as usize) as i32,
@@ -2142,8 +2203,51 @@ impl MainWindow {
         self.activate(idx);
     }
 
+    /// Records the window frame while it is in the normal (not minimized/maximized) state.
+    fn remember_normal_rect(&self) {
+        let hwnd = self.hwnd();
+        // SAFETY: valid HWND (or null during creation: the calls then just fail).
+        unsafe {
+            if hwnd.is_invalid() || IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+                return;
+            }
+            let mut rc = RECT::default();
+            if GetWindowRect(hwnd, &mut rc).is_ok() {
+                self.normal_rect.set(Some(rc));
+            }
+        }
+    }
+
+    /// Current window position for the settings file.
+    fn window_placement(&self) -> Option<WindowPlacement> {
+        let rc = self.normal_rect.get()?;
+        let hwnd = self.hwnd();
+        // SAFETY: valid HWND; wp is sized correctly.
+        let maximized = unsafe {
+            if IsIconic(hwnd).as_bool() {
+                // Minimized: was it maximized before?
+                let mut wp = WINDOWPLACEMENT {
+                    length: size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                GetWindowPlacement(hwnd, &mut wp).is_ok()
+                    && wp.flags.contains(WPF_RESTORETOMAXIMIZED)
+            } else {
+                IsZoomed(hwnd).as_bool()
+            }
+        };
+        Some(WindowPlacement {
+            left: rc.left,
+            top: rc.top,
+            right: rc.right,
+            bottom: rc.bottom,
+            maximized,
+        })
+    }
+
     fn save_settings(&self) {
         let sessions = [self.panel_session(0), self.panel_session(1)];
+        let placement = self.window_placement();
         let mut s = self.settings.borrow_mut();
         // Keep the single-path keys too (readable, and a fallback for older builds).
         let active_path = |p: &PanelSession| {
@@ -2157,6 +2261,9 @@ impl MainWindow {
         let [left, right] = sessions;
         s.left_tabs = left;
         s.right_tabs = right;
+        if placement.is_some() {
+            s.window = placement;
+        }
         // One small write at exit; the only disk access on the UI thread besides start-up.
         if let Some(loc) = &self.settings_location {
             let _ = s.save(&loc.file);

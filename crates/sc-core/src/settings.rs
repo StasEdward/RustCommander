@@ -52,6 +52,62 @@ pub struct PanelSession {
     pub active: usize,
 }
 
+/// Main window position: the normal (restored) frame in screen pixels, and whether the
+/// window was maximized. Restoring a maximized window returns it to this frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowPlacement {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub maximized: bool,
+}
+
+/// Saved frames outside these bounds are treated as corrupt and ignored.
+const MIN_WINDOW_EXTENT: i32 = 100;
+const MAX_WINDOW_EXTENT: i32 = 100_000;
+const MAX_WINDOW_COORD: i32 = 1_000_000;
+
+impl WindowPlacement {
+    pub fn width(&self) -> i32 {
+        self.right - self.left
+    }
+
+    pub fn height(&self) -> i32 {
+        self.bottom - self.top
+    }
+
+    fn is_sane(&self) -> bool {
+        let extent = MIN_WINDOW_EXTENT..=MAX_WINDOW_EXTENT;
+        [self.left, self.top, self.right, self.bottom]
+            .iter()
+            .all(|c| c.abs() <= MAX_WINDOW_COORD)
+            && extent.contains(&self.width())
+            && extent.contains(&self.height())
+    }
+
+    /// The frame moved, and shrunk if it does not fit, so that it lies entirely inside
+    /// `work` = (left, top, right, bottom), e.g. a monitor's work area. Used at start-up so
+    /// a window saved on a monitor that is gone (or a smaller one) stays reachable.
+    pub fn fit_into(self, work: (i32, i32, i32, i32)) -> Self {
+        let (wl, wt, wr, wb) = work;
+        if wr <= wl || wb <= wt {
+            return self;
+        }
+        let w = self.width().clamp(1, wr - wl);
+        let h = self.height().clamp(1, wb - wt);
+        let left = self.left.clamp(wl, wr - w);
+        let top = self.top.clamp(wt, wb - h);
+        Self {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+            maximized: self.maximized,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     pub theme_mode: ThemeMode,
@@ -70,6 +126,8 @@ pub struct Settings {
     pub cmd_history: Vec<String>,
     /// Show entries with the hidden or system attribute.
     pub show_hidden: bool,
+    /// Last main window position; None: let Windows place it (first start, corrupt values).
+    pub window: Option<WindowPlacement>,
 }
 
 /// Default F4 editor: present on every Windows 10/11.
@@ -87,6 +145,7 @@ impl Default for Settings {
             editor: DEFAULT_EDITOR.to_string(),
             cmd_history: Vec::new(),
             show_hidden: true,
+            window: None,
         }
     }
 }
@@ -101,6 +160,7 @@ const KEY_SHOW_HIDDEN: &str = "ShowHidden";
 const SEC_TOOLS: &str = "Tools";
 const KEY_EDITOR: &str = "Editor";
 const SEC_CMD_HISTORY: &str = "CommandHistory";
+const SEC_WINDOW: &str = "Window";
 const SEC_LEFT_TABS: &str = "LeftTabs";
 const SEC_RIGHT_TABS: &str = "RightTabs";
 /// Upper bound when reading, so a corrupt Count cannot make us allocate wildly.
@@ -141,6 +201,29 @@ fn read_panel_session(ini: &Ini, sec: &str) -> PanelSession {
         .unwrap_or(0)
         .min(tabs.len().saturating_sub(1));
     PanelSession { tabs, active }
+}
+
+fn read_window(ini: &Ini) -> Option<WindowPlacement> {
+    let num = |key: &str| ini.get(SEC_WINDOW, key)?.trim().parse::<i32>().ok();
+    let p = WindowPlacement {
+        left: num("Left")?,
+        top: num("Top")?,
+        right: num("Right")?,
+        bottom: num("Bottom")?,
+        maximized: ini
+            .get(SEC_WINDOW, "Maximized")
+            .and_then(parse_bool)
+            .unwrap_or(false),
+    };
+    p.is_sane().then_some(p)
+}
+
+fn write_window(ini: &mut Ini, p: &WindowPlacement) {
+    ini.set(SEC_WINDOW, "Left", &p.left.to_string());
+    ini.set(SEC_WINDOW, "Top", &p.top.to_string());
+    ini.set(SEC_WINDOW, "Right", &p.right.to_string());
+    ini.set(SEC_WINDOW, "Bottom", &p.bottom.to_string());
+    ini.set(SEC_WINDOW, "Maximized", if p.maximized { "1" } else { "0" });
 }
 
 fn read_cmd_history(ini: &Ini) -> Vec<String> {
@@ -221,6 +304,7 @@ impl Settings {
                 .get(SEC_PANELS, KEY_SHOW_HIDDEN)
                 .and_then(parse_bool)
                 .unwrap_or(d.show_hidden),
+            window: read_window(ini),
         }
     }
 
@@ -247,6 +331,9 @@ impl Settings {
         write_cmd_history(ini, &self.cmd_history);
         write_panel_session(ini, SEC_LEFT_TABS, &self.left_tabs);
         write_panel_session(ini, SEC_RIGHT_TABS, &self.right_tabs);
+        if let Some(p) = &self.window {
+            write_window(ini, p);
+        }
     }
 
     /// Loads settings. A missing file gives defaults and is created with them.
@@ -399,6 +486,94 @@ mod tests {
         let s = Settings::from_ini(&ini);
         assert_eq!(s.left_tabs.tabs.len(), 1);
         assert_eq!(s.left_tabs.active, 0);
+    }
+
+    #[test]
+    fn window_roundtrip() {
+        let s = Settings {
+            window: Some(WindowPlacement {
+                left: -1900,
+                top: 40,
+                right: -500,
+                bottom: 940,
+                maximized: true,
+            }),
+            ..Settings::default()
+        };
+        let mut ini = Ini::new();
+        s.write_to(&mut ini);
+        assert_eq!(Settings::from_ini(&Ini::parse(&ini.to_string())), s);
+    }
+
+    #[test]
+    fn window_missing_or_corrupt_is_none() {
+        let read = |text: &str| Settings::from_ini(&Ini::parse(text)).window;
+        assert_eq!(read(""), None);
+        // A key missing, not a number, inverted, too small, absurdly large.
+        assert_eq!(read("[Window]
+Left=0
+Top=0
+Right=800
+"), None);
+        assert_eq!(read("[Window]
+Left=x
+Top=0
+Right=800
+Bottom=600
+"), None);
+        assert_eq!(read("[Window]
+Left=800
+Top=0
+Right=0
+Bottom=600
+"), None);
+        assert_eq!(read("[Window]
+Left=0
+Top=0
+Right=50
+Bottom=600
+"), None);
+        assert_eq!(read("[Window]
+Left=0
+Top=0
+Right=9000000
+Bottom=600
+"), None);
+        // Maximized is optional.
+        let p = read("[Window]
+Left=10
+Top=20
+Right=810
+Bottom=620
+").unwrap();
+        assert_eq!((p.width(), p.height(), p.maximized), (800, 600, false));
+    }
+
+    #[test]
+    fn window_fit_into_work_area() {
+        let p = |l, t, r, b| WindowPlacement {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+            maximized: false,
+        };
+        let work = (0, 0, 1920, 1040);
+        // Already inside: unchanged.
+        assert_eq!(p(100, 100, 900, 700).fit_into(work), p(100, 100, 900, 700));
+        // On a monitor that is gone (far left): moved in, size kept.
+        assert_eq!(p(-1800, 50, -1000, 650).fit_into(work), p(0, 50, 800, 650));
+        // Hanging off the bottom-right: pushed back in.
+        assert_eq!(p(1500, 900, 2300, 1500).fit_into(work), p(1120, 440, 1920, 1040));
+        // Bigger than the work area: shrunk to it.
+        assert_eq!(p(-10, -10, 3000, 2000).fit_into(work), p(0, 0, 1920, 1040));
+        // Work area with an offset (taskbar on the left, second monitor).
+        assert_eq!(
+            p(0, 0, 800, 600).fit_into((1920 + 60, 0, 3840, 1080)),
+            p(1980, 0, 2780, 600)
+        );
+        // Degenerate work area: left alone.
+        assert_eq!(p(1, 2, 300, 400).fit_into((0, 0, 0, 0)), p(1, 2, 300, 400));
     }
 
     #[test]
