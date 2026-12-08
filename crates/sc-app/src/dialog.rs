@@ -35,6 +35,8 @@ struct State<'a> {
     bg_brush: HBRUSH,
     edit_brush: HBRUSH,
     result: Option<String>,
+    /// A password box: the text is masked and wiped from the control when read.
+    masked: bool,
 }
 
 /// Shows the dialog and returns the entered text, or None if cancelled.
@@ -46,6 +48,39 @@ pub fn input(
     prompt: &str,
     initial: &str,
     select: Option<(usize, usize)>,
+) -> Option<String> {
+    input_impl(owner, dark, colors, title, prompt, initial, select, false)
+}
+
+/// Asks for the password of `archive_name` (masked). `wrong`: the last one was wrong.
+pub fn password(
+    owner: HWND,
+    dark: &DarkMode,
+    colors: DialogColors,
+    archive_name: &str,
+    wrong: bool,
+) -> Option<sc_core::archive::Password> {
+    let prompt = if wrong {
+        format!("Wrong password, try again. Password for {archive_name}:")
+    } else {
+        format!("Password for {archive_name}:")
+    };
+    let mut text = input_impl(owner, dark, colors, "Password", &prompt, "", None, true)?;
+    let password = sc_core::archive::Password::new(&text);
+    zeroize::Zeroize::zeroize(&mut text);
+    Some(password)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn input_impl(
+    owner: HWND,
+    dark: &DarkMode,
+    colors: DialogColors,
+    title: &str,
+    prompt: &str,
+    initial: &str,
+    select: Option<(usize, usize)>,
+    masked: bool,
 ) -> Option<String> {
     let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
     let initial_w = wide(initial);
@@ -67,8 +102,9 @@ pub fn input(
         bg_brush,
         edit_brush,
         result: None,
+        masked,
     };
-    let template = build_template();
+    let template = build_template(masked);
     // SAFETY: the template is a valid, DWORD-aligned DLGTEMPLATE that outlives the modal
     // call; `state` outlives it too and is only touched by dlg_proc on this thread.
     unsafe {
@@ -87,7 +123,7 @@ pub fn input(
 
 /// In-memory dialog template: prompt, edit box, OK and Cancel. Units are dialog units,
 /// so the layout follows the font and the monitor DPI.
-fn build_template() -> Vec<u32> {
+fn build_template(masked: bool) -> Vec<u32> {
     let mut t: Vec<u16> = Vec::new();
     let push_u32 = |t: &mut Vec<u16>, v: u32| {
         t.push(v as u16);
@@ -130,9 +166,10 @@ fn build_template() -> Vec<u32> {
         t.push(0); // no creation data
     };
     item(&mut t, 0, [7, 7, 266, 10], ID_PROMPT, 0x0082);
+    let password = if masked { ES_PASSWORD as u32 } else { 0 };
     item(
         &mut t,
-        (ES_AUTOHSCROLL as u32) | WS_BORDER.0 | WS_TABSTOP.0,
+        (ES_AUTOHSCROLL as u32) | password | WS_BORDER.0 | WS_TABSTOP.0,
         [7, 20, 266, 14],
         ID_EDIT,
         0x0081,
@@ -218,9 +255,17 @@ unsafe extern "system" fn dlg_proc(dlg: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let mut buf = vec![0u16; len + 1];
                     let n = GetWindowTextW(edit, &mut buf).max(0) as usize;
                     st.result = Some(String::from_utf16_lossy(&buf[..n]));
+                    if st.masked {
+                        // Leave no copy of a password in the control or our buffer.
+                        let _ = SetWindowTextW(edit, w!(""));
+                        buf.iter_mut().for_each(|c| *c = 0);
+                    }
                     let _ = EndDialog(dlg, 1);
                     1
                 } else if id == IDCANCEL.0 {
+                    if st.masked {
+                        let _ = SetWindowTextW(item_hwnd(dlg, ID_EDIT), w!(""));
+                    }
                     let _ = EndDialog(dlg, 0);
                     1
                 } else {

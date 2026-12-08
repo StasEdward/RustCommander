@@ -398,7 +398,31 @@ pub(crate) fn error_answer(id: i32, windows_copy: bool) -> Option<ErrorAnswer> {
     })
 }
 
+/// Errors whose Retry asks for the archive password first.
+pub(crate) fn retry_needs_password(hr: i32) -> bool {
+    use sc_core::archive::{E_PASSWORD_REQUIRED, E_WRONG_PASSWORD, E_WRONG_PASSWORD_OR_DAMAGED};
+    matches!(
+        hr,
+        E_PASSWORD_REQUIRED | E_WRONG_PASSWORD | E_WRONG_PASSWORD_OR_DAMAGED
+    )
+}
+
+/// The text for an error, with the job's detail where it adds something (the name of a
+/// missing volume).
+pub(crate) fn error_text_with_detail(hr: i32, detail: Option<&str>) -> String {
+    match detail {
+        Some(name) if hr == sc_core::archive::E_VOLUME_MISSING => format!("Volume missing: {name}"),
+        Some(size) if hr == sc_core::archive::E_MEMORY_LIMIT => {
+            format!("Needs more memory than allowed (dictionary of {size})")
+        }
+        _ => hr_message(hr),
+    }
+}
+
 fn hr_message(hr: i32) -> String {
+    if let Some(text) = sc_core::archive::error_text(hr) {
+        return text.to_string();
+    }
     // The engine's own codes: the system has no text for them.
     if hr == E_SAME_FILE {
         return "Source and target are the same file".to_string();
@@ -1319,7 +1343,7 @@ fn init_question(dlg: HWND, st: &QState) {
             };
             set_item_text(dlg, ID_Q_HEAD, &format!("Error while {verb}:"));
             set_item_text(dlg, ID_Q_SPATH, &e.path.to_string());
-            let mut text = hr_message(e.hresult);
+            let mut text = error_text_with_detail(e.hresult, e.detail.as_deref());
             if e.needs_admin {
                 text.push_str(" Administrator rights may be needed.");
             }
@@ -1419,6 +1443,21 @@ unsafe extern "system" fn question_proc(
         };
         let sent = match &st.ask {
             Ask::Conflict(_) => conflict_answer(id).map(|a| st.job.answer_conflict(a)),
+            // Retry after a password error asks for the password first (Cancel there: the
+            // question stays).
+            Ask::Error(e) if id == ID_E_RETRY && retry_needs_password(e.hresult) => {
+                let name = e.detail.clone().unwrap_or_default();
+                // SAFETY: `dark` points at the main window's DarkMode, which outlives every
+                // question dialog.
+                let dark = unsafe { &*st.dark };
+                let wrong = e.hresult != sc_core::archive::E_PASSWORD_REQUIRED;
+                crate::dialog::password(dlg, dark, st.colors, &name, wrong).map(|password| {
+                    if let Some(archive) = st.job.source_archive() {
+                        crate::archive_temp::hand_over_password(archive.clone(), password.clone());
+                    }
+                    st.job.answer_error(ErrorAnswer::RetryWith(password))
+                })
+            }
             Ask::Error(e) => {
                 error_answer(id, e.windows_copy_allowed).map(|a| st.job.answer_error(a))
             }
@@ -1445,6 +1484,42 @@ mod tests {
 
     fn wp(s: &str) -> WPath {
         WPath::parse(s).unwrap()
+    }
+
+    #[test]
+    fn password_errors_ask_for_a_password() {
+        use sc_core::archive::{
+            E_DAMAGED, E_PASSWORD_REQUIRED, E_WRONG_PASSWORD, E_WRONG_PASSWORD_OR_DAMAGED,
+        };
+        for hr in [
+            E_PASSWORD_REQUIRED,
+            E_WRONG_PASSWORD,
+            E_WRONG_PASSWORD_OR_DAMAGED,
+        ] {
+            assert!(retry_needs_password(hr));
+        }
+        assert!(!retry_needs_password(E_DAMAGED));
+    }
+
+    #[test]
+    fn archive_errors_have_their_texts() {
+        use sc_core::archive::{E_DAMAGED, E_VOLUME_MISSING, E_WRONG_PASSWORD};
+        assert_eq!(
+            error_text_with_detail(E_VOLUME_MISSING, Some("x.part3.rar")),
+            "Volume missing: x.part3.rar"
+        );
+        assert_eq!(
+            error_text_with_detail(E_WRONG_PASSWORD, Some("x.rar")),
+            "Wrong password"
+        );
+        assert_eq!(
+            error_text_with_detail(E_DAMAGED, None),
+            "The archive is damaged"
+        );
+        assert_eq!(
+            error_text_with_detail(sc_core::archive::E_MEMORY_LIMIT, Some("8 GB")),
+            "Needs more memory than allowed (dictionary of 8 GB)"
+        );
     }
 
     fn progress(state: JobState) -> Progress {

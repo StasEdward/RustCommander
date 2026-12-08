@@ -1,15 +1,17 @@
-//! Read-only access to archives (zip, 7z, tar, tar.gz/bz2/xz) so a panel can browse them
+//! Read-only access to archives (zip, 7z, tar, tar.gz/bz2/xz, rar) so a panel can browse them
 //! like folders and the copy engine can extract from them.
 
 pub mod cache;
 pub mod extract;
 pub mod index;
 pub mod names;
+mod rar_extract;
+mod rar_reader;
 mod sevenz_reader;
 mod tar_reader;
 mod zip_reader;
 
-pub use cache::index_for;
+pub use cache::{forget_password, index_for};
 pub use index::{ArchiveIndex, IndexEntry, LinkKind, Locator, build_index};
 
 use crate::path::WPath;
@@ -22,6 +24,7 @@ pub enum Format {
     TarGz,
     TarBz2,
     TarXz,
+    Rar,
 }
 
 /// Archive errors as HRESULTs (customer bit set), next to the copy engine's own codes.
@@ -33,6 +36,51 @@ pub const E_DAMAGED: i32 = 0xA000_0013_u32 as i32;
 pub const E_READ_ONLY: i32 = 0xA000_0015_u32 as i32;
 /// The archive file changed on disk after it was read.
 pub const E_CHANGED: i32 = 0xA000_0016_u32 as i32;
+/// The archive (names or the file) is encrypted and no password was given.
+pub const E_PASSWORD_REQUIRED: i32 = 0xA000_0017_u32 as i32;
+pub const E_WRONG_PASSWORD: i32 = 0xA000_0018_u32 as i32;
+/// The format cannot tell a wrong password from damaged data.
+pub const E_WRONG_PASSWORD_OR_DAMAGED: i32 = 0xA000_0019_u32 as i32;
+/// A volume of a multi-volume archive is not there (callers add its name when they know it).
+pub const E_VOLUME_MISSING: i32 = 0xA000_001A_u32 as i32;
+pub const E_MEMORY_LIMIT: i32 = 0xA000_001B_u32 as i32;
+
+/// A password typed for an archive: the UTF-8 bytes, wiped from memory when the last copy
+/// goes away, never shown by `Debug`.
+#[derive(Clone)]
+pub struct Password(std::sync::Arc<Secret>);
+
+struct Secret(Vec<u8>);
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
+impl Password {
+    pub fn new(text: &str) -> Password {
+        Password(std::sync::Arc::new(Secret(text.as_bytes().to_vec())))
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.0.0
+    }
+}
+
+impl PartialEq for Password {
+    fn eq(&self, other: &Password) -> bool {
+        self.bytes() == other.bytes()
+    }
+}
+
+impl Eq for Password {}
+
+impl std::fmt::Debug for Password {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Password(***)")
+    }
+}
 
 /// User-facing text for an archive error code; None for other codes.
 pub fn error_text(hr: i32) -> Option<&'static str> {
@@ -43,6 +91,11 @@ pub fn error_text(hr: i32) -> Option<&'static str> {
         E_DAMAGED => "The archive is damaged",
         E_READ_ONLY => "Archives are read-only",
         E_CHANGED => "The archive changed on disk; open it again",
+        E_PASSWORD_REQUIRED => "Password required",
+        E_WRONG_PASSWORD => "Wrong password",
+        E_WRONG_PASSWORD_OR_DAMAGED => "Wrong password or the archive is damaged",
+        E_VOLUME_MISSING => "A volume of the archive is missing",
+        E_MEMORY_LIMIT => "Needs more memory than allowed (dictionary over 4 GB)",
         extract::E_LINK_NOT_COPIED => "Symbolic link inside the archive, not copied",
         _ => return None,
     })
@@ -62,11 +115,23 @@ pub fn detect_by_name(name: &[u16]) -> Option<Format> {
         (".tar", Format::Tar),
         (".zip", Format::Zip),
         (".7z", Format::SevenZ),
+        (".rar", Format::Rar),
     ];
     let name = String::from_utf16_lossy(name).to_ascii_lowercase();
     EXTS.iter()
         .find(|(ext, _)| name.len() > ext.len() && name.ends_with(ext))
         .map(|&(_, f)| f)
+        .or_else(|| rar_volume_of(&name).then_some(Format::Rar))
+}
+
+/// An old-style RAR volume name: `x.r00` to `x.r99`.
+fn rar_volume_of(lower: &str) -> bool {
+    let b = lower.as_bytes();
+    b.len() > 4
+        && b[b.len() - 4] == b'.'
+        && b[b.len() - 3] == b'r'
+        && b[b.len() - 2].is_ascii_digit()
+        && b[b.len() - 1].is_ascii_digit()
 }
 
 /// The format of a file from its first bytes, whatever its name (Ctrl+PgDn). A gzip,
@@ -82,6 +147,22 @@ pub fn detect_by_content(path: &WPath) -> Option<Format> {
     }
     if head.starts_with(&[b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C]) {
         return Some(Format::SevenZ);
+    }
+    // RAR 1.5-4 and RAR 5/7 by their signatures. RAR 1.3's 4-byte one is too weak on its
+    // own: only when the name says .rar.
+    if let Some(sig) = rars::detect_archive_family(&head[..head.len().min(8)]) {
+        let named_rar = path
+            .as_wide()
+            .rsplit(|&c| c == u16::from(b'\\'))
+            .next()
+            .is_some_and(|name| {
+                String::from_utf16_lossy(name)
+                    .to_ascii_lowercase()
+                    .ends_with(".rar")
+            });
+        if sig.family != rars::ArchiveFamily::Rar13 || named_rar {
+            return Some(Format::Rar);
+        }
     }
     if is_tar_header(head) {
         return Some(Format::Tar);
@@ -106,12 +187,67 @@ pub fn detect_by_content(path: &WPath) -> Option<Format> {
     None
 }
 
+/// What identifies an archive for its password and temp copies: for a RAR volume, the
+/// first volume of its set (`x.part3.rar` -> `x.part1.rar`, `x.r01` -> `x.rar`), so every
+/// volume of a set shares them; any other archive is itself.
+pub fn set_key(archive: &WPath) -> WPath {
+    let name = archive
+        .as_wide()
+        .rsplit(|&c| c == u16::from(b'\\'))
+        .next()
+        .unwrap_or(&[]);
+    if detect_by_name(name) != Some(Format::Rar) {
+        return archive.clone();
+    }
+    let first = rar_reader::first_volume(std::path::Path::new(&archive.to_string_lossy()));
+    WPath::parse(&first.to_string_lossy()).unwrap_or_else(|| archive.clone())
+}
+
+/// A RAR dictionary size as text ("8 GB"); None when unknown (0).
+pub fn dictionary_text(bytes: u64) -> Option<String> {
+    (bytes > 0).then(|| format!("{} GB", (bytes + (1 << 29)) >> 30))
+}
+
+/// The memory-limit error with the dictionary the archive asks for, when known.
+pub fn memory_limit_text(max_dictionary: u64) -> String {
+    match dictionary_text(max_dictionary) {
+        Some(size) => format!("Needs more memory than allowed (dictionary of {size})"),
+        None => "Needs more memory than allowed (dictionary over 4 GB)".to_string(),
+    }
+}
+
+/// Runs a reader on untrusted archive data; a panic in it (a decoder bug a hostile
+/// archive can reach) is reported as a damaged archive instead of ending the program.
+pub fn guarded<T>(f: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(Err(E_DAMAGED))
+}
+
 /// (size, last write time) of the file at `path`.
 pub(crate) fn file_stamp(path: &WPath) -> Result<(u64, std::time::SystemTime), i32> {
     let md = open_read(path)
         .and_then(|f| f.metadata())
         .map_err(|e| io_hr(&e))?;
     Ok((md.len(), md.modified().map_err(|e| io_hr(&e))?))
+}
+
+/// A RAR self-extractor: an `.exe`/`.sfx` with a RAR 1.5+ signature in its first 8 MiB
+/// (Ctrl+PgDn only; Enter runs an `.exe`). A RAR 1.3 hit there is ignored: its 4-byte
+/// signature turns up by chance in large executables.
+pub fn detect_sfx(path: &WPath) -> Option<Format> {
+    use std::io::Read;
+    let name = path.as_wide().rsplit(|&c| c == u16::from(b'\\')).next()?;
+    let lower = String::from_utf16_lossy(name).to_ascii_lowercase();
+    if !(lower.ends_with(".exe") || lower.ends_with(".sfx")) {
+        return None;
+    }
+    let mut head = Vec::new();
+    open_read(path)
+        .ok()?
+        .take(rars::SFX_SCAN_LIMIT as u64 + 16)
+        .read_to_end(&mut head)
+        .ok()?;
+    let sig = rars::find_archive_start(&head, rars::SFX_SCAN_LIMIT)?;
+    (sig.family != rars::ArchiveFamily::Rar13).then_some(Format::Rar)
 }
 
 /// An empty tar has no header, only zero blocks, so content alone cannot tell it from
@@ -127,7 +263,7 @@ pub fn detect_empty_tar(path: &WPath) -> Option<Format> {
         Format::TarGz => Box::new(flate2::read::GzDecoder::new(file)),
         Format::TarBz2 => Box::new(bzip2::read::BzDecoder::new(file)),
         Format::TarXz => Box::new(lzma_rust2::XzReader::new(file, false)),
-        Format::Zip | Format::SevenZ => return None,
+        Format::Zip | Format::SevenZ | Format::Rar => return None,
     };
     let mut block = [0u8; 512];
     let n = read_full(&mut r, &mut block);
@@ -279,7 +415,7 @@ fn is_tar_header(b: &[u8]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
 
@@ -321,6 +457,93 @@ mod tests {
         assert_eq!(detect_by_name(&w("a.jar")), None);
         assert_eq!(detect_by_name(&w("a.docx")), None);
         assert_eq!(detect_by_name(&w("zip")), None);
+    }
+
+    /// A RAR test fixture (see `tests/data/rar/NOTICE.md`).
+    pub(crate) fn rar_fixture(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("data")
+            .join("rar")
+            .join(name)
+    }
+
+    #[test]
+    fn detect_by_name_rar() {
+        for n in ["x.rar", "X.PART3.RAR", "x.r00", "x.r17"] {
+            assert_eq!(detect_by_name(&w(n)), Some(Format::Rar), "{n}");
+        }
+        for n in ["x.r1", "x.rarx", "x.r000", "rar", "x.rr0"] {
+            assert_eq!(detect_by_name(&w(n)), None, "{n}");
+        }
+    }
+
+    #[test]
+    fn detect_by_content_rar() {
+        let dir = rar_fixture("");
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if name.ends_with(".rar") || name.ends_with(".r00") {
+                assert_eq!(
+                    detect_by_content(&wpath(&e.path())),
+                    Some(Format::Rar),
+                    "{name}"
+                );
+            }
+        }
+        // RAR 1.3's 4-byte signature counts only when the name says .rar.
+        let mut old = b"RE~^".to_vec();
+        old.extend_from_slice(&[0u8; 60]);
+        let bin = temp("old13.bin");
+        std::fs::write(&bin, &old).unwrap();
+        assert_eq!(detect_by_content(&wpath(&bin)), None);
+        let rar = temp("old13.rar");
+        std::fs::write(&rar, &old).unwrap();
+        assert_eq!(detect_by_content(&wpath(&rar)), Some(Format::Rar));
+    }
+
+    #[test]
+    fn set_key_is_the_first_volume() {
+        let k = |s: &str| set_key(&WPath::parse(s).unwrap()).to_string();
+        assert_eq!(k(r"C:\x\a.part2.rar"), r"C:\x\a.part1.rar");
+        assert_eq!(k(r"C:\x\a.part1.rar"), r"C:\x\a.part1.rar");
+        assert_eq!(k(r"C:\x\old.r01"), r"C:\x\old.rar");
+        assert_eq!(k(r"C:\x\plain.rar"), r"C:\x\plain.rar");
+        assert_eq!(k(r"C:\x\a.zip"), r"C:\x\a.zip");
+    }
+
+    #[test]
+    fn memory_text_names_the_dictionary() {
+        assert_eq!(
+            memory_limit_text(8 << 30),
+            "Needs more memory than allowed (dictionary of 8 GB)"
+        );
+        assert_eq!(
+            memory_limit_text(6 << 29),
+            "Needs more memory than allowed (dictionary of 3 GB)"
+        );
+        assert_eq!(
+            memory_limit_text(0),
+            "Needs more memory than allowed (dictionary over 4 GB)",
+            "size unknown"
+        );
+    }
+
+    #[test]
+    fn a_panic_in_a_reader_is_damage() {
+        assert_eq!(guarded(|| Ok(5)), Ok(5));
+        assert_eq!(guarded::<()>(|| Err(E_UNSUPPORTED)), Err(E_UNSUPPORTED));
+        let hit: Result<(), i32> = guarded(|| panic!("a hostile archive"));
+        assert_eq!(hit, Err(E_DAMAGED));
+    }
+
+    #[test]
+    fn password_debug_hides_text() {
+        let p = Password::new("hunter2");
+        assert!(!format!("{p:?}").contains("hunter2"));
+        assert_eq!(p.bytes(), b"hunter2");
+        assert_eq!(p, Password::new("hunter2"));
+        assert_ne!(p, Password::new("hunter3"));
     }
 
     #[test]
@@ -431,6 +654,11 @@ mod tests {
             E_DAMAGED,
             E_READ_ONLY,
             E_CHANGED,
+            E_PASSWORD_REQUIRED,
+            E_WRONG_PASSWORD,
+            E_WRONG_PASSWORD_OR_DAMAGED,
+            E_VOLUME_MISSING,
+            E_MEMORY_LIMIT,
         ] {
             assert!(error_text(hr).is_some_and(|t| !t.is_empty()));
         }

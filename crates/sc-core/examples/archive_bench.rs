@@ -39,7 +39,90 @@ fn main() {
     );
     report("1 GiB tar.gz (1,024 x 1 MiB)", &tgz_path);
 
+    let rar_path = dir.join("10k.rar");
+    let t = Instant::now();
+    make_rar(&rar_path, 10_000);
+    println!(
+        "wrote {} ({} bytes) in {:?}",
+        rar_path.display(),
+        size(&rar_path),
+        t.elapsed()
+    );
+    report("10,000-entry RAR5", &rar_path);
+
+    let big = dir.join("big.rar");
+    let t = Instant::now();
+    make_big_rar(&big, 128 << 20);
+    println!(
+        "wrote {} ({} bytes, 128 MiB uncompressed) in {:?}",
+        big.display(),
+        size(&big),
+        t.elapsed()
+    );
+    extract_report("RAR5 128 MiB member, compressed", &big);
+
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `n` small files in 100 folders, RAR 5, stored.
+fn make_rar(p: &std::path::Path, n: usize) {
+    let mut b = rars::Builder::new(rars::ArchiveVersion::Rar50).store(true);
+    for i in 0..n {
+        b.add_bytes(
+            format!("dir_{:03}/file_{i:05}.txt", i % 100).into_bytes(),
+            format!("content of file {i}\n").into_bytes(),
+            None,
+            None,
+        )
+        .expect("add");
+    }
+    b.write_to_path(p, None).expect("write rar");
+}
+
+/// One file of `len` text-like bytes, RAR 5, compressed (fastest level).
+fn make_big_rar(p: &std::path::Path, len: usize) {
+    let mut data = vec![0u8; len];
+    let mut x: u32 = 0x1234_5678;
+    for byte in data.iter_mut() {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        *byte = b"abcdefghij klmnop\n"[(x % 18) as usize];
+    }
+    let mut b = rars::Builder::new(rars::ArchiveVersion::Rar50).compression_level(Some(1));
+    b.add_bytes(b"big.bin".to_vec(), data, None, None)
+        .expect("add");
+    b.write_to_path(p, None).expect("write rar");
+}
+
+/// Extraction time of the single member of `p`, median of 3.
+fn extract_report(what: &str, p: &std::path::Path) {
+    use sc_core::copy::file::{Control, Counters};
+    let path = WPath::parse(&p.to_string_lossy()).expect("path");
+    let index = build_index(&path, None, &AtomicBool::new(false)).expect("index");
+    let out = p.with_extension("out");
+    let mut times: Vec<Duration> = (0..RUNS)
+        .map(|_| {
+            let _ = std::fs::remove_file(&out);
+            let dst = WPath::parse(&out.to_string_lossy()).expect("dst");
+            let t = Instant::now();
+            sc_core::archive::extract::extract_entry(
+                &path,
+                &index,
+                &"big.bin".encode_utf16().collect::<Vec<u16>>(),
+                &dst,
+                &Control::default(),
+                &Counters::default(),
+            )
+            .expect("extract");
+            t.elapsed()
+        })
+        .collect();
+    let all = times.clone();
+    times.sort();
+    let mid = times[RUNS / 2];
+    let mbs = 128.0 / mid.as_secs_f64();
+    println!("{what}: median {mid:?} ({mbs:.0} MiB/s) (runs {all:?})");
 }
 
 fn size(p: &std::path::Path) -> u64 {
@@ -52,7 +135,7 @@ fn report(what: &str, p: &std::path::Path) {
     let mut times: Vec<Duration> = (0..RUNS)
         .map(|_| {
             let t = Instant::now();
-            let index = build_index(&path, &cancel).expect("index");
+            let index = build_index(&path, None, &cancel).expect("index");
             let e = t.elapsed();
             assert!(index.list(&[]).is_some_and(|root| !root.is_empty()));
             e

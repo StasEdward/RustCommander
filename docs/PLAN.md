@@ -210,7 +210,9 @@ Each milestone ends with a release build, size measurement, and the acceptance c
   in the panel with pure Rust crates; open/view/edit from a temp copy, F5 extracts through the
   copy engine. Design: `docs/superpowers/specs/2026-12-08-archive-browse-design.md`.
 - Step 2, later: save an edited file back into a zip (repack), then copy/delete inside zips.
-- RAR, later: needs UnRAR (separate DLL or 7-Zip); not started.
+- RAR, done (2026-12-08): RAR 1.3-7 with the pure Rust `rars` crate, volume sets, encrypted
+  names and files with a password dialog. Design: `docs/superpowers/specs/2026-12-08-rar-design.md`.
+- Passwords for zip and 7z, later (the dialog and the password plumbing are ready for them).
 
 ---
 
