@@ -5,16 +5,26 @@
 //!
 //! A source is never deleted before its copy succeeded: a rename is atomic, and the
 //! copy-then-delete path deletes only after `CopyFile2` (or the overwrite swap) succeeded.
+//!
+//! A selected folder link (junction or folder symlink) moves as one item and the folder
+//! it points to is never touched. On the same volume the link itself is renamed, with
+//! the mask ignored and one item-level conflict question. Across volumes its contents
+//! are copied (all of them, without the mask) and no file behind it is deleted; when
+//! everything under it was copied, only the link is removed.
 
 use super::{
-    ATTR_DIRECTORY, ATTR_READONLY, BLOCKING_ATTRS, Choice, E_ACCESSDENIED, E_IS_FOLDER, Fail, Job,
-    Lane, Outcome, SETTABLE_ATTRS, copy_fail, lock, set_attrs, stat,
+    ATTR_DIRECTORY, ATTR_READONLY, BLOCKING_ATTRS, Choice, ConflictInfo, E_ACCESSDENIED,
+    E_ALREADY_EXISTS, E_FILE_EXISTS, E_IS_FOLDER, Fail, Job, JobSpec, Lane, Outcome,
+    SETTABLE_ATTRS, copy_fail, lock, set_attrs, stat,
 };
 use crate::copy::Kind;
-use crate::copy::plan::PlanFile;
+use crate::copy::names::{Decision, auto_rename};
+use crate::copy::plan::{Plan, PlanDir, PlanFile, scan};
+use crate::mask::MaskSet;
 use crate::path::WPath;
 use crate::sort::starts_with_ignore_case;
-use std::sync::atomic::Ordering;
+use std::os::windows::fs::MetadataExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{CloseHandle, MAX_PATH};
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, DeleteFileW, FILE_FLAG_BACKUP_SEMANTICS,
@@ -46,7 +56,8 @@ pub(super) enum Method {
 impl Job<'_> {
     /// How the files of top-level item `top` are moved (or copied).
     pub(super) fn method(&self, top: Option<usize>) -> Method {
-        if self.spec.kind == Kind::Copy {
+        if self.spec.kind == Kind::Copy || self.is_link_item(top) {
+            // Nothing behind a selected folder link is ever deleted.
             return Method::Copy;
         }
         let same = top.zip(self.same_vol.get()).is_some_and(|(k, v)| v[k]);
@@ -60,13 +71,14 @@ impl Job<'_> {
     /// Notes which top-level items are on the target's volume, then, with the `*.*` mask,
     /// renames each such folder whose target does not exist yet. A folder whose target
     /// exists, or whose rename is refused for any reason, is merged file by file, which
-    /// asks about each colliding file and reports each real error. Top-level files always
-    /// go through the lanes. Runs after the target folder exists.
+    /// asks about each colliding file and reports each real error. A selected folder link
+    /// on the same volume is renamed whatever the mask (see [`Job::move_link`]). Top-level
+    /// files always go through the lanes. Runs after the target folder exists.
     pub(super) fn move_whole_folders(&self) {
         let target = self.target_dir();
         // The sources usually share one folder: ask once per folder in a row.
         let mut last: Option<(WPath, bool)> = None;
-        let same: Vec<bool> = self
+        let mut same: Vec<bool> = self
             .spec
             .sources
             .iter()
@@ -82,11 +94,8 @@ impl Job<'_> {
                 v
             })
             .collect();
-        let same = self.same_vol.get_or_init(|| same);
-        if !self.spec.mask.is_match_all() {
-            // Only matching files move: whole folders cannot.
-            return;
-        }
+        // With another mask only matching files move, so whole folders cannot.
+        let whole_folders = self.spec.mask.is_match_all();
         let n = self.spec.sources.len();
         let (mut files, mut bytes) = (vec![0u64; n], vec![0u64; n]);
         for (i, f) in self.plan.files.iter().enumerate() {
@@ -103,24 +112,122 @@ impl Job<'_> {
             if d.source != self.spec.sources[k] || !same[k] {
                 continue;
             }
+            let link = self.is_link_item(Some(k));
+            if !link && !whole_folders {
+                continue;
+            }
             if !self.ctl().wait_if_paused() {
-                return;
+                break;
+            }
+            if link {
+                match self.move_link(k, d) {
+                    LinkStep::Moved => self.settled(k, files[k], bytes[k], true),
+                    LinkStep::Skipped => self.settled(k, files[k], bytes[k], false),
+                    // Copied across after all, like a link on another volume.
+                    LinkStep::OtherVolume => same[k] = false,
+                    LinkStep::Stop => break,
+                }
+                continue;
             }
             if stat(&d.target).is_some() || rename(&d.source, &d.target, false).is_err() {
                 continue;
             }
-            self.moved_whole[k].store(true, Ordering::Relaxed);
-            self.remaining[k].store(0, Ordering::Relaxed);
-            // Instant, yet the progress shows its files and bytes as done.
-            self.sh.files_done.fetch_add(files[k], Ordering::Relaxed);
-            self.sh.bytes_passed.fetch_add(bytes[k], Ordering::Relaxed);
-            lock(&self.totals).files_copied += files[k];
+            self.settled(k, files[k], bytes[k], true);
+        }
+        let _ = self.same_vol.set(same);
+    }
+
+    /// Top-level item `k` is done as a whole: renamed (`moved`), or skipped. Instant, yet
+    /// the progress shows its files and bytes as done.
+    fn settled(&self, k: usize, files: u64, bytes: u64, moved: bool) {
+        self.moved_whole[k].store(true, Ordering::Relaxed);
+        self.remaining[k].store(0, Ordering::Relaxed);
+        self.sh.files_done.fetch_add(files, Ordering::Relaxed);
+        self.sh.bytes_passed.fetch_add(bytes, Ordering::Relaxed);
+        if moved {
+            lock(&self.totals).files_copied += files;
         }
     }
 
-    /// Whether the planned folder or file belongs to an item renamed as a whole.
+    /// Renames a selected folder link on the same volume: the link itself, never what is
+    /// behind it. An existing target is one item-level conflict. "Overwrite" replaces
+    /// only an empty folder or a link (`RemoveDirectoryW` refuses anything else), and is
+    /// a skip otherwise; nothing is merged through the link.
+    fn move_link(&self, k: usize, d: &PlanDir) -> LinkStep {
+        let skip = |failed: Option<i32>| {
+            let mut totals = lock(&self.totals);
+            match failed {
+                Some(hr) => totals.failed.push((d.source.clone(), hr)),
+                None => totals.skipped.push(d.source.clone()),
+            }
+            self.trouble(Some(k));
+            LinkStep::Skipped
+        };
+        let mut dst = d.target.clone();
+        let mut exists_rounds = 0;
+        loop {
+            if self.ctl().is_cancelled() {
+                return LinkStep::Stop;
+            }
+            if let Some(old) = stat(&dst) {
+                let info = ConflictInfo {
+                    source: d.source.clone(),
+                    target: dst.clone(),
+                    src_size: 0,
+                    src_mtime: d.mtime,
+                    dst_size: old.size,
+                    dst_mtime: old.mtime,
+                    dst_attrs: old.attrs,
+                };
+                match self.decide_conflict(info) {
+                    None => return LinkStep::Stop,
+                    Some(Decision::Copy | Decision::Overwrite) => {
+                        if old.attrs & ATTR_DIRECTORY == 0 || !remove_empty_dir(&dst, old.attrs) {
+                            return skip(None);
+                        }
+                    }
+                    Some(Decision::Skip | Decision::AskUser) => return skip(None),
+                    Some(Decision::Rename(_)) => {
+                        let Some((dir, name)) = dst.parent() else {
+                            return skip(None);
+                        };
+                        let free = auto_rename(&name, true, &|n| stat(&dir.join(n)).is_some());
+                        dst = dir.join(&free);
+                    }
+                }
+            }
+            let hr = match rename(&d.source, &dst, false) {
+                Ok(()) => return LinkStep::Moved,
+                Err(hr) => hr,
+            };
+            if self.ctl().is_cancelled() {
+                return LinkStep::Stop;
+            }
+            if hr == E_NOT_SAME_DEVICE {
+                return LinkStep::OtherVolume;
+            }
+            if (hr == E_FILE_EXISTS || hr == E_ALREADY_EXISTS) && exists_rounds < 3 {
+                // A target appeared since we looked: decide again.
+                exists_rounds += 1;
+                continue;
+            }
+            match self.on_error(&d.source, hr, hr == E_ACCESSDENIED) {
+                Choice::Retry => {}
+                Choice::Skip => return skip(None),
+                Choice::SkipSilently => return skip(Some(hr)),
+                Choice::Stop => return LinkStep::Stop,
+            }
+        }
+    }
+
+    /// Whether the planned folder or file belongs to an item settled as a whole.
     pub(super) fn moved_as_whole(&self, top: Option<usize>) -> bool {
         top.is_some_and(|k| self.moved_whole[k].load(Ordering::Relaxed))
+    }
+
+    /// Whether the planned folder or file belongs to a selected folder link (moves only).
+    fn is_link_item(&self, top: Option<usize>) -> bool {
+        top.is_some_and(|k| self.link_item.get(k).copied().unwrap_or(false))
     }
 
     /// Renames the file to `dst`, which did not exist.
@@ -186,11 +293,35 @@ impl Job<'_> {
 
     /// Removes source folders, deepest first, whose target folder exists (created or
     /// merged into). `RemoveDirectoryW` refuses a folder with anything left in it (a
-    /// skipped, failed or non-matching file, a link), so those stay. Folder links are left
-    /// alone: removing one would not depend on what is left behind it.
+    /// skipped, failed or non-matching file, a link), so those stay. Nothing behind a
+    /// selected folder link is removed: only the link itself, once everything under it
+    /// was copied (no file or folder skipped or failed, no inner link left uncopied).
     pub(super) fn remove_empty_sources(&self) {
         for (i, d) in self.plan.dirs.iter().enumerate().rev() {
-            if self.dir_made[i].load(Ordering::Relaxed) && d.attrs & ATTR_REPARSE_POINT == 0 {
+            let top = self.dir_top[i];
+            if self.dir_made[i].load(Ordering::Relaxed)
+                && d.attrs & ATTR_REPARSE_POINT == 0
+                && !self.is_link_item(top)
+            {
+                remove_empty_dir(&d.source, d.attrs);
+            }
+        }
+        for (r, d) in self.plan.dirs.iter().enumerate() {
+            let Some(k) = self.dir_top[r] else {
+                continue;
+            };
+            let clean = d.source == self.spec.sources[k]
+                && self.is_link_item(Some(k))
+                && !self.moved_as_whole(Some(k))
+                && self.remaining[k].load(Ordering::Relaxed) == 0
+                && !self.item_trouble[k].load(Ordering::Relaxed)
+                && !self
+                    .plan
+                    .links_skipped
+                    .iter()
+                    .any(|l| is_under(l, &d.source));
+            if clean {
+                // On a link, RemoveDirectoryW removes the link, not the folder it points to.
                 remove_empty_dir(&d.source, d.attrs);
             }
         }
@@ -298,20 +429,74 @@ fn delete_moved(path: &WPath) -> Result<(), i32> {
     })
 }
 
-/// Removes a folder only if it is empty; a read-only one has that attribute cleared first,
-/// and put back if it stays.
-fn remove_empty_dir(path: &WPath, attrs: u32) {
+/// Removes a folder only if it is empty (or a folder link, which goes without touching
+/// its target); a read-only one has that attribute cleared first, and put back if it
+/// stays. True when it is gone.
+fn remove_empty_dir(path: &WPath, attrs: u32) -> bool {
     let w = path.to_extended();
     let p = PCWSTR(w.as_ptr());
     // SAFETY: `w` is a NUL-terminated UTF-16 path that outlives every call below.
-    if unsafe { RemoveDirectoryW(p) }.is_ok() || attrs & ATTR_READONLY == 0 {
-        return;
+    if unsafe { RemoveDirectoryW(p) }.is_ok() {
+        return true;
+    }
+    if attrs & ATTR_READONLY == 0 {
+        return false;
     }
     set_attrs(path, attrs & SETTABLE_ATTRS & !ATTR_READONLY);
     // SAFETY: as above.
-    if unsafe { RemoveDirectoryW(p) }.is_err() {
-        set_attrs(path, attrs & SETTABLE_ATTRS);
+    if unsafe { RemoveDirectoryW(p) }.is_ok() {
+        return true;
     }
+    set_attrs(path, attrs & SETTABLE_ATTRS);
+    false
+}
+
+/// A selected folder link: a junction or folder symlink (a name-surrogate reparse point,
+/// as `std` reports it), not a cloud or dedup folder.
+pub(super) fn is_folder_link(path: &WPath) -> bool {
+    std::fs::symlink_metadata(path.to_string_lossy())
+        .is_ok_and(|m| m.file_attributes() & ATTR_DIRECTORY != 0 && m.file_type().is_symlink())
+}
+
+/// The scan for a move: like a copy's, except that the mask does not apply inside a
+/// selected folder link, which moves as one item with everything in it.
+pub(super) fn scan_move(
+    spec: &JobSpec,
+    links: &[bool],
+    cancel: &AtomicBool,
+) -> Result<Plan, (WPath, i32)> {
+    if spec.mask.is_match_all() || !links.contains(&true) {
+        return scan(&spec.sources, &spec.target, &spec.mask, cancel);
+    }
+    let pick = |want: bool| -> Vec<WPath> {
+        spec.sources
+            .iter()
+            .zip(links)
+            .filter(|&(_, &l)| l == want)
+            .map(|(s, _)| s.clone())
+            .collect()
+    };
+    let mut plan = scan(&pick(false), &spec.target, &spec.mask, cancel)?;
+    let linked = scan(&pick(true), &spec.target, &MaskSet::parse("*.*"), cancel)?;
+    // Each item's folders stay together and start with its root, as `Job::new` expects.
+    let offset = plan.dirs.len();
+    plan.dirs.extend(linked.dirs);
+    plan.files.extend(linked.files.into_iter().map(|mut f| {
+        f.dir_index = f.dir_index.map(|i| i + offset);
+        f
+    }));
+    plan.links_skipped.extend(linked.links_skipped);
+    plan.bytes += linked.bytes;
+    Ok(plan)
+}
+
+/// What became of a selected folder link on the same volume.
+enum LinkStep {
+    Moved,
+    Skipped,
+    /// The rename crossed volumes after all: copy it across instead.
+    OtherVolume,
+    Stop,
 }
 
 /// Volume serial and file index of whatever is at `path` (a link not followed).

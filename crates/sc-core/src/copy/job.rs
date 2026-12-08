@@ -18,7 +18,7 @@ use super::{ConflictAnswer, Kind, OverwriteMode, Target};
 use crate::mask::MaskSet;
 use crate::path::WPath;
 use crate::storage::has_seek_penalty;
-use moves::{E_NOT_SAME_DEVICE, E_SAME_FILE, Method, same_file};
+use moves::{E_NOT_SAME_DEVICE, E_SAME_FILE, Method, is_folder_link, same_file, scan_move};
 #[cfg(test)]
 use moves::{file_id, same_volume};
 use std::collections::{HashMap, VecDeque};
@@ -338,7 +338,18 @@ fn run_job(
     let mut summary = empty_summary();
     let moving = spec.kind == Kind::Move;
     *lock(&sh.state) = JobState::Scanning;
-    let plan = match scan(&spec.sources, &spec.target, &spec.mask, &sh.ctl.cancel) {
+    // Move: selected folder links move as one item, never emptied (see `moves`).
+    let links: Vec<bool> = if moving {
+        spec.sources.iter().map(is_folder_link).collect()
+    } else {
+        Vec::new()
+    };
+    let scanned = if moving {
+        scan_move(spec, &links, &sh.ctl.cancel)
+    } else {
+        scan(&spec.sources, &spec.target, &spec.mask, &sh.ctl.cancel)
+    };
+    let plan = match scanned {
         Ok(plan) => plan,
         Err((dir, hr)) => {
             summary.state = JobState::Failed;
@@ -356,7 +367,8 @@ fn run_job(
     sh.bytes_total.store(plan.bytes, Ordering::Relaxed);
     *lock(&sh.state) = JobState::Running;
 
-    let job = Job::new(id, spec, sh, events, wake, &plan);
+    let mut job = Job::new(id, spec, sh, events, wake, &plan);
+    job.link_item = links;
     if job.ensure_root() {
         if moving {
             job.move_whole_folders();
@@ -443,8 +455,13 @@ struct Job<'a> {
     /// Move: per top-level item, whether it is on the target's volume. Set once the
     /// target folder exists.
     same_vol: OnceLock<Vec<bool>>,
-    /// Move: per top-level item, renamed as a whole; its folders and files are done.
+    /// Move: per top-level item, settled as a whole (renamed, or a folder link skipped);
+    /// its folders and files are done.
     moved_whole: Vec<AtomicBool>,
+    /// Move: per top-level item, a selected folder link (empty for a copy).
+    link_item: Vec<bool>,
+    /// Per top-level item: a folder or file of it was skipped or failed.
+    item_trouble: Vec<AtomicBool>,
     /// Per top-level item: its planned folders and files not processed yet. Processed
     /// means created or merged, copied, or skipped (by an answer or the mode).
     remaining: Vec<AtomicU64>,
@@ -519,6 +536,8 @@ impl<'a> Job<'a> {
             dir_skipped: flags(plan.dirs.len()),
             same_vol: OnceLock::new(),
             moved_whole: flags(spec.sources.len()),
+            link_item: Vec::new(),
+            item_trouble: flags(spec.sources.len()),
             remaining,
             queues: Mutex::new(Queues::default()),
             question: Mutex::new(()),
@@ -537,6 +556,13 @@ impl<'a> Job<'a> {
     fn processed(&self, top: Option<usize>) {
         if let Some(k) = top {
             self.remaining[k].fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A folder or file of a top-level item was skipped or failed.
+    fn trouble(&self, top: Option<usize>) {
+        if let Some(k) = top {
+            self.item_trouble[k].store(true, Ordering::Relaxed);
         }
     }
 
@@ -602,6 +628,7 @@ impl<'a> Job<'a> {
                             Choice::Stop => return,
                         }
                         self.dir_skipped[i].store(true, Ordering::Relaxed);
+                        self.trouble(self.dir_top[i]);
                         self.processed(self.dir_top[i]);
                         break;
                     }
@@ -709,6 +736,7 @@ impl<'a> Job<'a> {
             }
             Outcome::NotCopied => {
                 self.pass(f.size);
+                self.trouble(self.file_top[i]);
                 self.processed(self.file_top[i]);
             }
             Outcome::Stopped => {}
@@ -791,40 +819,18 @@ impl<'a> Job<'a> {
         if self.spec.kind == Kind::Move && same_file(&f.source, &f.target) {
             return Action::Refuse(E_SAME_FILE);
         }
-        let mut decision = decide(*lock(&self.mode), f.mtime, dst.mtime);
-        if decision == Decision::AskUser {
-            let _question = lock(&self.question);
-            if self.ctl().is_cancelled() {
-                return Action::Stop;
-            }
-            // Another lane's "... all" answer may have come while we waited our turn.
-            decision = decide(*lock(&self.mode), f.mtime, dst.mtime);
-            if decision == Decision::AskUser {
-                let info = ConflictInfo {
-                    source: f.source.clone(),
-                    target: f.target.clone(),
-                    src_size: f.size,
-                    src_mtime: f.mtime,
-                    dst_size: dst.size,
-                    dst_mtime: dst.mtime,
-                    dst_attrs: dst.attrs,
-                };
-                let answer = match self.ask(JobEvent::Conflict(info)) {
-                    Some(Answer::Conflict(a)) => a,
-                    _ => return Action::Stop,
-                };
-                if answer == ConflictAnswer::Cancel {
-                    self.ctl().cancel();
-                    return Action::Stop;
-                }
-                let mut mode = lock(&self.mode);
-                decision = apply_answer(&mut mode, answer);
-                if decision == Decision::AskUser {
-                    // "Overwrite all older": decided by this file's times.
-                    decision = decide(*mode, f.mtime, dst.mtime);
-                }
-            }
-        }
+        let info = ConflictInfo {
+            source: f.source.clone(),
+            target: f.target.clone(),
+            src_size: f.size,
+            src_mtime: f.mtime,
+            dst_size: dst.size,
+            dst_mtime: dst.mtime,
+            dst_attrs: dst.attrs,
+        };
+        let Some(decision) = self.decide_conflict(info) else {
+            return Action::Stop;
+        };
         match decision {
             Decision::Copy | Decision::Overwrite => Action::Overwrite(dst.attrs),
             Decision::Skip | Decision::AskUser => Action::Skip,
@@ -836,6 +842,40 @@ impl<'a> Job<'a> {
                 Action::Copy(dir.join(&free))
             }
         }
+    }
+
+    /// Decides about an existing target by the mode, asking the user if it says so.
+    /// `None` when the job stops (cancel, or the user's "Cancel").
+    fn decide_conflict(&self, info: ConflictInfo) -> Option<Decision> {
+        let (src_mtime, dst_mtime) = (info.src_mtime, info.dst_mtime);
+        let mut decision = decide(*lock(&self.mode), src_mtime, dst_mtime);
+        if decision != Decision::AskUser {
+            return Some(decision);
+        }
+        let _question = lock(&self.question);
+        if self.ctl().is_cancelled() {
+            return None;
+        }
+        // Another lane's "... all" answer may have come while we waited our turn.
+        decision = decide(*lock(&self.mode), src_mtime, dst_mtime);
+        if decision != Decision::AskUser {
+            return Some(decision);
+        }
+        let answer = match self.ask(JobEvent::Conflict(info)) {
+            Some(Answer::Conflict(a)) => a,
+            _ => return None,
+        };
+        if answer == ConflictAnswer::Cancel {
+            self.ctl().cancel();
+            return None;
+        }
+        let mut mode = lock(&self.mode);
+        decision = apply_answer(&mut mode, answer);
+        if decision == Decision::AskUser {
+            // "Overwrite all older": decided by this item's times.
+            decision = decide(*mode, src_mtime, dst_mtime);
+        }
+        Some(decision)
     }
 
     /// Copies to `~<name>.sc-tmp` next to the target, then swaps it in. The old target
@@ -1928,6 +1968,179 @@ mod tests {
         }
         out.sort();
         out
+    }
+
+    /// Makes `link` a junction to `to` (`mklink /J`).
+    fn junction(link: &Path, to: &Path) {
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        let out = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(to)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "mklink failed");
+    }
+
+    fn is_link(p: &Path) -> bool {
+        std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
+    }
+
+    /// A real folder for a link to point at: two files, a sub folder and an empty folder.
+    fn link_target(t: &Tmp) -> PathBuf {
+        t.file("real\\f.txt", b"f");
+        t.file("real\\b.bin", b"bin");
+        t.file("real\\sub\\g.txt", b"g");
+        t.dir("real\\empty");
+        t.path("real")
+    }
+
+    #[test]
+    fn same_volume_move_of_folder_link_renames_the_link() {
+        let t = Tmp::new("mvlink");
+        let real = link_target(&t);
+        let before = tree_files(&real);
+        junction(&t.path("src\\j"), &real);
+        t.dir("dst");
+
+        let out = run(
+            move_spec(vec![t.w("src\\j")], t.w("dst"), OverwriteMode::Ask, "*.*"),
+            no_questions,
+        );
+
+        assert_eq!(out.summary.state, JobState::Done);
+        assert!(!t.path("src\\j").exists());
+        assert!(is_link(&t.path("dst\\j")), "the link itself moved");
+        assert_eq!(std::fs::read(t.path("dst\\j\\sub\\g.txt")).unwrap(), b"g");
+        assert_eq!(tree_files(&real), before, "the link's target changed");
+        assert!(real.join("empty").is_dir());
+    }
+
+    #[test]
+    fn same_volume_move_of_folder_link_with_mask_or_existing_target() {
+        let t = Tmp::new("mvlinkx");
+        let real = link_target(&t);
+        let before = tree_files(&real);
+        let unchanged = |t: &Tmp| {
+            assert_eq!(tree_files(&real), before, "the link's target changed");
+            assert!(real.join("empty").is_dir());
+            assert!(t.path("real").is_dir());
+        };
+
+        // A mask does not apply inside a selected link: the link moves whole.
+        junction(&t.path("src\\j"), &real);
+        let out = run(
+            move_spec(vec![t.w("src\\j")], t.w("m"), OverwriteMode::Ask, "*.txt"),
+            no_questions,
+        );
+        assert_eq!(out.summary.state, JobState::Done);
+        assert!(is_link(&t.path("m\\j")) && !t.path("src\\j").exists());
+        unchanged(&t);
+
+        // Existing real folder with data: one item-level question; Overwrite never
+        // merges through the link, so it is a skip.
+        t.file("o\\j\\keep.txt", b"keep");
+        let out = run(
+            move_spec(vec![t.w("m\\j")], t.w("o"), OverwriteMode::Ask, "*.*"),
+            |h, ev| {
+                if let JobEvent::Conflict(_) = ev {
+                    h.answer_conflict(ConflictAnswer::Overwrite);
+                }
+            },
+        );
+        assert_eq!(out.conflicts.len(), 1, "{:?}", out.conflicts);
+        assert_eq!(out.conflicts[0].source, t.w("m\\j"));
+        assert_eq!(out.summary.skipped, vec![t.w("m\\j")]);
+        assert!(is_link(&t.path("m\\j")));
+        assert_eq!(all_names(&t.path("o\\j")), vec!["keep.txt".to_string()]);
+        unchanged(&t);
+
+        // Rename all: the link moves under a free name.
+        let out = run(
+            move_spec(vec![t.w("m\\j")], t.w("o"), OverwriteMode::RenameAll, "*.*"),
+            no_questions,
+        );
+        assert_eq!(out.summary.state, JobState::Done);
+        assert!(is_link(&t.path("o\\j (2)")) && !t.path("m\\j").exists());
+        unchanged(&t);
+
+        // Overwrite all onto an empty folder: replaced by the link.
+        t.dir("e\\j (2)");
+        let out = run(
+            move_spec(
+                vec![t.w("o\\j (2)")],
+                t.w("e"),
+                OverwriteMode::OverwriteAll,
+                "*.*",
+            ),
+            no_questions,
+        );
+        assert_eq!(out.summary.state, JobState::Done);
+        assert!(out.summary.skipped.is_empty());
+        assert!(is_link(&t.path("e\\j (2)")) && !t.path("o\\j (2)").exists());
+        unchanged(&t);
+    }
+
+    #[test]
+    fn cross_volume_move_of_folder_link_copies_and_removes_only_the_link() {
+        let Some(other) = OtherDrive::new("xlink") else {
+            eprintln!("skipped: no second fixed drive with a writable folder");
+            return;
+        };
+        let t = Tmp::new("xlink");
+        let real = link_target(&t);
+        let before = tree_files(&real);
+        junction(&t.path("src\\j"), &real);
+
+        // The mask does not apply inside the link: b.bin is copied too.
+        let out = run(
+            move_spec(
+                vec![t.w("src\\j")],
+                wp(&other.0),
+                OverwriteMode::Ask,
+                "*.txt",
+            ),
+            no_questions,
+        );
+
+        assert_eq!(out.summary.state, JobState::Done);
+        assert!(out.summary.skipped.is_empty() && out.summary.failed.is_empty());
+        assert_eq!(tree_files(&other.path("j")), before);
+        assert!(other.path("j\\empty").is_dir());
+        assert!(!t.path("src\\j").exists(), "the link stayed");
+        assert_eq!(tree_files(&real), before, "the link's target changed");
+        assert!(real.join("empty").is_dir());
+    }
+
+    #[test]
+    fn cross_volume_move_of_folder_link_keeps_link_when_a_file_is_skipped() {
+        let Some(other) = OtherDrive::new("xlinkskip") else {
+            eprintln!("skipped: no second fixed drive with a writable folder");
+            return;
+        };
+        let t = Tmp::new("xlinkskip");
+        let real = link_target(&t);
+        let before = tree_files(&real);
+        junction(&t.path("src\\j"), &real);
+        std::fs::create_dir_all(other.path("j")).unwrap();
+        std::fs::write(other.path("j\\f.txt"), b"old").unwrap();
+
+        let out = run(
+            move_spec(vec![t.w("src\\j")], wp(&other.0), OverwriteMode::Ask, "*.*"),
+            |h, ev| {
+                if let JobEvent::Conflict(_) = ev {
+                    h.answer_conflict(ConflictAnswer::Skip);
+                }
+            },
+        );
+
+        assert_eq!(out.summary.state, JobState::Done);
+        assert_eq!(out.summary.skipped, vec![t.w("src\\j\\f.txt")]);
+        assert!(is_link(&t.path("src\\j")), "the link was removed");
+        assert_eq!(std::fs::read(other.path("j\\f.txt")).unwrap(), b"old");
+        assert_eq!(std::fs::read(other.path("j\\sub\\g.txt")).unwrap(), b"g");
+        assert_eq!(tree_files(&real), before, "the link's target changed");
+        assert!(real.join("empty").is_dir());
     }
 
     #[test]
