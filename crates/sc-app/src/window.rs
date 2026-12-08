@@ -19,6 +19,7 @@ use crate::copy_window;
 use crate::darkmode::{self, DarkMode, TitleBarStatus, UndocStatus};
 use crate::dialog::{self, DialogColors};
 use crate::drivebar::{self, Drive, DriveInfo, DriveSlot, IconCache, InfoButton};
+use crate::edit_session::{self, Exit, Session, State as EditState};
 use crate::icons::Icons;
 use crate::inline_edit;
 use crate::listview::{self, COL_ATTR, COL_DATE, COL_EXT, COL_NAME, COL_SIZE};
@@ -114,6 +115,9 @@ const WM_APP_INLINE_END: u32 = WM_APP + 8;
 const WM_APP_COPY_EVENT: u32 = WM_APP + 9;
 /// A file opened from an archive has been extracted (see `archive_temp`).
 const WM_APP_EXTRACTED: u32 = WM_APP + 10;
+/// The editor of a file edited from a zip ended, or its Done box was closed (wparam:
+/// session id; lparam: `edit_session::Exit`).
+const WM_APP_EDIT_DONE: u32 = WM_APP + 11;
 /// List view timers (ids chosen not to clash with the control's own).
 const TIMER_LONG_PRESS: usize = 0x5C01;
 const TIMER_SLOW_CLICK: usize = 0x5C02;
@@ -624,6 +628,11 @@ struct MainWindow {
     queue: JobQueue,
     /// Exit is waiting for the cancelled jobs to finish.
     exiting: Cell<bool>,
+    /// Files edited (F4) from zip archives, to be offered for saving back.
+    edit_sessions: RefCell<Vec<Session>>,
+    next_edit: Cell<u64>,
+    /// "Update and exit": close once the update jobs have finished.
+    exit_after_saves: Cell<bool>,
 }
 
 /// A copy/move job: its progress window and what is needed once it has finished.
@@ -752,6 +761,9 @@ pub fn run() -> Result<()> {
         job_rx,
         queue: JobQueue::new(),
         exiting: Cell::new(false),
+        edit_sessions: RefCell::new(Vec::new()),
+        next_edit: Cell::new(1),
+        exit_after_saves: Cell::new(false),
     });
 
     // SAFETY: no preconditions; NULL module name means the exe itself.
@@ -1482,6 +1494,10 @@ impl MainWindow {
                 self.on_extracted();
                 LRESULT(0)
             }
+            WM_APP_EDIT_DONE => {
+                self.on_edit_exit(wparam.0 as u64, Exit::from_code(lparam.0));
+                LRESULT(0)
+            }
             WM_APP_INLINE_END => {
                 self.end_inline_rename(wparam.0 == 1, Some(HWND(lparam.0 as _)));
                 LRESULT(0)
@@ -1533,7 +1549,7 @@ impl MainWindow {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_CLOSE => {
-                if !self.stop_copy_jobs() {
+                if !self.ask_unsaved_edits() || !self.stop_copy_jobs() {
                     return LRESULT(0);
                 }
                 self.save_settings();
@@ -2179,10 +2195,8 @@ impl MainWindow {
         idx: usize,
         loc: &ArchiveLoc,
         changes: Vec<sc_core::archive::zip_write::ZipChange>,
-    ) {
-        let Some(base) = self.panels[idx].st().model.path().cloned() else {
-            return;
-        };
+    ) -> Option<u64> {
+        let base = self.panels[idx].st().model.path().cloned()?;
         let spec = JobSpec {
             kind: Kind::Copy,
             sources: Vec::new(),
@@ -2197,7 +2211,273 @@ impl MainWindow {
             mask: MaskSet::parse("*.*"),
             mode: OverwriteMode::Ask,
         };
-        self.start_copy_job(idx, base, spec, false);
+        self.start_copy_job(idx, base, spec, false)
+    }
+
+    /// F4 on a file in a zip: starts the editor through an edit session, so a changed copy
+    /// is offered to be saved back. False when the panel is not in a zip.
+    fn edit_from_zip(
+        &self,
+        idx: usize,
+        editor: &str,
+        path: &WPath,
+        dir: Option<WPath>,
+        inner: &[u16],
+    ) -> bool {
+        let Some((loc, index)) = self.zip_panel(idx) else {
+            return false;
+        };
+        let temp = std::path::PathBuf::from(path.to_string());
+        let archive_file = std::path::PathBuf::from(loc.archive.to_string());
+        let (Some(file_stamp), Some(archive_stamp)) = (
+            edit_session::stamp(&temp),
+            edit_session::stamp(&archive_file),
+        ) else {
+            return false;
+        };
+        let id = self.next_edit.get();
+        self.next_edit.set(id + 1);
+        self.edit_sessions.borrow_mut().push(Session {
+            id,
+            panel: idx,
+            archive: loc.archive.clone(),
+            inner: inner.to_vec(),
+            temp,
+            file_stamp,
+            archive_stamp,
+            encrypted: index.get(inner).is_some_and(|e| e.encrypted),
+            state: EditState::Editing,
+        });
+        let hwnd_raw = self.hwnd().0 as isize;
+        edit_session::launch(editor.to_string(), path, dir, move |exit| {
+            post(hwnd_raw, WM_APP_EDIT_DONE, id as usize, exit as isize);
+        });
+        true
+    }
+
+    /// The editor of session `id` ended (or its Done box was closed): ask about a changed
+    /// copy; an editor that ended at once gets the Done box first.
+    fn on_edit_exit(&self, id: u64, exit: Exit) {
+        let (idx, now_changed, names) = {
+            let sessions = self.edit_sessions.borrow();
+            let Some(s) = sessions.iter().find(|s| s.id == id) else {
+                return;
+            };
+            if !matches!(s.state, EditState::Editing | EditState::WaitingDone) {
+                return;
+            }
+            let changed = edit_session::changed(s, edit_session::stamp(&s.temp));
+            (s.panel, changed, edit_session::names(s))
+        };
+        let set_state = |state| {
+            if let Some(s) = self
+                .edit_sessions
+                .borrow_mut()
+                .iter_mut()
+                .find(|s| s.id == id)
+            {
+                s.state = state;
+            }
+        };
+        if now_changed {
+            set_state(EditState::Changed);
+            self.ask_save_edit(id);
+            return;
+        }
+        match exit {
+            Exit::Failed => {
+                set_state(EditState::Discarded);
+                self.set_error(idx, format!("Cannot start the editor for {}", names.0));
+            }
+            Exit::AtOnce => {
+                set_state(EditState::WaitingDone);
+                let hwnd_raw = self.hwnd().0 as isize;
+                edit_session::wait_done(names.0, names.1, move || {
+                    post(
+                        hwnd_raw,
+                        WM_APP_EDIT_DONE,
+                        id as usize,
+                        Exit::Later as isize,
+                    );
+                });
+            }
+            Exit::Later => set_state(EditState::Discarded),
+        }
+    }
+
+    /// "Update f.txt in a.zip?" for a changed session; Yes starts the update job.
+    fn ask_save_edit(&self, id: u64) {
+        let text = {
+            let sessions = self.edit_sessions.borrow();
+            let Some(s) = sessions.iter().find(|s| s.id == id) else {
+                return;
+            };
+            let archive_now = edit_session::stamp(&std::path::PathBuf::from(s.archive.to_string()));
+            edit_session::question(s, archive_now != Some(s.archive_stamp))
+        };
+        let text = wide(&text);
+        // SAFETY: valid HWND and NUL-terminated strings.
+        let answer = unsafe {
+            MessageBoxW(
+                Some(self.hwnd()),
+                PCWSTR(text.as_ptr()),
+                APP_TITLE,
+                MB_YESNO | MB_ICONQUESTION,
+            )
+        };
+        if answer == IDYES {
+            self.save_edit(id);
+        } else if let Some(s) = self
+            .edit_sessions
+            .borrow_mut()
+            .iter_mut()
+            .find(|s| s.id == id)
+        {
+            s.state = EditState::Discarded;
+        }
+    }
+
+    /// Starts the job that puts session `id`'s temp copy into its archive. False when it
+    /// could not be started (the session stays Changed).
+    fn save_edit(&self, id: u64) -> bool {
+        use sc_core::archive::zip_write::ZipChange;
+        use std::os::windows::fs::MetadataExt;
+        let (idx, loc, change) = {
+            let sessions = self.edit_sessions.borrow();
+            let Some(s) = sessions.iter().find(|s| s.id == id) else {
+                return false;
+            };
+            let Ok(md) = std::fs::metadata(&s.temp) else {
+                self.set_error(s.panel, format!("Cannot read {}", s.temp.display()));
+                return false;
+            };
+            let Some(source) = WPath::parse(&s.temp.to_string_lossy()) else {
+                return false;
+            };
+            let loc = ArchiveLoc {
+                archive: s.archive.clone(),
+                inner: Vec::new(),
+            };
+            let change = ZipChange::AddFile {
+                inner: String::from_utf16_lossy(&s.inner),
+                source,
+                mtime: md.last_write_time(),
+                attrs: md.file_attributes(),
+            };
+            (s.panel, loc, change)
+        };
+        let Some(job) = self.start_archive_edit(idx, &loc, vec![change]) else {
+            return false;
+        };
+        if let Some(s) = self
+            .edit_sessions
+            .borrow_mut()
+            .iter_mut()
+            .find(|s| s.id == id)
+        {
+            s.state = EditState::Saving(job);
+        }
+        true
+    }
+
+    /// Exit with edited copies not saved into their archives: Yes updates them and exits
+    /// when that is done, No exits, Cancel stays. True when exit may go on now.
+    fn ask_unsaved_edits(&self) -> bool {
+        if self.exiting.get() || edit_session::pending(&self.edit_sessions.borrow()) == 0 {
+            return true;
+        }
+        let unsaved: Vec<u64> = self
+            .edit_sessions
+            .borrow()
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.state,
+                    EditState::Editing | EditState::WaitingDone | EditState::Changed
+                )
+            })
+            .filter(|s| edit_session::changed(s, edit_session::stamp(&s.temp)))
+            .map(|s| s.id)
+            .collect();
+        if unsaved.is_empty() {
+            return true;
+        }
+        let head = if unsaved.len() == 1 {
+            "1 edited file is not saved into its archive.".to_string()
+        } else {
+            format!(
+                "{} edited files are not saved into their archives.",
+                unsaved.len()
+            )
+        };
+        let text = wide(&format!(
+            "{head}\n\nYes: update the archives, then exit.\nNo: exit without saving.\nCancel: keep working."
+        ));
+        // SAFETY: valid HWND and NUL-terminated strings.
+        let answer = unsafe {
+            MessageBoxW(
+                Some(self.hwnd()),
+                PCWSTR(text.as_ptr()),
+                APP_TITLE,
+                MB_YESNOCANCEL | MB_ICONWARNING,
+            )
+        };
+        if answer == IDNO {
+            for s in self.edit_sessions.borrow_mut().iter_mut() {
+                if unsaved.contains(&s.id) {
+                    s.state = EditState::Discarded;
+                }
+            }
+            return true;
+        }
+        if answer == IDYES {
+            let mut started = false;
+            for id in unsaved {
+                if let Some(s) = self
+                    .edit_sessions
+                    .borrow_mut()
+                    .iter_mut()
+                    .find(|s| s.id == id)
+                {
+                    s.state = EditState::Changed;
+                }
+                started |= self.save_edit(id);
+            }
+            self.exit_after_saves.set(started);
+        }
+        false
+    }
+
+    /// An update job of an edit session finished: Saved, or Changed again so exit asks.
+    /// With "Update and exit", closes when the last job is done and every save worked.
+    fn on_edit_job_finished(&self, job: u64, done: bool) {
+        let mut failed = false;
+        for s in self.edit_sessions.borrow_mut().iter_mut() {
+            if s.state == EditState::Saving(job) {
+                s.state = if done {
+                    EditState::Saved
+                } else {
+                    EditState::Changed
+                };
+                failed |= !done;
+            }
+        }
+        if !self.exit_after_saves.get() {
+            return;
+        }
+        if failed {
+            self.exit_after_saves.set(false); // the job window says why; exit is off
+            return;
+        }
+        let saving = self
+            .edit_sessions
+            .borrow()
+            .iter()
+            .any(|s| matches!(s.state, EditState::Saving(_)));
+        if !saving && self.copy_jobs.borrow().is_empty() {
+            self.exit_after_saves.set(false);
+            post(self.hwnd().0 as isize, WM_CLOSE, 0, 0);
+        }
     }
 
     /// Shows "Archives are read-only" and returns true when panel `idx` is inside one.
@@ -2495,8 +2775,10 @@ impl MainWindow {
                 }
                 OpenKind::Edit => {
                     let editor = self.settings.borrow().editor.clone();
-                    run_program(editor, format!("\"{path}\""), dir);
-                    self.set_error(idx, "Edited copy is not saved into the archive".into());
+                    if !self.edit_from_zip(idx, &editor, &path, dir.clone(), &done.inner) {
+                        run_program(editor, format!("\"{path}\""), dir);
+                        self.set_error(idx, "Edited copy is not saved into the archive".into());
+                    }
                 }
             }
         }
@@ -4167,11 +4449,11 @@ impl MainWindow {
 
     /// Starts a copy/move job (or queues it with `queue`) and opens its progress window.
     /// `idx`/`base` are the source panel and folder: refreshed and unmarked when it is done.
-    fn start_copy_job(&self, idx: usize, base: WPath, spec: JobSpec, queue: bool) {
+    fn start_copy_job(&self, idx: usize, base: WPath, spec: JobSpec, queue: bool) -> Option<u64> {
         if self.exiting.get() {
             // Exit is waiting for the running jobs: none may start (the F5/F6 dialog may
             // have been open when it began).
-            return;
+            return None;
         }
         let verb = match (&spec.archive_edit, spec.kind) {
             (Some(_), _) => "Update",
@@ -4184,7 +4466,7 @@ impl MainWindow {
                 Some((parent, leaf)) => (parent, Some(leaf)),
                 None => {
                     self.set_error(idx, format!("{verb}: invalid target path"));
-                    return;
+                    return None;
                 }
             },
         };
@@ -4217,7 +4499,7 @@ impl MainWindow {
                 // Nobody could answer its questions: stop it.
                 job.cancel();
                 self.set_error(idx, format!("{verb}: {}", e.message().trim_end()));
-                return;
+                return None;
             }
         };
         copy_window::set_route(hwnd, &from, &to);
@@ -4233,6 +4515,7 @@ impl MainWindow {
                 new_name,
             },
         );
+        Some(id)
     }
 
     /// Routes a job event to its progress window; `Finished` also refreshes the panels.
@@ -4247,6 +4530,7 @@ impl MainWindow {
                 if let Some(job) = job {
                     self.on_copy_finished(job, &summary);
                 }
+                self.on_edit_job_finished(id, summary.state == JobState::Done);
             }
             other => copy_window::on_event(hwnd, other),
         }
