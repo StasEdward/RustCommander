@@ -116,7 +116,7 @@ fn for_each_7z(
 ) -> Result<(), i32> {
     let file = BufReader::new(open_read(archive).map_err(|e| io_hr(&e))?);
     #[cfg(test)]
-    STREAM_OPENS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    STREAM_OPENS.with(|n| n.set(n.get() + 1));
     let mut reader = sevenz_rust2::ArchiveReader::new(file, sevenz_rust2::Password::empty())
         .map_err(|e| sevenz_reader::map_err(&e))?;
     // The decoder hands out entries by reference; find each one's index by name and by
@@ -294,7 +294,7 @@ pub fn for_each_in_order(
         }
         _ => {
             #[cfg(test)]
-            STREAM_OPENS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            STREAM_OPENS.with(|n| n.set(n.get() + 1));
             let mut tar = tar::Archive::new(tar_reader::open_stream(archive, index.format)?);
             for (ordinal, e) in tar.entries().map_err(|_| E_DAMAGED)?.enumerate() {
                 let mut e = e.map_err(|_| E_DAMAGED)?;
@@ -348,7 +348,10 @@ fn available_bytes(_: &WPath) -> Option<u64> {
 }
 
 #[cfg(test)]
-static STREAM_OPENS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    /// Decoders opened by this thread (each pass runs on the caller's thread).
+    static STREAM_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 mod tests {
@@ -571,7 +574,7 @@ mod tests {
             .iter()
             .map(|n| ix.get(&w(n)).unwrap().locator)
             .collect();
-        let before = STREAM_OPENS.load(Ordering::SeqCst);
+        let before = STREAM_OPENS.with(|n| n.get());
         let mut got = Vec::new();
         for_each_in_order(
             &wpath(&gp),
@@ -585,7 +588,7 @@ mod tests {
             },
         )
         .unwrap();
-        let opens = STREAM_OPENS.load(Ordering::SeqCst) - before;
+        let opens = STREAM_OPENS.with(|n| n.get()) - before;
         assert_eq!(opens, 1, "one decoder for the whole pass");
         assert_eq!(
             got,
