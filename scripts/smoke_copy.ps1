@@ -27,6 +27,15 @@ public static class CU {
   EnumWindows((h, x) => { uint p; GetWindowThreadProcessId(h, out p); var s = new StringBuilder(64); GetClassNameW(h, s, 64); if (p == pid && s.ToString() == "#32770") l.Add(h); return true; }, IntPtr.Zero);
   return l;
  }
+ // Polls without sleeping: a fast copy's window lives only a few tens of milliseconds.
+ public static IntPtr WaitTitle(uint pid, string a, string b, int ms) {
+  var sw = System.Diagnostics.Stopwatch.StartNew();
+  while (sw.ElapsedMilliseconds < ms) {
+   foreach (var h in Dialogs(pid)) { var x = Text(h); if (x.StartsWith(a) || x.StartsWith(b)) return h; }
+   System.Threading.Thread.Sleep(0);
+  }
+  return IntPtr.Zero;
+ }
 }
 '@
 
@@ -51,6 +60,25 @@ $script:fails = 0
 function Check($ok, $what) { if ($ok) { "PASS: $what" } else { "FAIL: $what"; $script:fails++ } }
 function Post($h, $m, $w, $l) { [void][CU]::PostMessageW($h, $m, [IntPtr]$w, [IntPtr]$l) }
 function Click($dlg, $id) { Post ([CU]::GetDlgItem($dlg, $id)) 0xF5 0 0 }
+# Progress window buttons get the WM_COMMAND (BN_CLICKED) that a click sends, not BM_CLICK.
+# Progress windows never take the focus, and BM_CLICK on a button of an inactive dialog that
+# had focused that button before (Pause, once another window was activated) is lost: the
+# button's own SetFocus in WM_LBUTTONDOWN activates the dialog, which gives the focus back to
+# the button, and the WM_KILLFOCUS that follows drops the mouse capture and the click with it.
+# The BM_CLICK docs warn about inactive dialogs; a real mouse click activates the window first.
+function Press($dlg, $id) { Post $dlg 0x111 $id ([CU]::GetDlgItem($dlg, $id)) }
+function PauseText($pw) { [CU]::Text([CU]::GetDlgItem($pw, 508)) }
+# Waits until the window shows the job paused ($on) or running: title and button text.
+function WaitPaused($pw, $on, $ms = 3000) {
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  $want = if ($on) { 'Resume' } else { 'Pause' }
+  while ($sw.ElapsedMilliseconds -lt $ms) {
+    if ((([CU]::Text($pw) -like '*(paused)') -eq $on) -and (PauseText $pw) -eq $want) { return $true }
+    Start-Sleep -Milliseconds 20
+  }
+  $false
+}
+function PausedWhat($pw) { "title '$([CU]::Text($pw))', button '$(PauseText $pw)'" }
 function Start-App() {
   $p = Start-Process $exe -PassThru
   for ($i = 0; $i -lt 50 -and $p.MainWindowHandle -eq 0; $i++) { Start-Sleep -Milliseconds 100; $p.Refresh() }
@@ -65,7 +93,7 @@ function Find($p, [scriptblock]$pred, $ms = 5000) {
   }
   [IntPtr]::Zero
 }
-function Progress($p, $ms = 5000) { Find $p { param($h) $x = [CU]::Text($h); $x -like 'Copying*' -or $x -like 'Waiting*' } $ms }
+function Progress($p, $ms = 5000) { [CU]::WaitTitle([uint32]$p.Id, 'Copying', 'Waiting', $ms) }
 function ProgressAll($p) { @([CU]::Dialogs([uint32]$p.Id) | Where-Object { $x = [CU]::Text($_); $x -like 'Copying*' -or $x -like 'Waiting*' }) }
 function BarPos($pw) { [int][CU]::SendMessageW([CU]::GetDlgItem($pw, 511), 0x408, [IntPtr]0, [IntPtr]0) }
 function WaitGone($h, $ms) { $sw = [Diagnostics.Stopwatch]::StartNew(); while ([CU]::IsWindow($h) -and $sw.ElapsedMilliseconds -lt $ms) { Start-Sleep -Milliseconds 50 }; -not [CU]::IsWindow($h) }
@@ -109,20 +137,33 @@ try {
   Copy-Queue $p 2 "$t\d2"
   $w1 = Progress $p
   Check ($w1 -ne [IntPtr]::Zero) 'first progress window'
-  Click $w1 508   # Pause at once, so the first job cannot finish before the second is queued
+  Press $w1 508   # Pause at once, so the first job cannot finish before the second is queued
+  Check (WaitPaused $w1 $true) "first job paused ($(PausedWhat $w1))"
   Copy-Queue $p 2 "$t\d3"
   $w2 = Find $p { param($h) $h -ne $w1 -and ([CU]::Text($h) -like 'Waiting*' -or [CU]::Text($h) -like 'Copying*') }
   Check ($w2 -ne [IntPtr]::Zero) 'second progress window'
   Start-Sleep -Milliseconds 600
   Check ((ProgressAll $p).Count -eq 2) 'two progress windows'
   Check ([CU]::Text($w2) -like 'Waiting*') "second shows 'Waiting in queue' ('$([CU]::Text($w2))')"
-  $a = BarPos $w1; Start-Sleep -Milliseconds 1000; $b = BarPos $w1
+  if ((BarPos $w1) -eq 0) {
+    # Paused before its first chunk: let the copy start, then pause again, so the frozen
+    # check below is about a copy that was moving.
+    Press $w1 508
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while (-not (Test-Path "$t\d2\b\big.bin") -and $sw.ElapsedMilliseconds -lt 5000) { Start-Sleep -Milliseconds 5 }
+    Press $w1 508
+    Check (WaitPaused $w1 $true) "first job paused again ($(PausedWhat $w1))"
+    Start-Sleep -Milliseconds 500
+  }
+  $a = BarPos $w1
+  Check ($a -gt 0) "copy had started before the frozen check (bar $a)"
+  Start-Sleep -Milliseconds 1000
+  $b = BarPos $w1
   Check ($a -eq $b) "paused: bar frozen for 1 s ($a -> $b)"
+  Check ([CU]::Text($w1) -like '*(paused)') "still paused ($(PausedWhat $w1))"
   Check ([CU]::Text($w2) -like 'Waiting*') 'second still waiting while first is paused'
-  Click $w1 508   # Resume
-  # A resume click is sometimes not acted on at once (seen in about half of the runs, cause
-  # not found): give it 5 s, then click once more; the retry is reported.
-  if (-not (WaitGone $w1 5000)) { 'INFO: first Resume click had no effect after 5 s, clicking again'; Click $w1 508 }  Check (WaitGone $w1 60000) 'first window closed after Resume'
+  Press $w1 508   # Resume: one press must do
+  Check (WaitGone $w1 60000) 'first window closed after one Resume'
   Check (WaitGone $w2 60000) 'second window closed after the first finished'
   foreach ($d in 'd2', 'd3') {
     $f = "$t\$d\b\big.bin"
@@ -156,8 +197,9 @@ try {
   Copy-Ok $p 2 "$t\d5"
   $pw = Progress $p
   Check ($pw -ne [IntPtr]::Zero) 'progress window appeared'
-  Click $pw 508   # Pause
-  Start-Sleep -Milliseconds 800
+  Press $pw 508   # Pause
+  Check (WaitPaused $pw $true) "job paused ($(PausedWhat $pw))"
+  Start-Sleep -Milliseconds 500
   Post $p.MainWindowHandle 0x112 0xF060 0   # WM_SYSCOMMAND SC_CLOSE, what Alt+F4 sends
   $mb = Find $p { param($h) [CU]::IsWindowVisible($h) -and [CU]::Text($h) -eq 'StasevCommander' } 5000
   Check ($mb -ne [IntPtr]::Zero) 'exit question appeared'
