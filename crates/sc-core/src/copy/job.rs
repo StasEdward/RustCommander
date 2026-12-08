@@ -5,6 +5,11 @@
 //! order, then runs the lanes (scoped threads) and, once they all finished, sets folder
 //! times. A lane that needs an answer takes the "question" lock, sends the event and waits
 //! on the answer slot; other lanes keep copying until they need an answer too.
+//!
+//! A move runs the same way, with the differences in [`moves`]: whole folders renamed up
+//! front when possible, files renamed or copied-then-deleted, emptied sources removed.
+
+mod moves;
 
 use super::file::{Control, Counters, copy_file};
 use super::names::{Decision, apply_answer, auto_rename, decide};
@@ -13,11 +18,14 @@ use super::{ConflictAnswer, Kind, OverwriteMode, Target};
 use crate::mask::MaskSet;
 use crate::path::WPath;
 use crate::storage::has_seek_penalty;
+use moves::{E_NOT_SAME_DEVICE, E_SAME_FILE, Method, same_file};
+#[cfg(test)]
+use moves::{file_id, same_volume};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use windows::Win32::Foundation::{CloseHandle, FILETIME};
 use windows::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, DeleteFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
@@ -36,7 +44,6 @@ const E_ACCESSDENIED: i32 = 0x8007_0005u32 as i32;
 const E_PATH_NOT_FOUND: i32 = 0x8007_0003u32 as i32;
 const E_FILE_EXISTS: i32 = 0x8007_0050u32 as i32;
 const E_ALREADY_EXISTS: i32 = 0x8007_00B7u32 as i32;
-const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_DIRECTORY_NOT_SUPPORTED)`: a file cannot replace a folder.
 const E_IS_FOLDER: i32 = 0x8007_0150u32 as i32;
 
@@ -107,7 +114,8 @@ pub struct ErrorInfo {
     /// The source, or the target when the error is about creating it.
     pub path: WPath,
     pub hresult: i32,
-    /// Access denied when creating in the target folder.
+    /// Access denied when creating in the target folder (or, for a move, when deleting
+    /// a source that was copied).
     pub needs_admin: bool,
     /// "Use Windows copy" may be offered: `needs_admin` and the mask copies everything.
     pub windows_copy_allowed: bool,
@@ -126,11 +134,13 @@ pub enum ErrorAnswer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Summary {
     pub state: JobState,
+    /// Files copied, or moved for a move. A moved file whose source could not be deleted
+    /// counts here too, and its source is also listed in `skipped` or `failed`.
     pub files_copied: u64,
     /// Files and folders the user chose to skip (conflict or error answers).
     pub skipped: Vec<WPath>,
     /// Items skipped without a question after "Skip all" on an error, a scan failure, or
-    /// (for now) the sources of a move.
+    /// a move whose target is its own source.
     pub failed: Vec<(WPath, i32)>,
     pub links_not_copied: Vec<WPath>,
     /// Top-level items handed to `IFileOperation`.
@@ -167,7 +177,8 @@ struct Shared {
     files_total: AtomicU64,
     bytes_total: AtomicU64,
     files_done: AtomicU64,
-    /// Bytes of files finished without being copied (skipped or failed).
+    /// Bytes of files finished outside the lanes' counters: skipped, failed, or moved
+    /// with their folder in one rename.
     bytes_passed: AtomicU64,
     lanes: Mutex<Vec<Arc<Lane>>>,
     last_lane: AtomicUsize,
@@ -325,16 +336,7 @@ fn run_job(
     wake: &(dyn Fn() + Send + Sync),
 ) -> Summary {
     let mut summary = empty_summary();
-    if spec.kind == Kind::Move {
-        // Moving arrives in a later task; refuse rather than copy and keep the sources.
-        summary.state = JobState::Failed;
-        summary.failed = spec
-            .sources
-            .iter()
-            .map(|s| (s.clone(), E_NOTIMPL))
-            .collect();
-        return summary;
-    }
+    let moving = spec.kind == Kind::Move;
     *lock(&sh.state) = JobState::Scanning;
     let plan = match scan(&spec.sources, &spec.target, &spec.mask, &sh.ctl.cancel) {
         Ok(plan) => plan,
@@ -356,12 +358,21 @@ fn run_job(
 
     let job = Job::new(id, spec, sh, events, wake, &plan);
     if job.ensure_root() {
-        job.create_dirs();
+        if moving {
+            job.move_whole_folders();
+        }
+        if !sh.ctl.is_cancelled() {
+            job.create_dirs();
+        }
         if !sh.ctl.is_cancelled() {
             job.copy_files();
         }
     }
     job.set_dir_times();
+    if moving {
+        job.remove_empty_sources();
+        job.links_left(&mut summary.links_not_copied);
+    }
     job.finish(summary)
 }
 
@@ -371,6 +382,8 @@ enum Action {
     /// Replace the existing target, whose attributes are given.
     Overwrite(u32),
     Skip,
+    /// Not done, without a question; listed as failed with this HRESULT.
+    Refuse(i32),
     Stop,
 }
 
@@ -424,7 +437,14 @@ struct Job<'a> {
     /// Index into `plan.dirs` of each dir's parent, if planned.
     dir_parent: Vec<Option<usize>>,
     dir_created: Vec<AtomicBool>,
+    /// The target folder exists: created, or merged into.
+    dir_made: Vec<AtomicBool>,
     dir_skipped: Vec<AtomicBool>,
+    /// Move: per top-level item, whether it is on the target's volume. Set once the
+    /// target folder exists.
+    same_vol: OnceLock<Vec<bool>>,
+    /// Move: per top-level item, renamed as a whole; its folders and files are done.
+    moved_whole: Vec<AtomicBool>,
     /// Per top-level item: its planned folders and files not processed yet. Processed
     /// means created or merged, copied, or skipped (by an answer or the mode).
     remaining: Vec<AtomicU64>,
@@ -495,7 +515,10 @@ impl<'a> Job<'a> {
             file_top,
             dir_parent,
             dir_created: flags(plan.dirs.len()),
+            dir_made: flags(plan.dirs.len()),
             dir_skipped: flags(plan.dirs.len()),
+            same_vol: OnceLock::new(),
+            moved_whole: flags(spec.sources.len()),
             remaining,
             queues: Mutex::new(Queues::default()),
             question: Mutex::new(()),
@@ -550,6 +573,9 @@ impl<'a> Job<'a> {
             if self.ctl().is_cancelled() {
                 return;
             }
+            if self.moved_as_whole(self.dir_top[i]) {
+                continue;
+            }
             if self.dir_parent[i].is_some_and(|p| self.dir_skipped[p].load(Ordering::Relaxed)) {
                 self.dir_skipped[i].store(true, Ordering::Relaxed);
                 self.processed(self.dir_top[i]);
@@ -562,6 +588,7 @@ impl<'a> Job<'a> {
                             set_attrs(&d.target, d.attrs & SETTABLE_ATTRS);
                             self.dir_created[i].store(true, Ordering::Relaxed);
                         }
+                        self.dir_made[i].store(true, Ordering::Relaxed);
                         self.processed(self.dir_top[i]);
                         break;
                     }
@@ -585,10 +612,17 @@ impl<'a> Job<'a> {
 
     /// Runs the lanes until every file is done or the job is cancelled.
     fn copy_files(&self) {
-        let n = self.lane_count();
+        let todo: Vec<usize> = (0..self.plan.files.len())
+            .filter(|&i| !self.moved_as_whole(self.file_top[i]))
+            .collect();
+        if todo.is_empty() {
+            return;
+        }
+        let n = self.lane_count(todo.len());
         {
             let mut q = lock(&self.queues);
-            for (i, f) in self.plan.files.iter().enumerate() {
+            for i in todo {
+                let f = &self.plan.files[i];
                 // With one lane everything goes in plan order through one queue.
                 if n > 1 && f.size >= LARGE_FROM {
                     q.large.push_back(i);
@@ -607,13 +641,9 @@ impl<'a> Job<'a> {
     }
 
     /// One large lane plus N-1 small ones, N = min(8, CPUs); one lane in all when the
-    /// source or the target is on a disk with a seek penalty.
-    fn lane_count(&self) -> usize {
-        let target_dir = match &self.spec.target {
-            Target::Into(d) => d.clone(),
-            Target::As(p) => p.parent().map_or_else(|| p.clone(), |(d, _)| d),
-        };
-        let mut folders = vec![target_dir];
+    /// source or the target is on a disk with a seek penalty. Never more than `files`.
+    fn lane_count(&self, files: usize) -> usize {
+        let mut folders = vec![self.target_dir()];
         for s in &self.spec.sources {
             let folder = s.parent().map_or_else(|| s.clone(), |(d, _)| d);
             if !folders.contains(&folder) {
@@ -624,7 +654,15 @@ impl<'a> Job<'a> {
             return 1;
         }
         let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-        cpus.clamp(1, MAX_LANES).min(self.plan.files.len().max(1))
+        cpus.clamp(1, MAX_LANES).min(files.max(1))
+    }
+
+    /// The folder the items go into.
+    fn target_dir(&self) -> WPath {
+        match &self.spec.target {
+            Target::Into(d) => d.clone(),
+            Target::As(p) => p.parent().map_or_else(|| p.clone(), |(d, _)| d),
+        }
     }
 
     /// Lane 0 takes large files first, then helps with small ones; the others take only
@@ -663,7 +701,7 @@ impl<'a> Job<'a> {
         lane.counters.file_total.store(f.size, Ordering::Relaxed);
         lane.busy.store(true, Ordering::Relaxed);
         self.sh.last_lane.store(index, Ordering::Relaxed);
-        match self.copy_one(f, lane) {
+        match self.copy_one(f, lane, self.method(self.file_top[i])) {
             Outcome::Copied => {
                 lock(&self.totals).files_copied += 1;
                 self.sh.files_done.fetch_add(1, Ordering::Relaxed);
@@ -678,7 +716,7 @@ impl<'a> Job<'a> {
         lane.busy.store(false, Ordering::Relaxed);
     }
 
-    fn copy_one(&self, f: &PlanFile, lane: &Lane) -> Outcome {
+    fn copy_one(&self, f: &PlanFile, lane: &Lane, mut method: Method) -> Outcome {
         // A target that appears between our look and the copy sends us back to decide
         // again; a few rounds at most, then it is reported as an error.
         let mut exists_rounds = 0;
@@ -686,7 +724,9 @@ impl<'a> Job<'a> {
             if self.ctl().is_cancelled() {
                 return Outcome::Stopped;
             }
+            let rename = method == Method::Rename;
             let res = match self.resolve(f) {
+                Action::Copy(dst) if rename => self.rename_to(f, &dst, lane),
                 Action::Copy(dst) => copy_file(
                     &f.source,
                     &dst,
@@ -696,20 +736,32 @@ impl<'a> Job<'a> {
                     &lane.counters,
                 )
                 .map_err(|hr| copy_fail(f, &dst, hr)),
+                Action::Overwrite(old_attrs) if rename => self.rename_over(f, old_attrs, lane),
                 Action::Overwrite(old_attrs) => self.overwrite(f, old_attrs, lane),
                 Action::Skip => {
                     lock(&self.totals).skipped.push(f.source.clone());
                     return Outcome::NotCopied;
                 }
+                Action::Refuse(hr) => {
+                    lock(&self.totals).failed.push((f.source.clone(), hr));
+                    return Outcome::NotCopied;
+                }
                 Action::Stop => return Outcome::Stopped,
             };
             let fail = match res {
+                // The copy is complete: only now may the source go.
+                Ok(()) if method == Method::CopyThenDelete => return self.delete_source(f),
                 Ok(()) => return Outcome::Copied,
                 Err(fail) => fail,
             };
             // `file::E_ABORTED` without a cancel is unexpected: reported like any other error.
             if self.ctl().is_cancelled() {
                 return Outcome::Stopped;
+            }
+            if rename && fail.hr == E_NOT_SAME_DEVICE {
+                // Another volume after all (a mount point below the target, say).
+                method = Method::CopyThenDelete;
+                continue;
             }
             if (fail.hr == E_FILE_EXISTS || fail.hr == E_ALREADY_EXISTS) && exists_rounds < 3 {
                 exists_rounds += 1;
@@ -736,6 +788,9 @@ impl<'a> Job<'a> {
         let Some(dst) = stat(&f.target) else {
             return Action::Copy(f.target.clone());
         };
+        if self.spec.kind == Kind::Move && same_file(&f.source, &f.target) {
+            return Action::Refuse(E_SAME_FILE);
+        }
         let mut decision = decide(*lock(&self.mode), f.mtime, dst.mtime);
         if decision == Decision::AskUser {
             let _question = lock(&self.question);
@@ -1799,16 +1854,379 @@ mod tests {
         assert_eq!(out.summary.windows_copy, vec![t.w("src\\C")]);
     }
 
+    fn move_spec(sources: Vec<WPath>, into: WPath, mode: OverwriteMode, mask: &str) -> JobSpec {
+        JobSpec {
+            kind: Kind::Move,
+            sources,
+            target: Target::Into(into),
+            mask: MaskSet::parse(mask),
+            mode,
+        }
+    }
+
+    /// A folder on another fixed drive than %TEMP%, removed on drop.
+    struct OtherDrive(PathBuf);
+    impl OtherDrive {
+        fn new(tag: &str) -> Option<OtherDrive> {
+            use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+            const DRIVE_FIXED: u32 = 3;
+            let temp = std::env::temp_dir();
+            let temp_drive = temp.to_string_lossy().chars().next()?.to_ascii_uppercase();
+            for letter in 'C'..='Z' {
+                if letter == temp_drive {
+                    continue;
+                }
+                let root: Vec<u16> = format!("{letter}:\\").encode_utf16().chain([0]).collect();
+                // SAFETY: `root` is a NUL-terminated UTF-16 string that outlives the call.
+                if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } != DRIVE_FIXED {
+                    continue;
+                }
+                let dir = PathBuf::from(format!("{letter}:\\sc-test-{}-{tag}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                if std::fs::create_dir_all(&dir).is_err() {
+                    continue;
+                }
+                if same_volume(&wp(&temp), &wp(&dir)) {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    continue;
+                }
+                return Some(OtherDrive(dir));
+            }
+            None
+        }
+        fn path(&self, rel: &str) -> PathBuf {
+            self.0.join(rel)
+        }
+    }
+    impl Drop for OtherDrive {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Every file below `dir` with its contents, keyed by the path relative to `dir`.
+    fn tree_files(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let e = e.unwrap();
+                if e.file_type().unwrap().is_dir() {
+                    walk(root, &e.path(), out);
+                } else {
+                    let rel = e
+                        .path()
+                        .strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into();
+                    out.push((rel, std::fs::read(e.path()).unwrap()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if dir.exists() {
+            walk(dir, dir, &mut out);
+        }
+        out.sort();
+        out
+    }
+
     #[test]
-    fn move_is_not_implemented_yet() {
-        let t = Tmp::new("move");
-        t.file("src\\a.txt", b"a");
-        let mut s = spec(vec![t.w("src\\a.txt")], t.w("dst"), OverwriteMode::Ask);
-        s.kind = Kind::Move;
+    fn same_volume_check_for_move() {
+        let t = Tmp::new("samevol");
+        t.dir("a\\b");
+        assert!(same_volume(&t.w("a"), &t.w("a\\b")));
+        assert!(same_volume(&wp(&std::env::temp_dir()), &t.w("a\\b")));
+        if let Some(other) = OtherDrive::new("samevol") {
+            assert!(!same_volume(&t.w("a"), &wp(&other.0)));
+        }
+    }
 
-        let out = run(s, no_questions);
+    #[test]
+    fn same_volume_move_is_rename() {
+        let t = Tmp::new("mvrename");
+        for i in 0..999 {
+            t.file(&format!("src\\big\\f{i:04}.txt"), b"data");
+        }
+        t.file("src\\big\\sub\\deep.txt", b"deep");
+        t.dir("dst");
+        let id = file_id(&t.w("src\\big\\sub\\deep.txt")).unwrap();
 
-        assert_eq!(out.summary.state, JobState::Failed);
-        assert!(t.path("src\\a.txt").exists());
+        let started = Instant::now();
+        let (h, rx) = launch(move_spec(
+            vec![t.w("src\\big")],
+            t.w("dst"),
+            OverwriteMode::Ask,
+            "*.*",
+        ));
+        let out = drive(&h, &rx, no_questions);
+        let took = started.elapsed();
+
+        assert_eq!(out.summary.state, JobState::Done);
+        assert_eq!(out.summary.files_copied, 1000);
+        assert!(took < Duration::from_millis(200), "took {took:?}");
+        assert!(!t.path("src\\big").exists());
+        let names = all_names(&t.path("dst\\big"));
+        assert_eq!(names.len(), 1001, "1000 files and one folder");
+        assert_eq!(
+            std::fs::read(t.path("dst\\big\\sub\\deep.txt")).unwrap(),
+            b"deep"
+        );
+        assert_eq!(
+            file_id(&t.w("dst\\big\\sub\\deep.txt")),
+            Some(id),
+            "renamed, not copied"
+        );
+        let p = h.progress();
+        assert_eq!((p.files_done, p.files_total), (1000, 1000));
+        assert_eq!((p.bytes_done, p.bytes_total), (999 * 4 + 4, 999 * 4 + 4));
+    }
+
+    #[test]
+    fn same_volume_move_conflict_inside_falls_back() {
+        let t = Tmp::new("mvmerge");
+        t.file("src\\a\\x.txt", b"new x");
+        t.file("src\\a\\y.txt", b"y");
+        t.file("src\\a\\sub\\z.txt", b"z");
+        t.dir("src\\a\\empty");
+        t.file("src\\b\\q.txt", b"q");
+        t.file("dst\\a\\x.txt", b"old x");
+
+        let out = run(
+            move_spec(
+                vec![t.w("src\\a"), t.w("src\\b")],
+                t.w("dst"),
+                OverwriteMode::Ask,
+                "*.*",
+            ),
+            |h, ev| {
+                if let JobEvent::Conflict(_) = ev {
+                    h.answer_conflict(ConflictAnswer::Skip);
+                }
+            },
+        );
+
+        assert_eq!(out.conflicts.len(), 1, "{:?}", out.conflicts);
+        assert_eq!(out.conflicts[0].source, t.w("src\\a\\x.txt"));
+        assert_eq!(out.summary.state, JobState::Done);
+        assert_eq!(out.summary.skipped, vec![t.w("src\\a\\x.txt")]);
+        assert_eq!(out.summary.files_copied, 3);
+        assert_eq!(std::fs::read(t.path("dst\\a\\x.txt")).unwrap(), b"old x");
+        assert_eq!(std::fs::read(t.path("dst\\a\\y.txt")).unwrap(), b"y");
+        assert_eq!(std::fs::read(t.path("dst\\a\\sub\\z.txt")).unwrap(), b"z");
+        assert!(t.path("dst\\a\\empty").is_dir());
+        assert_eq!(std::fs::read(t.path("dst\\b\\q.txt")).unwrap(), b"q");
+        // The skipped file stays, so its folder does; emptied folders are removed.
+        assert_eq!(std::fs::read(t.path("src\\a\\x.txt")).unwrap(), b"new x");
+        assert!(!t.path("src\\a\\y.txt").exists());
+        assert!(!t.path("src\\a\\sub").exists());
+        assert!(!t.path("src\\a\\empty").exists());
+        assert!(!t.path("src\\b").exists());
+    }
+
+    #[test]
+    fn same_volume_move_with_mask_moves_matching_files_only() {
+        let t = Tmp::new("mvmask");
+        t.file("src\\d\\a.txt", b"a");
+        t.file("src\\d\\b.bin", b"b");
+        t.file("src\\d\\s\\c.txt", b"c");
+        t.file("src\\d\\t\\only.bin", b"o");
+        t.file("src\\top.txt", b"top");
+        t.file("src\\top.bin", b"topbin");
+        let id = file_id(&t.w("src\\d\\s\\c.txt")).unwrap();
+
+        let out = run(
+            move_spec(
+                vec![t.w("src\\d"), t.w("src\\top.txt"), t.w("src\\top.bin")],
+                t.w("dst"),
+                OverwriteMode::Ask,
+                "*.txt",
+            ),
+            no_questions,
+        );
+
+        assert_eq!(out.summary.state, JobState::Done);
+        assert_eq!(out.summary.files_copied, 3);
+        assert_eq!(std::fs::read(t.path("dst\\d\\a.txt")).unwrap(), b"a");
+        assert_eq!(std::fs::read(t.path("dst\\d\\s\\c.txt")).unwrap(), b"c");
+        // Same volume, file by file: each file is renamed, not copied.
+        assert_eq!(file_id(&t.w("dst\\d\\s\\c.txt")), Some(id));
+        assert_eq!(std::fs::read(t.path("dst\\top.txt")).unwrap(), b"top");
+        assert!(!t.path("dst\\d\\b.bin").exists());
+        assert!(!t.path("dst\\d\\t").exists());
+        assert!(!t.path("dst\\top.bin").exists());
+        assert_eq!(std::fs::read(t.path("src\\d\\b.bin")).unwrap(), b"b");
+        assert_eq!(std::fs::read(t.path("src\\d\\t\\only.bin")).unwrap(), b"o");
+        assert_eq!(std::fs::read(t.path("src\\top.bin")).unwrap(), b"topbin");
+        assert!(!t.path("src\\d\\a.txt").exists());
+        assert!(!t.path("src\\d\\s").exists());
+        assert!(!t.path("src\\top.txt").exists());
+    }
+
+    #[test]
+    fn same_volume_move_overwrite_and_kind_mismatch() {
+        let t = Tmp::new("mvover");
+        t.file("src\\f.txt", b"new");
+        let ro = t.file("dst\\f.txt", b"old");
+        set_attrs(&ro, READONLY | HIDDEN);
+        t.file("src\\g.txt", b"file g");
+        t.file("dst\\g.txt\\inner.txt", b"keep g");
+        t.file("src\\h\\in.txt", b"folder h");
+        t.file("dst\\h", b"file h");
+
+        let out = run(
+            move_spec(
+                vec![t.w("src\\f.txt"), t.w("src\\g.txt"), t.w("src\\h")],
+                t.w("dst"),
+                OverwriteMode::OverwriteAll,
+                "*.*",
+            ),
+            |h, ev| {
+                if let JobEvent::Error(_) = ev {
+                    h.answer_error(ErrorAnswer::Skip);
+                }
+            },
+        );
+
+        assert_eq!(out.summary.state, JobState::Done);
+        assert_eq!(out.summary.files_copied, 1);
+        assert_eq!(std::fs::read(&ro).unwrap(), b"new");
+        assert!(!t.path("src\\f.txt").exists());
+        // A file never replaces a folder, nor a folder a file: both stay where they were.
+        assert_eq!(out.errors.len(), 2, "{:?}", out.errors);
+        assert_eq!(std::fs::read(t.path("src\\g.txt")).unwrap(), b"file g");
+        assert_eq!(
+            std::fs::read(t.path("dst\\g.txt\\inner.txt")).unwrap(),
+            b"keep g"
+        );
+        assert_eq!(
+            std::fs::read(t.path("src\\h\\in.txt")).unwrap(),
+            b"folder h"
+        );
+        assert_eq!(std::fs::read(t.path("dst\\h")).unwrap(), b"file h");
+    }
+
+    #[test]
+    fn cross_volume_move_deletes_after_copy() {
+        let Some(other) = OtherDrive::new("xmove") else {
+            eprintln!("skipped: no second fixed drive with a writable folder");
+            return;
+        };
+        let t = Tmp::new("xmove");
+        for i in 0..20 {
+            t.file(&format!("src\\m\\f{i}.txt"), format!("file {i}").as_bytes());
+        }
+        t.data_file("src\\m\\sub\\big.bin", 3 << 20);
+        let ro = t.file("src\\m\\ro.txt", b"read-only");
+        set_attrs(&ro, READONLY);
+        t.dir("src\\m\\empty");
+        let before = tree_files(&t.path("src\\m"));
+
+        let (h, rx) = launch(move_spec(
+            vec![t.w("src\\m")],
+            wp(&other.0),
+            OverwriteMode::Ask,
+            "*.*",
+        ));
+        let out = drive(&h, &rx, no_questions);
+
+        assert_eq!(out.summary.state, JobState::Done);
+        assert_eq!(out.summary.files_copied, 22);
+        assert!(out.summary.skipped.is_empty() && out.summary.failed.is_empty());
+        assert!(!t.path("src\\m").exists(), "source left behind");
+        assert_eq!(tree_files(&other.path("m")), before);
+        assert!(other.path("m\\empty").is_dir());
+        assert_ne!(attrs(&other.path("m\\ro.txt")) & READONLY, 0);
+        let p = h.progress();
+        assert_eq!((p.files_done, p.bytes_done), (p.files_total, p.bytes_total));
+    }
+
+    #[test]
+    fn cancelled_move_keeps_unmoved_sources() {
+        let t = Tmp::new("mvcancel");
+        t.file("src\\d\\c.txt", b"new");
+        for i in 0..40 {
+            t.file(&format!("src\\d\\f{i:02}.txt"), format!("d {i}").as_bytes());
+        }
+        for i in 0..200 {
+            t.file(&format!("src\\e\\g{i:03}.txt"), format!("e {i}").as_bytes());
+        }
+        t.file("dst\\d\\c.txt", b"old");
+        // An existing folder sends `e` through file by file too.
+        t.dir("dst\\e");
+        let before: Vec<(String, Vec<u8>)> = tree_files(&t.path("src"));
+
+        // The conflict holds one lane; cancelling stops the others wherever they are.
+        let out = run(
+            move_spec(
+                vec![t.w("src\\d"), t.w("src\\e")],
+                t.w("dst"),
+                OverwriteMode::Ask,
+                "*.*",
+            ),
+            |h, ev| {
+                if let JobEvent::Conflict(_) = ev {
+                    h.cancel();
+                }
+            },
+        );
+
+        assert_eq!(out.summary.state, JobState::Cancelled);
+        assert_eq!(out.conflicts.len(), 1);
+        assert_eq!(std::fs::read(t.path("src\\d\\c.txt")).unwrap(), b"new");
+        assert_eq!(std::fs::read(t.path("dst\\d\\c.txt")).unwrap(), b"old");
+        // Every file is in exactly one place, whole.
+        for (rel, data) in &before {
+            let (s, d) = (
+                t.path(&format!("src\\{rel}")),
+                t.path(&format!("dst\\{rel}")),
+            );
+            if rel == "d\\c.txt" {
+                continue;
+            }
+            assert!(s.exists() != d.exists(), "{rel}: in both or in neither");
+            let got = std::fs::read(if s.exists() { &s } else { &d }).unwrap();
+            assert_eq!(&got, data, "{rel}");
+        }
+    }
+
+    #[test]
+    fn cross_volume_cancelled_move_keeps_sources() {
+        let Some(other) = OtherDrive::new("xcancel") else {
+            eprintln!("skipped: no second fixed drive with a writable folder");
+            return;
+        };
+        let t = Tmp::new("xcancel");
+        t.data_file("src\\m\\big.bin", 80 << 20);
+        for i in 0..10 {
+            t.file(
+                &format!("src\\m\\s{i}.txt"),
+                format!("small {i}").as_bytes(),
+            );
+        }
+        let before = tree_files(&t.path("src\\m"));
+        let (h, rx) = launch(move_spec(
+            vec![t.w("src\\m")],
+            wp(&other.0),
+            OverwriteMode::Ask,
+            "*.*",
+        ));
+        let _guard = CancelOnDrop(h.clone());
+        h.pause();
+        wait_until("Paused", || h.progress().state == JobState::Paused);
+        h.cancel();
+        let out = drive(&h, &rx, no_questions);
+
+        assert_eq!(out.summary.state, JobState::Cancelled);
+        for (rel, data) in &before {
+            let (s, d) = (
+                t.path(&format!("src\\m\\{rel}")),
+                other.path(&format!("m\\{rel}")),
+            );
+            assert!(s.exists() != d.exists(), "{rel}: in both or in neither");
+            let got = std::fs::read(if s.exists() { &s } else { &d }).unwrap();
+            assert_eq!(&got, data, "{rel}");
+        }
+        assert!(t.path("src\\m\\big.bin").exists());
+        assert_no_tmp(&other.0);
     }
 }
