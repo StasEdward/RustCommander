@@ -125,6 +125,18 @@ fn attr_rank(e: &Entry) -> u32 {
 
 /// Compares two entries for display order.
 pub fn compare(a: &Entry, b: &Entry, spec: SortSpec) -> Ordering {
+    compare_with(a, b, spec, &|_| None)
+}
+
+/// `compare` with the computed sizes of folders (Alt+Shift+Enter): by Size, folders with
+/// a size are ordered by it and follow the direction; folders without one come after
+/// them, by name ascending, in both directions.
+pub fn compare_with(
+    a: &Entry,
+    b: &Entry,
+    spec: SortSpec,
+    dir_size: &dyn Fn(&Entry) -> Option<u64>,
+) -> Ordering {
     // Directories first regardless of direction.
     match (a.is_dir(), b.is_dir()) {
         (true, false) => return Ordering::Less,
@@ -132,17 +144,25 @@ pub fn compare(a: &Entry, b: &Entry, spec: SortSpec) -> Ordering {
         _ => {}
     }
     let by_name = || cmp_ignore_case(&a.name, &b.name);
+    if spec.key == SortKey::Size && a.is_dir() {
+        return match (dir_size(a), dir_size(b)) {
+            (Some(x), Some(y)) => {
+                let o = x.cmp(&y).then_with(by_name);
+                if spec.descending { o.reverse() } else { o }
+            }
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => by_name(),
+        };
+    }
     let primary = match spec.key {
         SortKey::Name => by_name(),
         SortKey::Ext => cmp_ignore_case(a.ext(), b.ext()).then_with(by_name),
-        // Directories have no size yet: keep them by name.
-        SortKey::Size if a.is_dir() => by_name(),
         SortKey::Size => a.size.cmp(&b.size).then_with(by_name),
         SortKey::Date => a.mtime.cmp(&b.mtime).then_with(by_name),
         SortKey::Attr => attr_rank(a).cmp(&attr_rank(b)).then_with(by_name),
     };
-    // Directories sorted by size stay ascending by name; everything else follows the direction.
-    if spec.descending && !(spec.key == SortKey::Size && a.is_dir()) {
+    if spec.descending {
         primary.reverse()
     } else {
         primary
@@ -183,6 +203,44 @@ mod tests {
             descending: true,
         };
         assert_eq!(names(v, desc), ["zdir", "Adir", "b.txt", "A.txt"]);
+    }
+
+    #[test]
+    fn folders_by_computed_size() {
+        let v = vec![
+            e("a.txt", 5, 0, false),
+            e("big", 0, 0, true),
+            e("small", 0, 0, true),
+            e("unknown2", 0, 0, true),
+            e("unknown1", 0, 0, true),
+            e("mid", 0, 0, true),
+        ];
+        let size = |x: &Entry| match String::from_utf16_lossy(&x.name).as_str() {
+            "big" => Some(900),
+            "small" => Some(10),
+            "mid" => Some(100),
+            _ => None,
+        };
+        let sorted = |spec: SortSpec| {
+            let mut v = v.clone();
+            v.sort_by(|a, b| compare_with(a, b, spec, &size));
+            v.iter()
+                .map(|x| String::from_utf16_lossy(&x.name))
+                .collect::<Vec<_>>()
+        };
+        let mut spec = SortSpec {
+            key: SortKey::Size,
+            descending: true,
+        };
+        assert_eq!(
+            sorted(spec),
+            ["big", "mid", "small", "unknown1", "unknown2", "a.txt"]
+        );
+        spec.descending = false;
+        assert_eq!(
+            sorted(spec),
+            ["small", "mid", "big", "unknown1", "unknown2", "a.txt"]
+        );
     }
 
     #[test]
