@@ -83,8 +83,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SetFocus, TME_LEAVE, TRACKMOUSEEVENT, ToUnicode, TrackMouseEvent, VIRTUAL_KEY, VK_ADD, VK_APPS,
     VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6,
     VK_F7, VK_F8, VK_F10, VK_F11, VK_F12, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_MENU,
-    VK_MULTIPLY, VK_OEM_5, VK_OEM_COMMA, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU,
-    VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
+    VK_MULTIPLY, VK_NEXT, VK_OEM_5, VK_OEM_COMMA, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT,
+    VK_RMENU, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     DLLVERSIONINFO, DefSubclassProc, RemoveWindowSubclass, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC,
@@ -170,10 +170,22 @@ struct NavOpts {
 /// an error leaves the user where they were).
 struct Pending {
     path: WPath,
+    /// Set when `path` points into an archive.
+    archive: Option<ArchiveLoc>,
     opts: NavOpts,
     /// Entries collected so far (quiet refresh only).
     entries: Vec<Entry>,
 }
+
+/// A place inside an archive: the archive file and the path inside it ("" = its root).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ArchiveLoc {
+    archive: WPath,
+    inner: Vec<u16>,
+}
+
+/// HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND): a folder the archive does not have.
+const E_PATH_NOT_FOUND: i32 = 0x8007_0003_u32 as i32;
 
 #[derive(Default, Clone, Copy)]
 struct PanelRects {
@@ -222,6 +234,8 @@ struct TabState {
     dir_sizes: HashMap<Box<[u16]>, u64>,
     /// Folder sizes are being calculated.
     sizing: bool,
+    /// The tab shows the inside of an archive (read-only; no watcher).
+    archive: Option<ArchiveLoc>,
 }
 
 impl TabState {
@@ -250,6 +264,7 @@ impl TabState {
             filter_mode: false,
             dir_sizes: HashMap::new(),
             sizing: false,
+            archive: None,
         }
     }
 
@@ -411,6 +426,9 @@ struct MainWindow {
     /// Last frame of the window while neither minimized nor maximized (screen pixels):
     /// saved at exit so the next start opens at the same place.
     normal_rect: Cell<Option<RECT>>,
+    /// Archives entered so far (by extension or Ctrl+PgDn, or restored): paths below them
+    /// are archive locations without asking the disk.
+    known_archives: RefCell<Vec<WPath>>,
     /// Right button held on a list (TC-style: short press marks, drag marks a range,
     /// long press opens the context menu).
     right_press: Cell<Option<RightPress>>,
@@ -536,6 +554,7 @@ pub fn run() -> Result<()> {
         pending_surrogate: Cell::new(None),
         swallow_char: Cell::new(None),
         normal_rect: Cell::new(None),
+        known_archives: RefCell::new(Vec::new()),
         right_press: Cell::new(None),
         slow_click: Cell::new(None),
         inline_rename: RefCell::new(None),
@@ -1837,6 +1856,7 @@ impl MainWindow {
     /// Starts listing `path` in panel `idx`. The current listing stays visible until the
     /// first result arrives (or, for a quiet refresh, until the listing is complete).
     fn navigate(&self, idx: usize, path: WPath, opts: NavOpts) {
+        let archive = self.archive_location(&path);
         let request = {
             let hide = !self.settings.borrow().show_hidden;
             if let Some(letter) = drive_letter(&path) {
@@ -1851,6 +1871,7 @@ impl MainWindow {
             st.current.store(st.generation, Ordering::Release);
             st.pending = Some(Pending {
                 path: path.clone(),
+                archive: archive.clone(),
                 opts,
                 entries: Vec::new(),
             });
@@ -1866,10 +1887,51 @@ impl MainWindow {
             }
         };
         let hwnd_raw = self.hwnd().0 as isize;
-        spawn_listing(request, self.tx.clone(), move || {
-            post(hwnd_raw, WM_APP_LISTING, 0, 0);
-        });
+        match archive {
+            Some(loc) => spawn_archive_listing(request, loc, self.tx.clone(), hwnd_raw),
+            None => spawn_listing(request, self.tx.clone(), move || {
+                post(hwnd_raw, WM_APP_LISTING, 0, 0);
+            }),
+        }
         self.invalidate_chrome(idx);
+    }
+
+    /// The archive location `path` points into, if any. Archives found by extension are
+    /// remembered, so later paths below them need no disk access.
+    fn archive_location(&self, path: &WPath) -> Option<ArchiveLoc> {
+        let known = self.known_archives.borrow().clone();
+        let is_file = |p: &WPath| {
+            let w = p.to_extended();
+            let os = String::from_utf16_lossy(&w[..w.len().saturating_sub(1)]);
+            std::fs::metadata(os).is_ok_and(|m| m.is_file())
+        };
+        let (archive, inner) = sc_core::archive::split_location(path, &known, &is_file)?;
+        self.remember_archive(&archive);
+        Some(ArchiveLoc { archive, inner })
+    }
+
+    fn remember_archive(&self, archive: &WPath) {
+        const MAX_KNOWN: usize = 64;
+        let mut known = self.known_archives.borrow_mut();
+        if !known.contains(archive) {
+            known.push(archive.clone());
+            if known.len() > MAX_KNOWN {
+                known.remove(0);
+            }
+        }
+    }
+
+    /// Ctrl+PgDn: open the file under the cursor as an archive whatever its extension
+    /// (the listing reports "not an archive" when its content is not one).
+    fn enter_archive_by_content(&self, idx: usize) {
+        let Some((path, is_dir, _)) = self.cursor_entry(idx) else {
+            return;
+        };
+        if is_dir || self.panels[idx].st().archive.is_some() {
+            return;
+        }
+        self.remember_archive(&path);
+        self.go(idx, path);
     }
 
     fn go(&self, idx: usize, path: WPath) {
@@ -1940,7 +2002,10 @@ impl MainWindow {
                 }
             }
             ListEvent::Failed { hresult, .. } => {
-                let message = windows::core::Error::from_hresult(HRESULT(hresult)).message();
+                let message = sc_core::archive::error_text(hresult).map_or_else(
+                    || windows::core::Error::from_hresult(HRESULT(hresult)).message(),
+                    str::to_string,
+                );
                 let next = {
                     let mut st = panel.st_mut();
                     st.loading = false;
@@ -2021,10 +2086,15 @@ impl MainWindow {
         let old_cursor = listview::cursor(panel.list());
         let (count, rewatch) = {
             let mut st = panel.st_mut();
-            let rewatch = st
-                .watcher
-                .as_ref()
-                .is_none_or(|w| *w.path() != pending.path);
+            let rewatch = pending.archive.is_none()
+                && st
+                    .watcher
+                    .as_ref()
+                    .is_none_or(|w| *w.path() != pending.path);
+            if pending.archive.is_some() {
+                st.watcher = None;
+            }
+            st.archive = pending.archive.clone();
             if !quiet {
                 st.feed = None;
                 st.filter_mode = false;
@@ -2082,7 +2152,7 @@ impl MainWindow {
         self.next_watch_id.set(id);
         let path = {
             let mut st = self.panels[idx].st_mut();
-            if st.feed.is_some() {
+            if st.feed.is_some() || st.archive.is_some() {
                 st.watcher = None;
                 return;
             }
@@ -2165,6 +2235,12 @@ impl MainWindow {
             match st.model.row(row) {
                 Some(Row::Parent) => Action::Up,
                 Some(Row::Entry(_, e)) if e.is_dir() => Action::Enter(base.join(&e.name)),
+                Some(Row::Entry(_, e))
+                    if st.archive.is_none()
+                        && sc_core::archive::detect_by_name(&e.name).is_some() =>
+                {
+                    Action::Enter(base.join(&e.name))
+                }
                 Some(Row::Entry(_, e)) => Action::Open(base.join(&e.name), base.clone()),
                 None => return,
             }
@@ -2510,6 +2586,7 @@ impl MainWindow {
             VK_RETURN if !alt => self.open_cursor(idx),
             VK_BACK if !alt => self.go_up(idx),
             VK_PRIOR if ctrl => self.go_up(idx),
+            VK_NEXT if ctrl && !shift && !alt => self.enter_archive_by_content(idx),
             VK_OEM_5 if ctrl => self.go_root(idx),
             VK_F1 if alt => self.drive_menu(0),
             VK_F2 if alt => self.drive_menu(1),
@@ -3111,6 +3188,9 @@ impl MainWindow {
                 let Some(path) = WPath::parse(&t.path) else {
                     continue;
                 };
+                if let Some(archive) = t.archive.as_ref().and_then(|(a, _)| WPath::parse(a)) {
+                    self.remember_archive(&archive);
+                }
                 let mut tab = TabState::new();
                 tab.model = PanelModel::new(t.sort);
                 let focus = (!t.cursor.is_empty()).then(|| t.cursor.encode_utf16().collect());
@@ -3166,6 +3246,12 @@ impl MainWindow {
                         opts.and_then(|o| o.focus.clone()),
                     )
                 };
+                // Inside an archive (shown, or a restored tab not loaded yet): store it
+                // explicitly so Ctrl+PgDn archives with any extension come back too.
+                let known = self.known_archives.borrow();
+                let archive = WPath::parse(&path)
+                    .and_then(|p| sc_core::archive::split_location(&p, &known, &|_| false))
+                    .map(|(a, inner)| (a.to_string(), String::from_utf16_lossy(&inner)));
                 Some(TabSession {
                     path,
                     sort: t.model.sort(),
@@ -3173,6 +3259,7 @@ impl MainWindow {
                     cursor: name
                         .map(|n| String::from_utf16_lossy(&n))
                         .unwrap_or_default(),
+                    archive,
                 })
             })
             .collect();
@@ -5112,6 +5199,61 @@ fn footer_text(st: &TabState, theme: &Theme) -> (String, COLORREF) {
 }
 
 /// PostMessageW from any thread with a window handle carried as isize.
+/// Lists a folder inside an archive on a worker thread: the archive's index (cached) gives
+/// the entries, sent as one batch like a directory listing. Stale results are dropped by
+/// the generation check, like any listing.
+fn spawn_archive_listing(
+    req: ListRequest,
+    loc: ArchiveLoc,
+    tx: std::sync::mpsc::Sender<ListEvent>,
+    hwnd_raw: isize,
+) {
+    let ListRequest {
+        tag,
+        generation,
+        current,
+        ..
+    } = req;
+    let spawned = std::thread::Builder::new()
+        .name("sc-archive-list".into())
+        .spawn(move || {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let events = match sc_core::archive::index_for(&loc.archive, &cancel) {
+                Ok(index) => match index.list(&loc.inner) {
+                    Some(list) => vec![
+                        ListEvent::Batch {
+                            tag,
+                            generation,
+                            entries: list.iter().map(|e| e.entry.clone()).collect(),
+                        },
+                        ListEvent::Done { tag, generation },
+                    ],
+                    None => vec![ListEvent::Failed {
+                        tag,
+                        generation,
+                        hresult: E_PATH_NOT_FOUND,
+                    }],
+                },
+                Err(hresult) => vec![ListEvent::Failed {
+                    tag,
+                    generation,
+                    hresult,
+                }],
+            };
+            if current.load(Ordering::Acquire) != generation {
+                return;
+            }
+            for ev in events {
+                if tx.send(ev).is_ok() {
+                    post(hwnd_raw, WM_APP_LISTING, 0, 0);
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("failed to spawn archive listing thread: {e}");
+    }
+}
+
 fn post(hwnd_raw: isize, msg: u32, wparam: usize, lparam: isize) {
     // SAFETY: PostMessageW is thread-safe; a stale HWND after shutdown just fails.
     unsafe {

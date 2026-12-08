@@ -103,6 +103,52 @@ pub fn detect_by_content(path: &WPath) -> Option<Format> {
     None
 }
 
+/// Splits a panel path into (archive file, path inside it) when it points into an archive:
+/// a `known` archive (entered with Ctrl+PgDn, or restored) is a prefix, or a component has
+/// an archive extension and `is_file` confirms it is a file. A path with no such component
+/// never calls `is_file`.
+pub fn split_location(
+    path: &WPath,
+    known: &[WPath],
+    is_file: &dyn Fn(&WPath) -> bool,
+) -> Option<(WPath, Vec<u16>)> {
+    const SEP: u16 = b'\\' as u16;
+    let wide = path.as_wide();
+    let upper = |s: &[u16]| String::from_utf16_lossy(s).to_uppercase();
+    for k in known {
+        let kw = k.as_wide();
+        if wide.len() >= kw.len() && upper(&wide[..kw.len()]) == upper(kw) {
+            if wide.len() == kw.len() {
+                return Some((k.clone(), Vec::new()));
+            }
+            if wide[kw.len()] == SEP {
+                return Some((k.clone(), wide[kw.len() + 1..].to_vec()));
+            }
+        }
+    }
+    let mut start = 0;
+    for (i, &c) in wide
+        .iter()
+        .enumerate()
+        .chain(std::iter::once((wide.len(), &SEP)))
+    {
+        if c != SEP {
+            continue;
+        }
+        let component = &wide[start..i];
+        start = i + 1;
+        if detect_by_name(component).is_none() {
+            continue;
+        }
+        let candidate = WPath::parse_wide(&wide[..i])?;
+        if is_file(&candidate) {
+            let inner = wide.get(i + 1..).unwrap_or_default().to_vec();
+            return Some((candidate, inner));
+        }
+    }
+    None
+}
+
 /// Opens a file for reading through the `\\?\` form, so long paths work.
 pub(crate) fn open_read(path: &WPath) -> std::io::Result<std::fs::File> {
     let wide = path.to_extended();
@@ -309,6 +355,39 @@ mod tests {
         assert_eq!(detect_by_content(&wpath(&txt)), None);
         assert_eq!(detect_by_content(&wpath(&temp("missing"))), None);
         let _ = std::fs::remove_dir_all(zp.parent().unwrap());
+    }
+
+    #[test]
+    fn split_location_cases() {
+        let p = |s: &str| WPath::parse(s).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let files = |q: &WPath| {
+            calls.set(calls.get() + 1);
+            q.to_string_lossy().eq_ignore_ascii_case("C:\\x\\a.zip")
+        };
+        // A plain folder path never touches the disk.
+        assert_eq!(split_location(&p("C:\\x\\sub"), &[], &files), None);
+        assert_eq!(calls.get(), 0);
+        // An archive by extension, confirmed as a file.
+        assert_eq!(
+            split_location(&p("C:\\x\\a.zip\\in\\deep"), &[], &files),
+            Some((p("C:\\x\\a.zip"), w("in\\deep")))
+        );
+        assert_eq!(
+            split_location(&p("C:\\x\\a.zip"), &[], &files),
+            Some((p("C:\\x\\a.zip"), w("")))
+        );
+        // A folder that only looks like an archive.
+        assert_eq!(split_location(&p("C:\\y\\b.zip\\z"), &[], &files), None);
+        // Known archives (Ctrl+PgDn on any file) match without the disk, case-insensitively.
+        calls.set(0);
+        let known = [p("C:\\d\\data.bin")];
+        assert_eq!(
+            split_location(&p("c:\\D\\DATA.BIN\\q"), &known, &files),
+            Some((p("C:\\d\\data.bin"), w("q")))
+        );
+        assert_eq!(calls.get(), 0);
+        assert_eq!(split_location(&p("C:\\d\\data.binx"), &known, &files), None);
     }
 
     #[test]

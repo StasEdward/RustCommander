@@ -43,6 +43,8 @@ pub struct TabSession {
     pub top: usize,
     /// Name of the entry under the cursor (empty: none).
     pub cursor: String,
+    /// Inside an archive: (archive file, path inside it). `path` is then the display path.
+    pub archive: Option<(String, String)>,
 }
 
 /// Tabs of one panel.
@@ -196,6 +198,13 @@ fn read_panel_session(ini: &Ini, sec: &str) -> PanelSession {
                     .get(sec, &format!("Tab{i}Cursor"))
                     .unwrap_or_default()
                     .to_string(),
+                archive: ini
+                    .get(sec, &format!("Tab{i}Archive"))
+                    .filter(|a| !a.is_empty())
+                    .map(|a| {
+                        let inner = ini.get(sec, &format!("Tab{i}Inner")).unwrap_or_default();
+                        (a.to_string(), inner.to_string())
+                    }),
             })
         })
         .collect();
@@ -317,6 +326,10 @@ fn write_panel_session(ini: &mut Ini, sec: &str, s: &PanelSession) {
         ini.set(sec, &format!("Tab{i}Sort"), &t.sort.to_setting());
         ini.set(sec, &format!("Tab{i}Top"), &t.top.to_string());
         ini.set(sec, &format!("Tab{i}Cursor"), &t.cursor);
+        if let Some((archive, inner)) = &t.archive {
+            ini.set(sec, &format!("Tab{i}Archive"), archive);
+            ini.set(sec, &format!("Tab{i}Inner"), inner);
+        }
     }
 }
 
@@ -540,6 +553,34 @@ mod tests {
     }
 
     #[test]
+    fn archive_tab_roundtrip() {
+        let s = Settings {
+            left_tabs: PanelSession {
+                tabs: vec![
+                    TabSession {
+                        path: "C:\\x\\a.zip\\sub".into(),
+                        archive: Some(("C:\\x\\a.zip".into(), "sub".into())),
+                        ..TabSession::default()
+                    },
+                    TabSession {
+                        path: "C:\\plain".into(),
+                        ..TabSession::default()
+                    },
+                ],
+                active: 0,
+            },
+            ..Settings::default()
+        };
+        let mut ini = Ini::new();
+        s.write_to(&mut ini);
+        let back = Settings::from_ini(&Ini::parse(&ini.to_string()));
+        assert_eq!(back.left_tabs, s.left_tabs);
+        // An INI from before archive tabs: no keys, no archive.
+        let old = Ini::parse("[LeftTabs]\nCount=1\nActive=0\nTab0=C:\\x\n");
+        assert_eq!(Settings::from_ini(&old).left_tabs.tabs[0].archive, None);
+    }
+
+    #[test]
     fn tab_sessions_roundtrip_and_shrink() {
         let mut s = Settings {
             left_tabs: PanelSession {
@@ -556,6 +597,7 @@ mod tests {
                         },
                         top: 42,
                         cursor: "report.pdf".into(),
+                        archive: None,
                     },
                 ],
                 active: 1,
