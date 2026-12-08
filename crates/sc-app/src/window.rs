@@ -2430,6 +2430,7 @@ impl MainWindow {
         enum Action {
             Up,
             Enter(WPath),
+            EnterArchive(WPath),
             Open(WPath, WPath),
             OpenArchived,
         }
@@ -2450,7 +2451,7 @@ impl MainWindow {
                     if st.archive.is_none()
                         && sc_core::archive::detect_by_name(&e.name).is_some() =>
                 {
-                    Action::Enter(base.join(&e.name))
+                    Action::EnterArchive(base.join(&e.name))
                 }
                 Some(Row::Entry(_, e)) => Action::Open(base.join(&e.name), base.clone()),
                 None => return,
@@ -2459,6 +2460,12 @@ impl MainWindow {
         match action {
             Action::Up => self.go_up(idx),
             Action::Enter(target) => self.go(idx, target),
+            Action::EnterArchive(archive) => {
+                // The row says it is a file: no need to ask the disk again (which can stall
+                // on a slow share) before listing it as an archive.
+                self.remember_archive(&archive);
+                self.go(idx, archive);
+            }
             Action::OpenArchived => self.open_from_archive(idx, OpenKind::Run),
             Action::Open(file, base) => {
                 // In a search feed the name is relative: use the file's own folder.
