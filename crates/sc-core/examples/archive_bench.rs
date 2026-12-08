@@ -98,8 +98,12 @@ fn make_tgz(p: &std::path::Path, files: usize, each: usize) {
         h.set_mode(0o644);
         h.set_mtime(1_700_000_000);
         h.set_cksum();
-        b.append_data(&mut h, format!("part_{:02}/blob_{i:04}.bin", i % 16), &data[..])
-            .expect("append");
+        b.append_data(
+            &mut h,
+            format!("part_{:02}/blob_{i:04}.bin", i % 16),
+            &data[..],
+        )
+        .expect("append");
     }
     b.into_inner()
         .expect("tar finish")

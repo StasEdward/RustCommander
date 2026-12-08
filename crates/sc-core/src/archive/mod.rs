@@ -31,6 +31,8 @@ pub const E_ENCRYPTED: i32 = 0xA000_0012_u32 as i32;
 pub const E_DAMAGED: i32 = 0xA000_0013_u32 as i32;
 /// Something would write into an archive (move out of it, copy into it, rename, delete).
 pub const E_READ_ONLY: i32 = 0xA000_0015_u32 as i32;
+/// The archive file changed on disk after it was read.
+pub const E_CHANGED: i32 = 0xA000_0016_u32 as i32;
 
 /// User-facing text for an archive error code; None for other codes.
 pub fn error_text(hr: i32) -> Option<&'static str> {
@@ -40,6 +42,7 @@ pub fn error_text(hr: i32) -> Option<&'static str> {
         E_ENCRYPTED => "Encrypted archives are not supported yet",
         E_DAMAGED => "The archive is damaged",
         E_READ_ONLY => "Archives are read-only",
+        E_CHANGED => "The archive changed on disk; open it again",
         extract::E_LINK_NOT_COPIED => "Symbolic link inside the archive, not copied",
         _ => return None,
     })
@@ -101,6 +104,14 @@ pub fn detect_by_content(path: &WPath) -> Option<Format> {
         return inner(Box::new(reader)).then_some(Format::TarXz);
     }
     None
+}
+
+/// (size, last write time) of the file at `path`.
+pub(crate) fn file_stamp(path: &WPath) -> Result<(u64, std::time::SystemTime), i32> {
+    let md = open_read(path)
+        .and_then(|f| f.metadata())
+        .map_err(|e| io_hr(&e))?;
+    Ok((md.len(), md.modified().map_err(|e| io_hr(&e))?))
 }
 
 /// An empty tar has no header, only zero blocks, so content alone cannot tell it from
@@ -413,7 +424,14 @@ mod tests {
 
     #[test]
     fn error_texts_exist() {
-        for hr in [E_NOT_ARCHIVE, E_UNSUPPORTED, E_ENCRYPTED, E_DAMAGED] {
+        for hr in [
+            E_NOT_ARCHIVE,
+            E_UNSUPPORTED,
+            E_ENCRYPTED,
+            E_DAMAGED,
+            E_READ_ONLY,
+            E_CHANGED,
+        ] {
             assert!(error_text(hr).is_some_and(|t| !t.is_empty()));
         }
         assert_eq!(error_text(0x8000_4005_u32 as i32), None);

@@ -21,10 +21,7 @@ pub fn index_for(path: &WPath, cancel: &AtomicBool) -> Result<Arc<ArchiveIndex>,
 
 /// (size, last write time) of a file: what must not change for a cached index to stay valid.
 fn stamp(path: &WPath) -> Result<(u64, std::time::SystemTime), i32> {
-    let md = super::open_read(path)
-        .and_then(|f| f.metadata())
-        .map_err(|e| super::io_hr(&e))?;
-    Ok((md.len(), md.modified().map_err(|e| super::io_hr(&e))?))
+    super::file_stamp(path)
 }
 
 /// (upper-cased path, (size, mtime) when indexed, the index).

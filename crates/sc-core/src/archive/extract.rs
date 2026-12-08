@@ -53,7 +53,15 @@ pub fn extract_entry(
     ctl: &Control,
     counters: &Counters,
 ) -> Result<(), i32> {
-    extract_entry_with(archive, index, inner, dst, ctl, counters, &ZipPool::default())
+    extract_entry_with(
+        archive,
+        index,
+        inner,
+        dst,
+        ctl,
+        counters,
+        &ZipPool::default(),
+    )
 }
 
 /// `extract_entry` reusing parsed zips from `zips` (one pool per archive).
@@ -68,6 +76,7 @@ pub fn extract_entry_with(
 ) -> Result<(), i32> {
     let entry = index.get(inner).ok_or(E_NOT_FOUND)?;
     check_extractable(entry)?;
+    check_unchanged(archive, index)?;
     match entry.locator {
         Locator::Zip(i) => {
             let mut za = match zips.take() {
@@ -122,6 +131,14 @@ pub fn extract_entry_with(
     }
 }
 
+/// `E_CHANGED` when the archive file is no longer the one `index` was built from.
+fn check_unchanged(archive: &WPath, index: &ArchiveIndex) -> Result<(), i32> {
+    match index.stamp {
+        Some(was) if super::file_stamp(archive)? != was => Err(super::E_CHANGED),
+        _ => Ok(()),
+    }
+}
+
 /// HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND): no such entry in the archive.
 const E_NOT_FOUND: i32 = 0x8007_0002_u32 as i32;
 
@@ -172,7 +189,11 @@ fn for_each_7z(
         let items: Vec<Option<usize>> = (0..a.files.len())
             .map(|i| wanted(&Locator::SevenZ(i)))
             .collect();
-        (items, a.stream_map.file_block_index.clone(), a.files.as_ptr() as usize)
+        (
+            items,
+            a.stream_map.file_block_index.clone(),
+            a.files.as_ptr() as usize,
+        )
     };
     let mut block_wanted = vec![false; block_of.iter().flatten().max().map_or(0, |m| m + 1)];
     for (i, item) in items.iter().enumerate() {
@@ -204,7 +225,11 @@ fn for_each_7z(
                     return Ok(EntryDecision::SkipBlock);
                 }
                 // A solid block: what comes before a wanted entry must be decoded.
-                return Ok(if drain(r, stop) { EntryDecision::Continue } else { EntryDecision::Stop });
+                return Ok(if drain(r, stop) {
+                    EntryDecision::Continue
+                } else {
+                    EntryDecision::Stop
+                });
             };
             remaining -= 1;
             match f(item, r) {
@@ -372,6 +397,7 @@ pub fn for_each_in_order(
     stop: &dyn Fn() -> bool,
     f: &mut dyn FnMut(usize, &mut dyn Read) -> Result<bool, i32>,
 ) -> Result<(), i32> {
+    check_unchanged(archive, index)?;
     match index.format {
         Format::SevenZ => for_each_7z(archive, wanted, stop, f),
         Format::Zip => {
@@ -866,6 +892,47 @@ mod tests {
         assert_eq!(r, Err(crate::copy::file::E_ABORTED));
         assert_eq!(seen() - before, 0, "nothing decoded after Cancel");
         assert!(!dst.exists());
+    }
+
+    #[test]
+    fn archive_replaced_after_indexing_is_refused() {
+        // The index's positions belong to the archive as it was read; a replaced file
+        // (a new build, or F5 of an inner a.zip over its own archive) must not be read
+        // with them.
+        let t = TempDir::new("x-changed");
+        let zp = t.file("t.zip");
+        make_zip(&zp);
+        let ix = index_of(&zp);
+        let gp = tgz_of(&t, 3);
+        let gix = index_of(&gp);
+        // Replace both files: other contents, another size.
+        {
+            let mut z = zip::ZipWriter::new(std::fs::File::create(&zp).unwrap());
+            z.start_file("d.txt", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(b"other contents").unwrap();
+            z.finish().unwrap();
+        }
+        std::fs::write(
+            &gp,
+            std::fs::read(tgz_of(&TempDir::new("x-changed2"), 5)).unwrap(),
+        )
+        .unwrap();
+        let dst = t.file("d.txt");
+        let r = extract_entry(
+            &wpath(&zp),
+            &ix,
+            &w("d.txt"),
+            &wpath(&dst),
+            &Control::default(),
+            &Counters::default(),
+        );
+        assert_eq!(r, Err(crate::archive::E_CHANGED));
+        assert!(!dst.exists());
+        let r = for_each_in_order(&wpath(&gp), &gix, &|_| Some(0), &|| false, &mut |_, _| {
+            panic!("must not read a replaced archive")
+        });
+        assert_eq!(r, Err(crate::archive::E_CHANGED));
     }
 
     #[test]

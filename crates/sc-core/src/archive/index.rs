@@ -73,6 +73,9 @@ pub struct ArchiveIndex {
     folders: HashMap<Vec<u16>, Vec<IndexEntry>>,
     /// Folder → upper-cased entry name → position in `folders`, for `get`.
     names: HashMap<Vec<u16>, HashMap<Vec<u16>, usize>>,
+    /// Size and modified time of the archive file when it was read (None for indexes not
+    /// built from a file): its locators are only valid for that file.
+    pub stamp: Option<(u64, std::time::SystemTime)>,
 }
 
 const SEP: u16 = b'\\' as u16;
@@ -163,7 +166,7 @@ impl ArchiveIndex {
 /// (`E_NOT_ARCHIVE`, `E_DAMAGED`, `E_ENCRYPTED`) or Win32 HRESULTs for I/O failures.
 pub fn build_index(path: &WPath, cancel: &AtomicBool) -> Result<ArchiveIndex, i32> {
     // Open first so a missing or locked file reports its own error, not "not an archive".
-    drop(super::open_read(path).map_err(|e| super::io_hr(&e))?);
+    let stamp = super::file_stamp(path)?;
     let format = detect_by_content(path)
         .or_else(|| super::detect_empty_tar(path))
         .ok_or(E_NOT_ARCHIVE)?;
@@ -172,7 +175,9 @@ pub fn build_index(path: &WPath, cancel: &AtomicBool) -> Result<ArchiveIndex, i3
         Format::SevenZ => super::sevenz_reader::read_7z(path, format, cancel)?,
         _ => super::tar_reader::read_tar(path, format, cancel)?,
     };
-    Ok(from_raw(format, raw))
+    let mut index = from_raw(format, raw);
+    index.stamp = Some(stamp);
+    Ok(index)
 }
 
 /// A folder while the index is being built: children in archive order, looked up by
@@ -291,6 +296,7 @@ pub(crate) fn from_raw(format: Format, raw: Vec<RawEntry>) -> ArchiveIndex {
         format,
         folders,
         names,
+        stamp: None,
     }
 }
 
@@ -870,7 +876,10 @@ pub(crate) mod tests {
         let p = tgz(&t, "step.tar.gz", &raw);
         let ix = build_index(&wpath(&p), &AtomicBool::new(false)).unwrap();
         assert_eq!(ix.get(&w("big.bin")).unwrap().entry.size, 1000);
-        assert!(ix.get(&w("last.txt")).is_some(), "still in step after big.bin");
+        assert!(
+            ix.get(&w("last.txt")).is_some(),
+            "still in step after big.bin"
+        );
         assert_eq!(ix.list(&w(&"d".repeat(150))).unwrap().len(), 1);
     }
 
