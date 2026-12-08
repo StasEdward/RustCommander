@@ -67,7 +67,7 @@ pub fn fatal_error(text: &str) {
         MessageBoxW(
             None,
             PCWSTR(text.as_ptr()),
-            w!("StasevCommander"),
+            w!("Rust Commander"),
             MB_OK | MB_ICONERROR,
         )
     };

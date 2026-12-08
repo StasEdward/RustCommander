@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="StasEdward.StasevCommander" version="0.1.0.0" processorArchitecture="amd64"/>
-  <description>StasevCommander</description>
+  <assemblyIdentity type="win32" name="StasEdward.RustCommander" version="0.1.0.0" processorArchitecture="amd64"/>
+  <description>Rust Commander</description>
 
   <!-- Common Controls v6: visual styles and modern ListView features. -->
   <dependency>

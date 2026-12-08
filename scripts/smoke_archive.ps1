@@ -33,8 +33,8 @@ public static class AU {
 '@
 
 $root = Split-Path $PSScriptRoot -Parent
-$exe = "$root\target\m4\release\StasevCommander.exe"
-$ini = "$root\target\m4\release\StasevCommander.ini"
+$exe = "$root\target\m4\release\RustCommander.exe"
+$ini = "$root\target\m4\release\RustCommander.ini"
 $t = Join-Path $env:TEMP 'sc-smoke-arc'
 Remove-Item $t -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory "$t\pack\sub", "$t\src", "$t\d1" | Out-Null
@@ -102,7 +102,7 @@ try {
   GoRow $list 2; Key $list 0x72
   $viewer = FindWindow $p '*b.txt*Viewer*'
   Check ($viewer -ne [IntPtr]::Zero) "F3 opens the viewer on b.txt from the zip"
-  $tempRun = Join-Path $env:TEMP "StasevCommander\$($p.Id)"
+  $tempRun = Join-Path $env:TEMP "RustCommander\$($p.Id)"
   Check (Test-Path $tempRun) "temp folder of this run exists while it runs"
   if ($viewer -ne [IntPtr]::Zero) { Post $viewer 0x100 0x1B 0; Start-Sleep -Milliseconds 400 }
 

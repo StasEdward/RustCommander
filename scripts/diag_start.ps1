@@ -2,8 +2,8 @@
 # (backs up and restores the real one), then closes it.
 param([string]$Mode = 'dark', [switch]$NoRedirect)
 $root = Split-Path $PSScriptRoot -Parent
-$exe = "$root\target\m4\release\StasevCommander.exe"
-$ini = "$root\target\m4\release\StasevCommander.ini"
+$exe = "$root\target\m4\release\RustCommander.exe"
+$ini = "$root\target\m4\release\RustCommander.ini"
 $t = Join-Path $env:TEMP 'sc-diag'
 New-Item -ItemType Directory "$t\p\sub1", "$t\q" -Force | Out-Null
 'a' | Set-Content "$t\p\a.txt"; 'b' | Set-Content "$t\p\sub1\b.txt"

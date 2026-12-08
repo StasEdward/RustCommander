@@ -1,6 +1,6 @@
 //! Private temp folder for files opened from archives (Enter, F3, F4).
 //!
-//! Each extraction gets its own numbered folder under `%TEMP%\StasevCommander\<pid>`, so
+//! Each extraction gets its own numbered folder under `%TEMP%\RustCommander\<pid>`, so
 //! names never clash. The `<pid>` folder is removed at exit; folders left by runs that
 //! crashed are removed at the next start. A repeated F3 on the same entry of an unchanged
 //! archive reuses the file already extracted.
@@ -49,12 +49,12 @@ impl TempArea {
         }
     }
 
-    /// The area for this process: `%TEMP%\StasevCommander\<pid>`.
+    /// The area for this process: `%TEMP%\RustCommander\<pid>`.
     pub fn global() -> &'static TempArea {
         static AREA: std::sync::OnceLock<TempArea> = std::sync::OnceLock::new();
         AREA.get_or_init(|| {
             TempArea::new(
-                std::env::temp_dir().join("StasevCommander"),
+                std::env::temp_dir().join("RustCommander"),
                 std::process::id(),
             )
         })
@@ -138,6 +138,10 @@ pub fn cleanup_on_exit() {
 
 pub fn cleanup_stale_at_start() {
     TempArea::global().cleanup_stale(&process_alive);
+    // Folders left under the name used before the rename (StasevCommander).
+    let legacy = std::env::temp_dir().join(sc_core::portable::LEGACY_APP_DIR_NAME);
+    TempArea::new(legacy.clone(), std::process::id()).cleanup_stale(&process_alive);
+    let _ = std::fs::remove_dir(legacy); // only when nothing is left in it
 }
 
 /// HRESULT_FROM_WIN32(ERROR_DISK_FULL).

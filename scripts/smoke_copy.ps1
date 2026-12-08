@@ -40,8 +40,8 @@ public static class CU {
 '@
 
 $root = Split-Path $PSScriptRoot -Parent
-$exe = "$root\target\m4\release\StasevCommander.exe"
-$ini = "$root\target\m4\release\StasevCommander.ini"
+$exe = "$root\target\m4\release\RustCommander.exe"
+$ini = "$root\target\m4\release\RustCommander.ini"
 $t = Join-Path $env:TEMP 'sc-smoke-copy'
 Remove-Item $t -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory "$t\src\a", "$t\src\b", "$t\d1", "$t\d2", "$t\d3", "$t\d4", "$t\d5" | Out-Null
@@ -201,7 +201,7 @@ try {
   Check (WaitPaused $pw $true) "job paused ($(PausedWhat $pw))"
   Start-Sleep -Milliseconds 500
   Post $p.MainWindowHandle 0x112 0xF060 0   # WM_SYSCOMMAND SC_CLOSE, what Alt+F4 sends
-  $mb = Find $p { param($h) [CU]::IsWindowVisible($h) -and [CU]::Text($h) -eq 'StasevCommander' } 5000
+  $mb = Find $p { param($h) [CU]::IsWindowVisible($h) -and [CU]::Text($h) -eq 'Rust Commander' } 5000
   Check ($mb -ne [IntPtr]::Zero) 'exit question appeared'
   if ($mb -ne [IntPtr]::Zero) {
     $msg = [CU]::GetText([CU]::GetDlgItem($mb, 65535))

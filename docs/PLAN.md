@@ -1,4 +1,4 @@
-# StasevCommander - Implementation Plan
+# Rust Commander - Implementation Plan
 
 Dual-panel file manager for Windows x64, written in Rust on top of the raw `windows` crate (windows-rs).
 Priorities, in order: responsiveness, small binary, feature set.
@@ -58,14 +58,14 @@ Notes:
 
 - File operations: F5/F6 use an own TC-style copy engine and queue (done: dialog, background windows, pause, F2 queue, conflicts); F8/Del, rename and new folder still use `IFileOperation`. A speed limit is not planned yet.
 - Hotkeys: follow Total Commander defaults (F3-F8, Alt+F7, Ctrl+T/W, Ctrl+Tab, Insert/Space selection, Num+/Num-, Ctrl+R refresh, Ctrl+Q quick view later). Hotkey table is data-driven so it can be remapped in settings.
-- Portable mode: settings file next to the exe (`StasevCommander.ini` or `.toml`). If that folder is not writable (for example under `Program Files`), fall back to `%APPDATA%\StasevCommander` and show the active path in About.
+- Portable mode: settings file next to the exe (`RustCommander.ini` or `.toml`). If that folder is not writable (for example under `Program Files`), fall back to `%APPDATA%\RustCommander` and show the active path in About.
 
 ---
 
 ## 2. Workspace layout
 
 ```
-StasevCommander/
+RustCommander/
   Cargo.toml              # [workspace]
   crates/
     sc-core/              # no UI: fs listing, sorting, search engine, path utils

@@ -127,8 +127,8 @@ const LONG_PRESS_MS: u32 = 500;
 const DBT_DEVICEARRIVAL: usize = 0x8000;
 const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
 
-const CLASS_NAME: PCWSTR = w!("StasevCommander.Main");
-const APP_TITLE: PCWSTR = w!("StasevCommander");
+const CLASS_NAME: PCWSTR = w!("RustCommander.Main");
+const APP_TITLE: PCWSTR = w!("Rust Commander");
 
 /// Initial and minimum client sizes in 96-DPI pixels.
 const INITIAL_SIZE: (i32, i32) = (1100, 700);
@@ -3065,7 +3065,7 @@ impl MainWindow {
 
     fn show_about(&self) {
         let text = wide(&format!(
-            "StasevCommander {}\r\n\r\n{}",
+            "Rust Commander {}\r\n\r\n{}",
             env!("CARGO_PKG_VERSION"),
             self.diagnostics()
         ));
@@ -3075,7 +3075,7 @@ impl MainWindow {
             MessageBoxW(
                 Some(self.hwnd()),
                 PCWSTR(text.as_ptr()),
-                w!("About StasevCommander"),
+                w!("About Rust Commander"),
                 MB_OK | MB_ICONINFORMATION,
             );
         }
@@ -3891,7 +3891,7 @@ impl MainWindow {
             return false;
         }
         self.exiting.set(true);
-        let title = wide("StasevCommander — stopping operations...");
+        let title = wide("Rust Commander — stopping operations...");
         // SAFETY: valid HWND; NUL-terminated text for the duration of the call.
         unsafe {
             let _ = SetWindowTextW(self.hwnd(), PCWSTR(title.as_ptr()));

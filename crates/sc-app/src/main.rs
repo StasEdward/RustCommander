@@ -40,12 +40,12 @@ mod window;
 fn main() {
     util::opt_out_of_power_throttling();
     if let Err(e) = window::run() {
-        util::fatal_error(&format!("StasevCommander failed to start:\n{e}"));
+        util::fatal_error(&format!("Rust Commander failed to start:\n{e}"));
         std::process::exit(1);
     }
 }
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("StasevCommander runs on Windows only.");
+    eprintln!("Rust Commander runs on Windows only.");
 }

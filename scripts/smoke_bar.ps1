@@ -4,8 +4,8 @@
 # saved and loaded again. Uses target\m4\release; files only in %TEMP%\sc-smoke-bar.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-$exe = "$root\target\m4\release\StasevCommander.exe"
-$ini = "$root\target\m4\release\StasevCommander.ini"
+$exe = "$root\target\m4\release\RustCommander.exe"
+$ini = "$root\target\m4\release\RustCommander.ini"
 $t = Join-Path $env:TEMP 'sc-smoke-bar'
 Remove-Item $t -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory "$t\p\sub1", "$t\q" | Out-Null
@@ -61,7 +61,7 @@ function Click($main, $index) {
   [void][W.U]::PostMessageW($main, 0x202, [IntPtr]0, $lp)
 }
 function Viewer() {
-  for ($i = 0; $i -lt 30; $i++) { $v = [W.U]::FindWindowExW([IntPtr]::Zero, [IntPtr]::Zero, 'StasevCommander.Viewer', $N); if ($v -ne [IntPtr]::Zero) { return $v }; Start-Sleep -Milliseconds 100 }
+  for ($i = 0; $i -lt 30; $i++) { $v = [W.U]::FindWindowExW([IntPtr]::Zero, [IntPtr]::Zero, 'RustCommander.Viewer', $N); if ($v -ne [IntPtr]::Zero) { return $v }; Start-Sleep -Milliseconds 100 }
   return [IntPtr]::Zero
 }
 function Start-App() {

@@ -113,7 +113,7 @@ jobs:
       - name: Check the exe
         run: |
           $ErrorActionPreference = 'Stop'
-          $exe = 'target/x86_64-pc-windows-msvc/release/StasevCommander.exe'
+          $exe = 'target/x86_64-pc-windows-msvc/release/RustCommander.exe'
           if (-not (Test-Path $exe)) { throw "$exe not found" }
           # .cargo/config.toml links the CRT statically; a VCRUNTIME import means it was ignored.
           $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
@@ -124,8 +124,8 @@ jobs:
         if: github.event_name == 'pull_request'
         uses: actions/upload-artifact@v6
         with:
-          name: StasevCommander-pr${{ github.event.number }}
-          path: target/x86_64-pc-windows-msvc/release/StasevCommander.exe
+          name: RustCommander-pr${{ github.event.number }}
+          path: target/x86_64-pc-windows-msvc/release/RustCommander.exe
 
       - name: Package
         id: package
@@ -134,9 +134,9 @@ jobs:
           TAG: ${{ steps.version.outputs.tag }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $name = "StasevCommander-$env:TAG-windows-x64"
+          $name = "RustCommander-$env:TAG-windows-x64"
           New-Item -ItemType Directory -Path "dist/$name" | Out-Null
-          Copy-Item target/x86_64-pc-windows-msvc/release/StasevCommander.exe, README.md, LICENSE "dist/$name/"
+          Copy-Item target/x86_64-pc-windows-msvc/release/RustCommander.exe, README.md, LICENSE "dist/$name/"
           Compress-Archive -Path "dist/$name/*" -DestinationPath "dist/$name.zip"
           $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  $name.zip" | Out-File -Encoding ascii "dist/$name.zip.sha256"
@@ -151,5 +151,5 @@ jobs:
         run: |
           gh release create $env:TAG $env:ZIP "$env:ZIP.sha256" `
             --target $env:GITHUB_SHA `
-            --title "StasevCommander $env:TAG" `
+            --title "Rust Commander $env:TAG" `
             --generate-notes

@@ -1,7 +1,7 @@
 # F11 / F12: a cmd / PowerShell child process starts; the test closes the windows it opened.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-$exe = "$root\target\m4\release\StasevCommander.exe"
+$exe = "$root\target\m4\release\RustCommander.exe"
 Add-Type -Namespace W -Name U -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
 [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowExW(IntPtr p, IntPtr a, string c, string t);

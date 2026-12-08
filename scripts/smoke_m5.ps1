@@ -3,8 +3,8 @@
 # so a running copy in target\release is untouched. Files only in %TEMP%\sc-smoke-m5.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-$exe = "$root\target\m4\release\StasevCommander.exe"
-$ini = "$root\target\m4\release\StasevCommander.ini"
+$exe = "$root\target\m4\release\RustCommander.exe"
+$ini = "$root\target\m4\release\RustCommander.ini"
 $t = Join-Path $env:TEMP 'sc-smoke-m5'
 Remove-Item $t -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory "$t\p\d1\sub", "$t\p\d2", "$t\q" | Out-Null
@@ -44,7 +44,7 @@ function Rows($l) { [int][W.U]::SendMessageW($l, 0x1004, [IntPtr]0, [IntPtr]0) }
 function Key($h, $vk) { [void][W.U]::PostMessageW($h, 0x100, [IntPtr]$vk, [IntPtr]0) }
 function GoRow($l, $n) { Key $l 0x24; for ($i = 0; $i -lt $n; $i++) { Key $l 0x28 }; Start-Sleep -Milliseconds 300 }
 function Viewer() {
-  for ($i = 0; $i -lt 30; $i++) { $v = [W.U]::FindWindowExW([IntPtr]::Zero, [IntPtr]::Zero, 'StasevCommander.Viewer', [NullString]::Value); if ($v -ne [IntPtr]::Zero) { return $v }; Start-Sleep -Milliseconds 100 }
+  for ($i = 0; $i -lt 30; $i++) { $v = [W.U]::FindWindowExW([IntPtr]::Zero, [IntPtr]::Zero, 'RustCommander.Viewer', [NullString]::Value); if ($v -ne [IntPtr]::Zero) { return $v }; Start-Sleep -Milliseconds 100 }
   return [IntPtr]::Zero
 }
 function Title($h) { $sb = New-Object Text.StringBuilder 512; [void][W.U]::GetWindowTextW($h, $sb, 512); $sb.ToString().Replace($t, '%T') }

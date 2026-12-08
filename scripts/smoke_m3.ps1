@@ -2,8 +2,8 @@
 # No file operations are triggered from the app; only folders created here are touched.
 $ErrorActionPreference = 'Stop'
 $root = 'c:\Users\edwards\source\repos\StasEdward\StasevCommander'
-$exe = "$root\target\release\StasevCommander.exe"
-$ini = "$root\target\release\StasevCommander.ini"
+$exe = "$root\target\release\RustCommander.exe"
+$ini = "$root\target\release\RustCommander.ini"
 $t = Join-Path $env:TEMP 'sc-smoke-m3'
 Remove-Item $t -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory "$t\a", "$t\b", "$t\c", "$t\r" | Out-Null

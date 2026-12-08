@@ -1,8 +1,8 @@
 # M2 smoke test: works only inside %TEMP%\sc-smoke-m2. Restores the user's INI afterwards.
 $ErrorActionPreference = 'Stop'
 $root = 'c:\Users\edwards\source\repos\StasEdward\StasevCommander'
-$exe = "$root\target\release\StasevCommander.exe"
-$ini = "$root\target\release\StasevCommander.ini"
+$exe = "$root\target\release\RustCommander.exe"
+$ini = "$root\target\release\RustCommander.ini"
 $t = Join-Path $env:TEMP 'sc-smoke-m2'
 Remove-Item $t -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory "$t\left", "$t\right" | Out-Null

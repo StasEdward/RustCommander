@@ -1,4 +1,4 @@
-# StasevCommander
+# Rust Commander
 
 A fast dual-panel file manager for Windows, written in Rust on the native Win32 API
 ([windows-rs](https://github.com/microsoft/windows-rs)): no UI framework, no runtime, one small
@@ -9,7 +9,7 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
 > but expect rough edges. See [Status and roadmap](#status-and-roadmap).
 
 <!-- Screenshot: add docs/screenshot.png and uncomment the line below. -->
-<!-- ![StasevCommander](docs/screenshot.png) -->
+<!-- ![Rust Commander](docs/screenshot.png) -->
 
 ## Features
 
@@ -62,8 +62,9 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
 - **Dark and light theme.** Follows Windows or can be set by hand. Dark menus, scroll bars and
   title bar use undocumented uxtheme functions where available, with a light fallback.
 - **Per-monitor DPI aware** (Per-Monitor V2), and long paths (`\\?\`) are supported.
-- **Portable:** settings are stored in `StasevCommander.ini` next to the exe. If that folder is
-  not writable, the app uses `%APPDATA%\StasevCommander`.
+- **Portable:** settings are stored in `RustCommander.ini` next to the exe. If that folder is
+  not writable, the app uses `%APPDATA%\RustCommander`. Settings saved by earlier versions
+  (named StasevCommander) are copied over on the first start.
 
 ## Requirements
 
@@ -78,7 +79,7 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
 
 ```powershell
 git clone <repository-url>
-cd StasevCommander
+cd RustCommander
 cargo build --release
 ```
 
@@ -86,7 +87,7 @@ Or run `build.cmd` (double-click works) / `.\build.ps1` from the repository root
 `cargo`, builds the release exe and prints its path, size and version. Options: `-Check`
 (clippy + tests first), `-Debug` (debug build), `-Run` (start the exe afterwards).
 
-The executable is `target\release\StasevCommander.exe`. It is a single file with no installer;
+The executable is `target\release\RustCommander.exe`. It is a single file with no installer;
 copy it anywhere and run it.
 
 The repository contains `.cargo/config.toml`, which links the C runtime statically
@@ -115,7 +116,7 @@ only in `%TEMP%`, and they back up and restore the INI file.
 
 Every push to `main` (normally a merged pull request) runs the
 [Build and release](.github/workflows/release.yml) workflow: clippy, tests, a static-CRT release
-build, then a new tag and a GitHub Release with `StasevCommander-vX.Y.Z-windows-x64.zip`
+build, then a new tag and a GitHub Release with `RustCommander-vX.Y.Z-windows-x64.zip`
 (exe, README, LICENSE) and its SHA-256 checksum. Download builds from the
 [Releases](../../releases) page.
 

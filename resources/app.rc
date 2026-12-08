@@ -21,11 +21,11 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "CompanyName",      "StasEdward"
-      VALUE "FileDescription",  "StasevCommander file manager"
+      VALUE "FileDescription",  "Rust Commander file manager"
       VALUE "FileVersion",      "0.1.0.0"
-      VALUE "InternalName",     "StasevCommander"
-      VALUE "OriginalFilename", "StasevCommander.exe"
-      VALUE "ProductName",      "StasevCommander"
+      VALUE "InternalName",     "RustCommander"
+      VALUE "OriginalFilename", "RustCommander.exe"
+      VALUE "ProductName",      "Rust Commander"
       VALUE "ProductVersion",   "0.1.0.0"
     END
   END

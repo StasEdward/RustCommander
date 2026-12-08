@@ -2,8 +2,8 @@
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
 cargo build --target-dir target\m4 2>&1 | Select-String 'error|Finished'
-$exe = "$root\target\m4\debug\StasevCommander.exe"
-$ini = "$root\target\m4\debug\StasevCommander.ini"
+$exe = "$root\target\m4\debug\RustCommander.exe"
+$ini = "$root\target\m4\debug\RustCommander.ini"
 $t = Join-Path $env:TEMP 'sc-diag'
 New-Item -ItemType Directory "$t\p\sub1", "$t\q" -Force | Out-Null
 'a' | Set-Content "$t\p\a.txt"; 'b' | Set-Content "$t\p\sub1\b.txt"
