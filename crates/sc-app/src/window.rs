@@ -481,6 +481,8 @@ struct MainWindow {
     /// Archives entered so far (by extension or Ctrl+PgDn, or restored): paths below them
     /// are archive locations without asking the disk.
     known_archives: RefCell<Vec<WPath>>,
+    /// Archives of restored tabs: kept known for the whole session.
+    pinned_archives: RefCell<Vec<WPath>>,
     /// Results of extracting files opened from archives (Enter, F3, F4).
     extract_tx: std::sync::mpsc::Sender<Extracted>,
     extract_rx: std::sync::mpsc::Receiver<Extracted>,
@@ -617,6 +619,7 @@ pub fn run() -> Result<()> {
         swallow_char: Cell::new(None),
         normal_rect: Cell::new(None),
         known_archives: RefCell::new(Vec::new()),
+        pinned_archives: RefCell::new(Vec::new()),
         extract_tx,
         extract_rx,
         opening: RefCell::new([None, None]),
@@ -1951,12 +1954,15 @@ impl MainWindow {
             st.refresh_again = false;
             st.sizing = false; // a new generation stops a running size calculation
             let cancel = st.listing_cancel.renew();
-            (cancel, ListRequest {
-                tag: idx,
-                generation: st.generation,
-                path,
-                current: st.current.clone(),
-            })
+            (
+                cancel,
+                ListRequest {
+                    tag: idx,
+                    generation: st.generation,
+                    path,
+                    current: st.current.clone(),
+                },
+            )
         };
         let (cancel, request) = request;
         let hwnd_raw = self.hwnd().0 as isize;
@@ -1983,15 +1989,21 @@ impl MainWindow {
         Some(ArchiveLoc { archive, inner })
     }
 
+    /// Archives entered this session are known; the ones a tab shows, or a restored tab
+    /// will show, are never forgotten (their subfolders would read as disk paths).
     fn remember_archive(&self, archive: &WPath) {
-        const MAX_KNOWN: usize = 64;
-        let mut known = self.known_archives.borrow_mut();
-        if !known.contains(archive) {
-            known.push(archive.clone());
-            if known.len() > MAX_KNOWN {
-                known.remove(0);
+        let mut in_use: Vec<WPath> = self.pinned_archives.borrow().clone();
+        for panel in &self.panels {
+            if let Ok(tabs) = panel.tabs.try_borrow() {
+                in_use.extend(
+                    tabs.iter()
+                        .filter_map(|t| t.archive.as_ref())
+                        .map(|l| l.archive.clone()),
+                );
             }
         }
+        let mut known = self.known_archives.borrow_mut();
+        remember_in(&mut known, archive, &|a| in_use.contains(a));
     }
 
     /// Shows "Archives are read-only" and returns true when panel `idx` is inside one.
@@ -2027,7 +2039,10 @@ impl MainWindow {
         self.cancel_opening(idx);
         self.set_error(
             idx,
-            format!("Extracting {}... (Esc cancels)", String::from_utf16_lossy(&name)),
+            format!(
+                "Extracting {}... (Esc cancels)",
+                String::from_utf16_lossy(&name)
+            ),
         );
         let token = self.next_generation();
         let ctl = Arc::new(sc_core::copy::file::Control::default());
@@ -3397,6 +3412,7 @@ impl MainWindow {
                     continue;
                 };
                 if let Some(archive) = t.archive.as_ref().and_then(|(a, _)| WPath::parse(a)) {
+                    self.pinned_archives.borrow_mut().push(archive.clone());
                     self.remember_archive(&archive);
                 }
                 let mut tab = TabState::new();
@@ -5507,6 +5523,23 @@ fn post(hwnd_raw: isize, msg: u32, wparam: usize, lparam: isize) {
 }
 
 /// HRESULTs meaning "this folder does not exist (any more)".
+/// How many archives `known_archives` holds.
+const MAX_KNOWN_ARCHIVES: usize = 64;
+
+/// Adds `archive` to `known`; when that is too many, drops the oldest one for which
+/// `keep` is false.
+fn remember_in(known: &mut Vec<WPath>, archive: &WPath, keep: &dyn Fn(&WPath) -> bool) {
+    if known.contains(archive) {
+        return;
+    }
+    known.push(archive.clone());
+    if known.len() > MAX_KNOWN_ARCHIVES
+        && let Some(i) = known.iter().position(|a| !keep(a))
+    {
+        known.remove(i);
+    }
+}
+
 /// How a saved tab is opened: cursor and scroll as saved. A tab inside an archive that
 /// is gone climbs to the nearest existing parent (the archive's folder), not the drive root.
 fn restored_nav_opts(t: &TabSession) -> NavOpts {
@@ -5861,7 +5894,10 @@ mod tests {
             ..TabSession::default()
         };
         let opts = restored_nav_opts(&in_archive);
-        assert!(opts.climb_on_fail, "to the archive's folder, not the drive root");
+        assert!(
+            opts.climb_on_fail,
+            "to the archive's folder, not the drive root"
+        );
         assert_eq!(opts.focus, Some("f.txt".encode_utf16().collect()));
         let plain = TabSession {
             path: r"C:\x".into(),
@@ -5871,13 +5907,33 @@ mod tests {
     }
 
     #[test]
+    fn known_archives_keep_the_ones_tabs_show() {
+        let a = |n: usize| WPath::parse(&format!(r"C:\a{n}.zip")).unwrap();
+        let mut known = Vec::new();
+        let shown = a(0);
+        for n in 0..=MAX_KNOWN_ARCHIVES + 5 {
+            remember_in(&mut known, &a(n), &|p| *p == shown);
+        }
+        assert_eq!(known.len(), MAX_KNOWN_ARCHIVES);
+        assert!(known.contains(&shown), "a tab still shows it");
+        assert!(!known.contains(&a(1)), "the oldest unused one goes");
+        assert!(known.contains(&a(MAX_KNOWN_ARCHIVES + 5)));
+    }
+
+    #[test]
     fn listing_cancel_stops_the_previous_read() {
         let mut lc = ListingCancel::default();
         let first = lc.renew();
         let second = lc.renew();
-        assert!(first.load(Ordering::SeqCst), "a new listing cancels the old one");
+        assert!(
+            first.load(Ordering::SeqCst),
+            "a new listing cancels the old one"
+        );
         assert!(!second.load(Ordering::SeqCst));
         drop(lc);
-        assert!(second.load(Ordering::SeqCst), "closing the tab cancels it too");
+        assert!(
+            second.load(Ordering::SeqCst),
+            "closing the tab cancels it too"
+        );
     }
 }
