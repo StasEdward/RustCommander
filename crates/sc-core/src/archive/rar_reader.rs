@@ -235,16 +235,22 @@ pub(crate) fn read_rar(
         .enumerate()
         .map(|(i, m)| entry(i, m))
         .collect();
-    for m in &incomplete {
-        raw.push(RawEntry {
-            name: plain_name(&m.name),
-            kind: RawKind::File,
-            size: 0,
-            mtime: 0,
-            attrs: 0,
-            locator: Locator::NeedsVolume,
-            encrypted: false,
-        });
+    for (name, fragment) in &incomplete {
+        // The fragment that is there tells the name, size and date like a whole member.
+        let mut e = match fragment {
+            Some(m) => entry(0, m),
+            None => RawEntry {
+                name: plain_name(name),
+                kind: RawKind::File,
+                size: 0,
+                mtime: 0,
+                attrs: 0,
+                locator: Locator::NeedsVolume,
+                encrypted: false,
+            },
+        };
+        e.locator = Locator::NeedsVolume;
+        raw.push(e);
     }
     let max_dictionary = set
         .archives
@@ -278,7 +284,7 @@ pub(crate) fn open_listed(
     (
         RarSet,
         Vec<rars::ArchiveMember>,
-        Vec<rars::IncompleteMember>,
+        Vec<(Vec<u8>, Option<rars::ArchiveMember>)>,
     ),
     i32,
 > {
@@ -286,7 +292,16 @@ pub(crate) fn open_listed(
     // Members split into a missing volume (or starting in one) cannot be read: list them
     // apart and let the rest be read normally.
     let incomplete = if set.missing.is_some() {
+        // Their fragments' headers, before they are dropped: name, size and date.
+        let fragments: Vec<rars::ArchiveMember> =
+            set.archives.iter().flat_map(|a| a.members()).collect();
         rars::drop_incomplete_members(&mut set.archives)
+            .into_iter()
+            .map(|m| {
+                let found = fragments.iter().find(|f| f.meta.name == m.name).cloned();
+                (m.name, found)
+            })
+            .collect()
     } else {
         Vec::new()
     };
@@ -489,6 +504,8 @@ mod tests {
             .find(|r| r.name == "bigtext_64k.bin")
             .expect("listed");
         assert_eq!(big.locator, Locator::NeedsVolume);
+        assert_eq!(big.size, 65_536, "size from the fragment that is there");
+        assert_ne!(big.mtime, 0, "date from the fragment that is there");
         let _ = std::fs::remove_dir_all(dir);
     }
 
