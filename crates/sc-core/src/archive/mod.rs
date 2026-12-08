@@ -187,6 +187,12 @@ pub fn detect_by_content(path: &WPath) -> Option<Format> {
     None
 }
 
+/// Runs a reader on untrusted archive data; a panic in it (a decoder bug a hostile
+/// archive can reach) is reported as a damaged archive instead of ending the program.
+pub fn guarded<T>(f: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(Err(E_DAMAGED))
+}
+
 /// (size, last write time) of the file at `path`.
 pub(crate) fn file_stamp(path: &WPath) -> Result<(u64, std::time::SystemTime), i32> {
     let md = open_read(path)
@@ -465,6 +471,14 @@ pub(crate) mod tests {
         let rar = temp("old13.rar");
         std::fs::write(&rar, &old).unwrap();
         assert_eq!(detect_by_content(&wpath(&rar)), Some(Format::Rar));
+    }
+
+    #[test]
+    fn a_panic_in_a_reader_is_damage() {
+        assert_eq!(guarded(|| Ok(5)), Ok(5));
+        assert_eq!(guarded::<()>(|| Err(E_UNSUPPORTED)), Err(E_UNSUPPORTED));
+        let hit: Result<(), i32> = guarded(|| panic!("a hostile archive"));
+        assert_eq!(hit, Err(E_DAMAGED));
     }
 
     #[test]

@@ -92,8 +92,6 @@ pub struct ArchiveIndex {
     pub volumes: Vec<WPath>,
     /// The first volume of a RAR set that should follow but is not there.
     pub missing_volume: Option<WPath>,
-    /// The parsed RAR archive or set, for extraction.
-    pub(crate) rar: Option<std::sync::Arc<super::rar_reader::RarSet>>,
 }
 
 const SEP: u16 = b'\\' as u16;
@@ -195,7 +193,9 @@ pub fn build_index(
         .or_else(|| super::detect_sfx(path))
         .ok_or(E_NOT_ARCHIVE)?;
     if format == Format::Rar {
-        let (raw, info, set) = super::rar_reader::read_rar(path, password, cancel)?;
+        // The parsed set is dropped here: extraction opens its own (no handle stays open).
+        let (raw, info, _set) =
+            super::guarded(|| super::rar_reader::read_rar(path, password, cancel))?;
         let mut index = from_raw(format, raw);
         index.stamp = info
             .volumes
@@ -211,7 +211,6 @@ pub fn build_index(
             Vec::new()
         };
         index.missing_volume = info.missing_volume;
-        index.rar = Some(std::sync::Arc::new(set));
         return Ok(index);
     }
     let raw = match format {
@@ -346,7 +345,6 @@ pub(crate) fn from_raw(format: Format, raw: Vec<RawEntry>) -> ArchiveIndex {
         max_dictionary: 0,
         volumes: Vec::new(),
         missing_volume: None,
-        rar: None,
     }
 }
 

@@ -33,9 +33,13 @@ pub(crate) struct RarSet {
     /// Stored names of the members in index order (`Locator::Rar`), for matching the
     /// entries a volume pass hands out.
     pub names: Vec<Vec<u8>>,
-    /// A wrong password is told apart from damage: RAR5 with password check values, or
-    /// encrypted names (the headers fail to decrypt).
-    pub password_check: bool,
+    /// The names are encrypted: once they decrypt, the password is known to be right.
+    pub headers_encrypted: bool,
+    /// Every encrypted RAR5 member carries a real (non-zero) password check value, so a
+    /// wrong password is caught before decoding.
+    pub check_values: bool,
+    /// Per member (index order): its data is encrypted.
+    pub encrypted: Vec<bool>,
 }
 
 /// What the listing learned besides the entries.
@@ -59,12 +63,27 @@ pub(crate) fn read_options(password: Option<&Password>) -> rars::ArchiveReadOpti
     o
 }
 
-/// `map_err` for extraction: where the format cannot tell a wrong password from damage
-/// (`conclusive` false), a bad password reads "wrong password or damaged".
-pub(crate) fn map_err_for(e: &rars::Error, conclusive: bool) -> i32 {
-    match map_err(e) {
-        E_WRONG_PASSWORD if !conclusive => super::E_WRONG_PASSWORD_OR_DAMAGED,
-        hr => hr,
+/// `map_err` for extracting a member: a bad password or a checksum failure means what the
+/// archive lets us know. With encrypted names the password is proven right (they
+/// decrypted), so it is damage; with real RAR5 check values a wrong password is caught
+/// first, so a later checksum failure is damage; otherwise it may be either.
+pub(crate) fn map_err_for(e: &rars::Error, set: &RarSet, member_encrypted: bool) -> i32 {
+    let hr = map_err(e);
+    // Data decrypted with a wrong password is garbage: it fails as a bad checksum or as
+    // any other decoding damage.
+    if hr != E_WRONG_PASSWORD && !(hr == E_DAMAGED && member_encrypted) {
+        return hr;
+    }
+    if set.headers_encrypted {
+        E_DAMAGED
+    } else if set.check_values {
+        if hr == E_WRONG_PASSWORD {
+            E_WRONG_PASSWORD
+        } else {
+            E_DAMAGED
+        }
+    } else {
+        super::E_WRONG_PASSWORD_OR_DAMAGED
     }
 }
 
@@ -197,7 +216,9 @@ pub(crate) fn open_set(
             archives,
             missing,
             names: Vec::new(),
-            password_check: false,
+            headers_encrypted: false,
+            check_values: false,
+            encrypted: Vec::new(),
         })
     })
 }
@@ -208,22 +229,7 @@ pub(crate) fn read_rar(
     password: Option<&Password>,
     cancel: &AtomicBool,
 ) -> Result<(Vec<RawEntry>, RarInfo, RarSet), i32> {
-    let mut set = open_set(path, password, cancel)?;
-    // Members split into a missing volume (or starting in one) cannot be read: list them
-    // apart and let the rest be read normally.
-    let incomplete = if set.missing.is_some() {
-        rars::drop_incomplete_members(&mut set.archives)
-    } else {
-        Vec::new()
-    };
-    let members: Vec<rars::ArchiveMember> = if set.archives.len() > 1 || set.missing.is_some() {
-        rars::volume_members(&set.archives).map_err(|e| map_err(&e))?
-    } else {
-        set.archives[0].members().collect()
-    };
-    if cancel.load(Ordering::Relaxed) {
-        return Err(E_ABORTED);
-    }
+    let (set, members, incomplete) = open_listed(path, password, cancel)?;
     let mut raw: Vec<RawEntry> = members
         .iter()
         .enumerate()
@@ -240,16 +246,6 @@ pub(crate) fn read_rar(
             encrypted: false,
         });
     }
-    set.names = members.iter().map(|m| m.meta.name.clone()).collect();
-    let headers_encrypted = set.archives[0].has_encrypted_headers();
-    let rar5_checks = set.archives.iter().all(|a| {
-        a.as_rar50().is_some_and(|a| {
-            a.files()
-                .filter_map(|f| f.encryption.as_ref())
-                .all(|e| e.check_value.is_some())
-        })
-    });
-    set.password_check = headers_encrypted || rar5_checks;
     let max_dictionary = set
         .archives
         .iter()
@@ -260,13 +256,62 @@ pub(crate) fn read_rar(
         .max()
         .unwrap_or(0);
     let info = RarInfo {
-        headers_encrypted,
+        headers_encrypted: set.headers_encrypted,
         solid: set.archives.iter().any(rars::Archive::is_solid),
         volumes: set.volumes.clone(),
         missing_volume: set.missing.clone(),
         max_dictionary,
     };
     Ok((raw, info, set))
+}
+
+/// Opens the archive or set as it is listed: incomplete members (needing a missing
+/// volume) are dropped and returned apart; the members in index order (`Locator::Rar`).
+/// Extraction opens its own set this way (one per job or open) and drops it at the end,
+/// so no volume stays open while an index sits in the cache.
+#[allow(clippy::type_complexity)]
+pub(crate) fn open_listed(
+    path: &WPath,
+    password: Option<&Password>,
+    cancel: &AtomicBool,
+) -> Result<
+    (
+        RarSet,
+        Vec<rars::ArchiveMember>,
+        Vec<rars::IncompleteMember>,
+    ),
+    i32,
+> {
+    let mut set = open_set(path, password, cancel)?;
+    // Members split into a missing volume (or starting in one) cannot be read: list them
+    // apart and let the rest be read normally.
+    let incomplete = if set.missing.is_some() {
+        rars::drop_incomplete_members(&mut set.archives)
+    } else {
+        Vec::new()
+    };
+    let members: Vec<rars::ArchiveMember> = if set.archives.len() > 1 || set.missing.is_some() {
+        rars::volume_members(&set.archives).map_err(|e| map_err(&e))?
+    } else {
+        set.archives[0].members().collect()
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return Err(E_ABORTED);
+    }
+    set.names = members.iter().map(|m| m.meta.name.clone()).collect();
+    let headers_encrypted = set.archives[0].has_encrypted_headers();
+    // WinRAR 5.21 and older left the 8-byte password check zero (its 4-byte checksum
+    // follows): rars then verifies by the data checksum, like RAR does.
+    set.check_values = set.archives.iter().all(|a| {
+        a.as_rar50().is_some_and(|a| {
+            a.files()
+                .filter_map(|f| f.encryption.as_ref())
+                .all(|e| e.check_value.is_some_and(|c| c[..8] != [0u8; 8]))
+        })
+    });
+    set.headers_encrypted = headers_encrypted;
+    set.encrypted = members.iter().map(|m| m.meta.is_encrypted).collect();
+    Ok((set, members, incomplete))
 }
 
 /// One member as a raw index entry; `i` is its place in the (volume-folded) member list.

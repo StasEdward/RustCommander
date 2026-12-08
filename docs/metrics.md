@@ -136,3 +136,4 @@ Same dev PC. Release build of `crates/sc-core/examples/archive_bench.rs` (median
 - Listing a RAR reads headers only; 10,000 entries take about twice the zip time.
 - The archives were written by `rars`, not by WinRAR (none on this PC); its compression differs from WinRAR's, so the extraction speed is indicative only. No comparison with 7-Zip: none is installed.
 - Release exe: 1,947,136 bytes before (the rename, commit 38bdedb), 3,517,440 bytes after (+1,570,304 bytes, +81%). The growth is the RAR decoder family (RAR 1.3 to 7 codecs, filters, PPMd), AES/SHA/HMAC for encrypted archives and BLAKE2sp. Still one file with no DLLs.
+- Then the release profile switched from `panic = "abort"` to `panic = "unwind"` (review fix: a decoder panic on a hostile archive is caught and reported instead of ending the program and its copy jobs): 4,566,016 bytes (+1,048,576, unwind tables). Total growth from RAR support and unwinding: +2,618,880 bytes.

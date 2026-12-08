@@ -958,7 +958,7 @@ impl<'a> Job<'a> {
         for i in todo {
             let inner = &self.plan.files[i].source.as_wide()[prefix..];
             match index.get(inner).map(|e| e.locator) {
-                Some(loc @ (Locator::SevenZ(_) | Locator::Tar { .. }))
+                Some(loc @ (Locator::SevenZ(_) | Locator::Tar { .. } | Locator::Rar(_)))
                     if !first.contains_key(&loc) =>
                 {
                     first.insert(loc, i);
@@ -970,20 +970,23 @@ impl<'a> Job<'a> {
         #[cfg(test)]
         self.sh.archive_passes.fetch_add(1, Ordering::SeqCst);
         // A failed pass is not reported here: what it did not deliver is retried below,
-        // and those single extractions report their own errors.
+        // and those single extractions report their own errors. The pass decodes with the
+        // password it started with: after "Retry with password" the rest go below with the
+        // new one.
+        let pass_password = self.password();
         let _ = crate::archive::extract::for_each_in_order(
             archive,
             index,
             &|l| first.get(l).copied(),
             &|| !self.ctl().wait_if_paused() || self.ctl().is_cancelled(),
-            self.password().as_ref(),
+            pass_password.as_ref(),
             &mut |i, r| {
                 if !self.ctl().wait_if_paused() {
                     return Ok(false);
                 }
                 delivered[i] = true;
                 self.process(0, &lane, i, Some(r));
-                Ok(!self.ctl().is_cancelled())
+                Ok(!self.ctl().is_cancelled() && self.password() == pass_password)
             },
         );
         let mut rest: Vec<usize> = first.values().copied().filter(|&i| !delivered[i]).collect();
@@ -3406,6 +3409,39 @@ mod tests {
             out.errors[0].detail.as_deref(),
             Some("encrypted_members_multivol.part1.rar"),
             "the archive's name, for the password prompt"
+        );
+    }
+
+    #[test]
+    fn rar_solid_set_uses_one_pass() {
+        let t = Tmp::new("rar_onepass");
+        let set = [
+            "solid_multivol.part01.rar",
+            "solid_multivol.part02.rar",
+            "solid_multivol.part03.rar",
+            "solid_multivol.part04.rar",
+            "solid_multivol.part05.rar",
+            "solid_multivol.part06.rar",
+        ];
+        rar_copies(&t, &set);
+        t.dir("dst");
+        let (h, rx) = launch(rar_spec(
+            &t.path(set[0]),
+            &["tiny.txt", "bigtext_64k.bin"],
+            t.w("dst"),
+            None,
+        ));
+        let out = drive(&h, &rx, no_questions);
+        assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        assert_eq!(
+            crc(&std::fs::read(t.path("dst\\bigtext_64k.bin")).unwrap()),
+            0xddc9_5682
+        );
+        assert_eq!(h.shared.archive_passes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            h.shared.archive_singles.load(Ordering::SeqCst),
+            0,
+            "no file decoded again from the start"
         );
     }
 

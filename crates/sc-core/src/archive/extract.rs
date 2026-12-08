@@ -20,14 +20,37 @@ pub const CHUNK: usize = 256 << 10;
 
 type ZipReader = zip::ZipArchive<BufReader<std::fs::File>>;
 
-/// Parsed zip central directories of one archive, kept for reuse: a job's lanes take one,
-/// extract, and give it back, so a large zip is not re-parsed for every file.
+/// Parsed archives kept for one job (or one open) and dropped with it: zip central
+/// directories (a job's lanes take one, extract, and give it back, so a large zip is not
+/// re-parsed for every file) and the opened RAR set (its volumes stay open only while the
+/// pool lives).
 #[derive(Default)]
 pub struct ZipPool {
     free: std::sync::Mutex<Vec<ZipReader>>,
+    rar: std::sync::Mutex<Option<std::sync::Arc<super::rar_reader::RarSet>>>,
 }
 
 impl ZipPool {
+    /// The RAR set of `archive`, opened on first use.
+    pub(crate) fn rar_set(
+        &self,
+        archive: &WPath,
+        password: Option<&super::Password>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<std::sync::Arc<super::rar_reader::RarSet>, i32> {
+        let mut slot = self
+            .rar
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(set) = slot.as_ref() {
+            return Ok(set.clone());
+        }
+        let (set, _, _) = super::rar_reader::open_listed(archive, password, cancel)?;
+        let set = std::sync::Arc::new(set);
+        *slot = Some(set.clone());
+        Ok(set)
+    }
+
     fn take(&self) -> Option<ZipReader> {
         self.free
             .lock()
@@ -153,9 +176,11 @@ pub fn extract_entry_with(
             }
             result
         }
-        Locator::Rar(i) => super::rar_extract::extract_member(
-            index, i, entry, archive, dst, ctl, counters, password,
-        ),
+        Locator::Rar(i) => super::guarded(|| {
+            super::rar_extract::extract_member(
+                index, i, entry, archive, dst, ctl, counters, zips, password,
+            )
+        }),
         Locator::NeedsVolume => Err(super::E_VOLUME_MISSING),
         Locator::Missing | Locator::Folder => Err(E_DAMAGED),
     }
@@ -434,15 +459,23 @@ pub fn for_each_in_order(
     check_unchanged(index)?;
     match index.format {
         Format::Rar => {
-            let set = index.rar.as_ref().ok_or(E_DAMAGED)?;
-            super::rar_extract::rar_pass(
-                set,
-                index.solid,
-                &|k| wanted(&Locator::Rar(k)),
-                stop,
+            // Its own set for this pass, closed when the pass ends.
+            let pool = ZipPool::default();
+            let set = pool.rar_set(
+                archive,
                 password,
-                f,
-            )
+                &std::sync::atomic::AtomicBool::new(false),
+            )?;
+            super::guarded(|| {
+                super::rar_extract::rar_pass(
+                    &set,
+                    index.solid,
+                    &|k| wanted(&Locator::Rar(k)),
+                    stop,
+                    password,
+                    f,
+                )
+            })
         }
         Format::SevenZ => for_each_7z(archive, wanted, stop, f),
         Format::Zip => {

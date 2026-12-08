@@ -31,19 +31,21 @@ pub(crate) fn extract_member(
     dst: &WPath,
     ctl: &Control,
     counters: &Counters,
+    zips: &super::extract::ZipPool,
     password: Option<&Password>,
 ) -> Result<(), i32> {
-    let set = index.rar.as_ref().ok_or(E_DAMAGED)?;
+    let set = &zips.rar_set(archive, password, &ctl.cancel)?;
     if !index.solid && set.archives.len() == 1 {
         if entry.entry.size == 0 {
             return write_entry(&mut std::io::empty(), entry, archive, dst, ctl, counters);
         }
         let reader = set.archives[0]
             .open_member(i, read_options(password))
-            .map_err(|e| map_err_for(&e, set.password_check))?;
+            .map_err(|e| map_err_for(&e, set, entry.encrypted))?;
         let mut r = MemberRead {
             inner: reader,
-            conclusive: set.password_check,
+            set: set.clone(),
+            encrypted: entry.encrypted,
         };
         // Dropping the reader stops its decoder thread.
         return write_entry(&mut r, entry, archive, dst, ctl, counters);
@@ -69,7 +71,8 @@ pub(crate) fn extract_member(
 /// A member read straight from a non-solid archive, with `rars` errors turned into ours.
 struct MemberRead {
     inner: rars::MemberReader,
-    conclusive: bool,
+    set: Arc<RarSet>,
+    encrypted: bool,
 }
 
 impl Read for MemberRead {
@@ -78,7 +81,7 @@ impl Read for MemberRead {
             let hr = e
                 .get_ref()
                 .and_then(|inner| inner.downcast_ref::<rars::Error>())
-                .map_or(E_DAMAGED, |re| map_err_for(re, self.conclusive));
+                .map_or(E_DAMAGED, |re| map_err_for(re, &self.set, self.encrypted));
             std::io::Error::other(ArchiveHr(hr))
         })
     }
@@ -273,6 +276,8 @@ fn produce(
     let last_wanted = items.iter().rposition(Option::is_some).unwrap_or(0);
     let open = Rc::new(Cell::new(false));
     let delivered_all = Cell::new(false);
+    // The member being decoded, for reading its errors.
+    let current = Cell::new(0usize);
     let writer = |item: usize| -> rars::Result<Box<dyn Write>> {
         tx.send(Msg::Start(item))
             .map_err(|_| rars::Error::Cancelled)?;
@@ -290,6 +295,7 @@ fn produce(
             .extract_with_control(opts, |m| {
                 let i = k;
                 k += 1;
+                current.set(i);
                 if i > last_wanted {
                     delivered_all.set(true);
                     return Ok(rars::ExtractionDecision::Stop);
@@ -327,6 +333,9 @@ fn produce(
             let c = seen.entry(meta.name.clone()).or_insert(0);
             let k = by_name.get(&(&meta.name[..], *c)).copied();
             *c += 1;
+            if let Some(i) = k {
+                current.set(i);
+            }
             match k {
                 Some(i) if i > last_wanted => {
                     delivered_all.set(true);
@@ -340,12 +349,12 @@ fn produce(
             }
         })
     };
-    let conclusive = set.password_check;
     match result {
         Ok(()) => Ok(()),
         Err(e) if delivered_all.get() && e.kind() == rars::ErrorKind::Cancelled => Ok(()),
         Err(e) => {
-            let hr = map_err_for(&e, conclusive);
+            let encrypted = set.encrypted.get(current.get()).copied().unwrap_or(false);
+            let hr = map_err_for(&e, set, encrypted);
             if open.get() {
                 let _ = tx.send(Msg::End(Err(hr)));
             }
@@ -449,7 +458,11 @@ mod tests {
         let t = copies("rx-solid", &SOLID_MULTIVOL);
         let p = t.file("solid_multivol.part01.rar");
         let ix = index(&p, None);
-        let set = ix.rar.clone().unwrap();
+        let set = std::sync::Arc::new(
+            crate::archive::rar_reader::open_listed(&wpath(&p), None, &AtomicBool::new(false))
+                .unwrap()
+                .0,
+        );
         let want = match ix.get(&w("tiny.txt")).unwrap().locator {
             crate::archive::Locator::Rar(i) => i,
             l => panic!("{l:?}"),
@@ -529,6 +542,126 @@ mod tests {
     }
 
     #[test]
+    fn volumes_are_released_after_extraction() {
+        // A cached index must not keep the volumes open: on USB drives and shares an open
+        // handle blocks deleting the folder and ejecting the drive.
+        let t = copies("rx-release", &SOLID_MULTIVOL);
+        let plain = TempDir::new("rx-release-plain");
+        std::fs::copy(rar_fixture("stored.rar"), plain.file("stored.rar")).unwrap();
+        let ix = index(&t.file("solid_multivol.part01.rar"), None);
+        let pix = index(&plain.file("stored.rar"), None);
+        let with = |archive: &std::path::Path,
+                    ix: &crate::archive::ArchiveIndex,
+                    inner: &str,
+                    dst: &std::path::Path| {
+            crate::archive::extract::extract_entry(
+                &wpath(archive),
+                ix,
+                &w(inner),
+                &wpath(dst),
+                &Control::default(),
+                &Counters::default(),
+            )
+            .unwrap();
+        };
+        with(
+            &t.file("solid_multivol.part01.rar"),
+            &ix,
+            "tiny.txt",
+            &plain.file("tiny.txt"),
+        );
+        let first = pix
+            .list(&[])
+            .unwrap()
+            .iter()
+            .find(|e| !e.entry.is_dir())
+            .map(|e| String::from_utf16_lossy(&e.entry.name))
+            .unwrap();
+        with(
+            &plain.file("stored.rar"),
+            &pix,
+            &first,
+            &plain.file("out.bin"),
+        );
+        // Opening with no sharing fails while any other handle is open.
+        let exclusive = |p: std::path::PathBuf| {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&p)
+                .is_ok()
+        };
+        for n in SOLID_MULTIVOL {
+            assert!(exclusive(t.file(n)), "{n} is still open");
+        }
+        assert!(
+            exclusive(plain.file("stored.rar")),
+            "stored.rar is still open"
+        );
+        drop((ix, pix));
+    }
+
+    #[test]
+    fn zeroed_check_value_is_no_check() {
+        // WinRAR 5.21 and older wrote an all-zero check value: only the checksum can tell,
+        // and a wrong password must not read as plain damage.
+        let t = TempDir::new("rx-zeroed");
+        let p = rar_fixture("zeroed_password_check.rar");
+        let ix = index(&p, None);
+        let first = ix
+            .list(&[])
+            .unwrap()
+            .iter()
+            .find(|e| !e.entry.is_dir())
+            .map(|e| String::from_utf16_lossy(&e.entry.name))
+            .unwrap();
+        assert_eq!(
+            extract(&p, &first, &t.file("a"), Some("wrong")).err(),
+            Some(E_WRONG_PASSWORD_OR_DAMAGED)
+        );
+        assert!(extract(&p, &first, &t.file("b"), Some("secret")).is_ok());
+    }
+
+    #[test]
+    fn damage_after_a_verified_password_is_damage() {
+        // Encrypted names prove the password once they decrypt: a bad member is damage,
+        // not a wrong password (asking again would loop forever).
+        let t = TempDir::new("rx-hdr-damage");
+        let src = std::fs::read(rar_fixture("rar4_header_encrypted.rar")).unwrap();
+        let pw = Password::new("password");
+        let mut found = 0;
+        for off in (20..src.len().saturating_sub(8)).rev() {
+            let mut bytes = src.clone();
+            bytes[off] ^= 0x55;
+            let p = t.file(&format!("d{off}.rar"));
+            std::fs::write(&p, &bytes).unwrap();
+            let Ok(ix) = build_index(&wpath(&p), Some(&pw), &AtomicBool::new(false)) else {
+                continue;
+            };
+            let r = crate::archive::extract::extract_entry_with(
+                &wpath(&p),
+                &ix,
+                &w("file1.txt"),
+                &wpath(&t.file(&format!("o{off}.txt"))),
+                &Control::default(),
+                &Counters::default(),
+                &crate::archive::extract::ZipPool::default(),
+                Some(&pw),
+            );
+            if let Err(hr) = r {
+                assert_ne!(hr, E_WRONG_PASSWORD, "offset {off}");
+                assert_ne!(hr, E_WRONG_PASSWORD_OR_DAMAGED, "offset {off}");
+                found += 1;
+                if found == 3 {
+                    break;
+                }
+            }
+        }
+        assert!(found > 0, "some damage lists but fails to extract");
+    }
+
+    #[test]
     fn missing_volume_member_reports_it() {
         let t = copies("rx-missing", &SOLID_MULTIVOL[..2]);
         assert_eq!(
@@ -554,7 +687,11 @@ mod tests {
         let r = {
             let counters = Counters::default();
             let entry = ix.get(&w("bigtext_64k.bin")).unwrap();
-            let set = ix.rar.clone().unwrap();
+            let set = std::sync::Arc::new(
+                crate::archive::rar_reader::open_listed(&wpath(&p), None, &AtomicBool::new(false))
+                    .unwrap()
+                    .0,
+            );
             let want = match entry.locator {
                 crate::archive::Locator::Rar(i) => i,
                 l => panic!("{l:?}"),

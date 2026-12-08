@@ -26,9 +26,15 @@ pub fn index_for(
         .get(path, password, cancel)
 }
 
-/// True while every file the index was read from is as it was.
+/// True while every file the index was read from is as it was, and a volume it found
+/// missing is still missing (one that came back makes the index stale).
 fn unchanged(index: &ArchiveIndex) -> bool {
-    !index.stamp.is_empty()
+    let missing_still_missing = index
+        .missing_volume
+        .as_ref()
+        .is_none_or(|m| !std::path::Path::new(&m.to_string_lossy()).exists());
+    missing_still_missing
+        && !index.stamp.is_empty()
         && index
             .stamp
             .iter()
@@ -210,6 +216,31 @@ mod tests {
         drop(f);
         let b = cache.get(&p, None, &no).unwrap();
         assert!(!Arc::ptr_eq(&a, &b), "a later volume changed: rebuilt");
+    }
+
+    #[test]
+    fn missing_volume_coming_back_rebuilds() {
+        let t = TempDir::new("cache-vol-back");
+        for n in ["multivol.part1.rar", "multivol.part2.rar"] {
+            std::fs::copy(crate::archive::tests::rar_fixture(n), t.file(n)).unwrap();
+        }
+        let cache = Cache::new(CAPACITY);
+        let p = wpath(&t.file("multivol.part1.rar"));
+        let no = AtomicBool::new(false);
+        let a = cache.get(&p, None, &no).unwrap();
+        assert!(a.missing_volume.is_some());
+        // The user downloads the missing volume.
+        std::fs::copy(
+            crate::archive::tests::rar_fixture("multivol.part3.rar"),
+            t.file("multivol.part3.rar"),
+        )
+        .unwrap();
+        let b = cache.get(&p, None, &no).unwrap();
+        assert!(
+            !Arc::ptr_eq(&a, &b),
+            "rebuilt with the volume that came back"
+        );
+        assert_eq!(b.missing_volume, None);
     }
 
     #[test]

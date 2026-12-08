@@ -23,7 +23,9 @@ undocumented_unsafe_blocks = "warn"
 opt-level = 3          # speed first; compare with release-small later
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+# unwind, not abort: a panic in a worker (an archive decoder on hostile input) is caught
+# and reported; it must not take running copy jobs and the window down with it.
+panic = "unwind"
 strip = "symbols"
 debug = false
 
