@@ -2,6 +2,7 @@
 //! like folders and the copy engine can extract from them.
 
 pub mod cache;
+pub mod extract;
 pub mod index;
 pub mod names;
 mod sevenz_reader;

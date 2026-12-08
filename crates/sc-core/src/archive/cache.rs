@@ -27,10 +27,13 @@ fn stamp(path: &WPath) -> Result<(u64, std::time::SystemTime), i32> {
     Ok((md.len(), md.modified().map_err(|e| super::io_hr(&e))?))
 }
 
+/// (upper-cased path, (size, mtime) when indexed, the index).
+type Slot = (Vec<u16>, (u64, std::time::SystemTime), Arc<ArchiveIndex>);
+
 /// A small LRU of indexes; the most recently used entry is last.
 pub struct Cache {
     capacity: usize,
-    entries: Mutex<Vec<(Vec<u16>, (u64, std::time::SystemTime), Arc<ArchiveIndex>)>>,
+    entries: Mutex<Vec<Slot>>,
 }
 
 impl Cache {
