@@ -1,4 +1,4 @@
-﻿# Metrics
+# Metrics
 
 Recorded at the end of each milestone (see PLAN.md section 6).
 
@@ -95,7 +95,7 @@ Dev PC: 32 logical CPUs, all drives SSD (2× NVMe, 1× SATA), warm cache, releas
 - Release exe: 912,384 bytes.
 
 ## Copy engine vs IFileOperation (2026-12-08)
-Dev PC: 32 logical CPUs (available_parallelism); C: Corsair MP700 PRO XT NVMe, D: Samsung 990 PRO NVMe, E: Samsung 870 EVO SATA. Release build of the committed `examples/copy_bench.rs`, median of 3, targets deleted between runs, sources written with real bytes. Small set = one folder of 2,000 x 4 KiB files (one top-level item); large = one 2 GiB file. IFileOperation runs with owner 0 and the flags `fileop` already uses. Within each run the two engines alternate (new, then IFileOperation); for the 2 GiB file the target is opened and flushed (`FlushFileBuffers`) after each copy and that time is added, for both engines.
+Dev PC: 32 logical CPUs (available_parallelism); C: Corsair MP700 PRO XT NVMe, D: Samsung 990 PRO NVMe, E: Samsung 870 EVO SATA. Release build of the committed `examples/copy_bench.rs`, median of 3, targets deleted between runs, sources written with real bytes. Small set = one folder of 2,000 x 4 KiB files (one top-level item); large = one 2 GiB file. IFileOperation runs with owner 0 and the flags `fileop` already uses. Within each run the new engine goes first, then IFileOperation (the order is fixed, not alternated); for the 2 GiB file the target is opened and flushed (`FlushFileBuffers`) after each copy and that time is added, for both engines.
 
 | set | path | engine | median |
 |---|---|---|---|

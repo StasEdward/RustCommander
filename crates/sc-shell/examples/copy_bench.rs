@@ -130,7 +130,7 @@ fn main() {
     let engines: [(&str, Engine); 2] = [("new engine", new_engine), ("IFileOperation", old_engine)];
     let mut rows = Vec::new();
     for (set_name, src) in sets {
-        // Engines alternate within each run so neither always goes first. For the single big
+        // Each run goes in a fixed order: the new engine first, then IFileOperation. For the single big
         // file the target is flushed (FlushFileBuffers) and that time is added for both.
         let flush = src.is_file();
         let mut times: Vec<Vec<Duration>> = vec![Vec::new(); engines.len()];
