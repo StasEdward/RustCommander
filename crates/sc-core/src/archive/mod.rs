@@ -1,12 +1,14 @@
 //! Read-only access to archives (zip, 7z, tar, tar.gz/bz2/xz) so a panel can browse them
 //! like folders and the copy engine can extract from them.
 
+pub mod cache;
 pub mod index;
 pub mod names;
 mod sevenz_reader;
 mod tar_reader;
 mod zip_reader;
 
+pub use cache::index_for;
 pub use index::{ArchiveIndex, IndexEntry, LinkKind, Locator, build_index};
 
 use crate::path::WPath;
