@@ -1,7 +1,9 @@
 //! Archive listing benchmark: time to build the index (what entering an archive waits for)
-//! of a 10,000-entry zip and of a ~1 GiB tar.gz.
+//! of a 10,000-entry zip and of a ~1 GiB tar.gz; then the time to add one small file to a
+//! 10,000-entry zip and to a 1 GiB zip (a rewrite that raw-copies every other entry).
 //!
-//! Usage: cargo run --release -p sc-core --example archive_bench
+//! Usage: cargo run --release -p sc-core --example archive_bench [zipwrite]
+//! (`zipwrite` runs only the zip writing part.)
 //! The archives are written to %TEMP%\sc-bench-archive and removed at the end.
 
 use sc_core::archive::build_index;
@@ -16,6 +18,11 @@ fn main() {
     let dir = std::env::temp_dir().join("sc-bench-archive");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create dir");
+    if std::env::args().nth(1).as_deref() == Some("zipwrite") {
+        zip_write_bench(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
 
     let zip_path = dir.join("10k.zip");
     let t = Instant::now();
@@ -61,7 +68,84 @@ fn main() {
     );
     extract_report("RAR5 128 MiB member, compressed", &big);
 
+    zip_write_bench(&dir);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Adding one small file to a 10,000-entry zip and to a 1 GiB zip, median of 3.
+fn zip_write_bench(dir: &std::path::Path) {
+    let small = dir.join("added.txt");
+    std::fs::write(&small, b"one small file\n").expect("write small file");
+    let zw = dir.join("w10k.zip");
+    make_zip(&zw, 10_000);
+    add_report("add 1 file to a 10,000-entry zip", &zw, &small);
+    let big = dir.join("w1g.zip");
+    let t = Instant::now();
+    make_big_zip(&big, 8, 128 << 20);
+    println!(
+        "wrote {} ({} bytes, 1 GiB uncompressed) in {:?}",
+        big.display(),
+        size(&big),
+        t.elapsed()
+    );
+    add_report("add 1 file to a 1 GiB zip (8 x 128 MiB)", &big, &small);
+}
+
+fn add_report(what: &str, archive: &std::path::Path, file: &std::path::Path) {
+    use sc_core::archive::zip_write::{ZipChange, rewrite};
+    use sc_core::copy::file::{Control, Counters};
+    let path = WPath::parse(&archive.to_string_lossy()).expect("path");
+    let source = WPath::parse(&file.to_string_lossy()).expect("path");
+    let len = size(archive);
+    let mut times: Vec<Duration> = (0..RUNS)
+        .map(|_| {
+            let change = ZipChange::AddFile {
+                inner: "added.txt".into(),
+                source: source.clone(),
+                mtime: 0,
+                attrs: 0,
+            };
+            let t = Instant::now();
+            rewrite(&path, &[change], &Control::default(), &Counters::default()).expect("rewrite");
+            t.elapsed()
+        })
+        .collect();
+    let cancel = AtomicBool::new(false);
+    let index = build_index(&path, None, &cancel).expect("index after rewrite");
+    assert!(
+        index
+            .get(&"added.txt".encode_utf16().collect::<Vec<_>>())
+            .is_some()
+    );
+    let all = times.clone();
+    times.sort();
+    let mid = times[RUNS / 2];
+    let mbs = len as f64 / (1 << 20) as f64 / mid.as_secs_f64();
+    println!("{what}: median {mid:?} ({mbs:.0} MiB/s of archive) (runs {all:?})");
+}
+
+/// `files` deflated (fast) files of `each` bytes of text-like data.
+fn make_big_zip(p: &std::path::Path, files: usize, each: usize) {
+    let mut z = zip::ZipWriter::new(std::io::BufWriter::new(
+        std::fs::File::create(p).expect("create zip"),
+    ));
+    let o = zip::write::SimpleFileOptions::default()
+        .compression_level(Some(1))
+        .large_file(true);
+    let mut data = vec![0u8; each];
+    let mut x: u32 = 0x1234_5678;
+    for i in 0..files {
+        for byte in data.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *byte = b"abcdefghij klmnop\n"[(x % 18) as usize];
+        }
+        z.start_file(format!("blob_{i}.bin"), o)
+            .expect("start file");
+        z.write_all(&data).expect("write");
+    }
+    z.finish().expect("finish zip");
 }
 
 /// `n` small files in 100 folders, RAR 5, stored.
