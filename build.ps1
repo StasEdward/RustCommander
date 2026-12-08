@@ -1,8 +1,8 @@
-# Builds StasevCommander.exe (release, static CRT).
+# Builds RustCommander.exe (release, static CRT).
 #
-#   .\build.ps1            release build -> target\release\StasevCommander.exe
+#   .\build.ps1            release build -> target\release\RustCommander.exe
 #   .\build.ps1 -Check     clippy (deny warnings) + tests first, then the release build
-#   .\build.ps1 -Debug     debug build -> target\debug\StasevCommander.exe
+#   .\build.ps1 -Debug     debug build -> target\debug\RustCommander.exe
 #   .\build.ps1 -Run       start the exe after a successful build
 #
 # Needs Rust (rustup, stable) and Visual Studio Build Tools with "Desktop development with C++"
@@ -50,10 +50,10 @@ if ($Check) {
 
 if ($Debug) {
     Invoke-Step 'Debug build' @('build', '-p', 'sc-app')
-    $exe = Join-Path $PSScriptRoot 'target\debug\StasevCommander.exe'
+    $exe = Join-Path $PSScriptRoot 'target\debug\RustCommander.exe'
 } else {
     Invoke-Step 'Release build' @('build', '--release', '-p', 'sc-app')
-    $exe = Join-Path $PSScriptRoot 'target\release\StasevCommander.exe'
+    $exe = Join-Path $PSScriptRoot 'target\release\RustCommander.exe'
 }
 
 if (-not (Test-Path $exe)) {

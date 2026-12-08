@@ -37,7 +37,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
-const CLASS: PCWSTR = w!("StasevCommander.Viewer");
+const CLASS: PCWSTR = w!("RustCommander.Viewer");
 /// Largest in-memory copy of a file that cannot be mapped (open for writing elsewhere).
 const SNAPSHOT_LIMIT: u64 = 64 << 20;
 /// Files above this open in hex mode (the text line index costs time and memory).

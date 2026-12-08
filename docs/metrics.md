@@ -52,7 +52,7 @@ Caveats: warm cache; names were created already in sorted order, so sorting is n
 | | 8 threads | 32 threads |
 |---|---|---|
 | fd | 4.84 s | 4.52 s |
-| StasevCommander | 4.96 s | 4.48 s |
+| Rust Commander | 4.96 s | 4.48 s |
 
   Both find 337,086 matches (we now also walk OneDrive/cloud reparse folders; only links and junctions are skipped). Cancel: Done 0.8-4.7 ms after cancel in search_bench; 63-187 ms end-to-end in the UI smoke test (external script polling the status every 50 ms).
 

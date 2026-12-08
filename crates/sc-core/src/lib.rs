@@ -1,4 +1,4 @@
-//! UI-independent core of StasevCommander.
+//! UI-independent core of Rust Commander.
 //!
 //! Nothing in this crate creates windows, so everything here is unit-testable.
 
