@@ -446,6 +446,12 @@ fn set_attributes(_: &str, _: u32) -> Result<(), i32> {
     Ok(())
 }
 
+/// Sets a file's attributes (tests of other modules).
+#[cfg(test)]
+pub(crate) fn tests_set_attributes(path: &std::path::Path, attrs: u32) {
+    set_attributes(&path.to_string_lossy(), attrs).unwrap();
+}
+
 /// One pass over the archive in its stored order, for formats that can only be read
 /// front to back (compressed tar, solid 7z). `wanted` picks the entries to hand to `f`
 /// (by locator); `f` gets the item number and the entry's data, and returns false to stop.

@@ -11,6 +11,7 @@ mod rar_reader;
 mod sevenz_reader;
 mod tar_reader;
 mod zip_reader;
+pub mod zip_write;
 
 pub use cache::{forget_password, index_for};
 pub use index::{ArchiveIndex, IndexEntry, LinkKind, Locator, build_index};
