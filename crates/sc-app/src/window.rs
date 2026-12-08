@@ -198,9 +198,20 @@ enum OpenKind {
 /// A finished temp extraction: panel, what to do, the file (or HRESULT), the entry name.
 struct Extracted {
     panel: usize,
+    /// Matches `Opening::token` while the request is still the panel's current one.
+    token: u64,
     kind: OpenKind,
     result: std::result::Result<WPath, i32>,
     name: Vec<u16>,
+}
+
+/// The open-from-archive request a panel is waiting for (one at a time).
+struct Opening {
+    token: u64,
+    /// The tab's listing generation when it started: a result for a tab that has moved
+    /// on since (navigated, refreshed) is dropped.
+    generation: u64,
+    ctl: Arc<sc_core::copy::file::Control>,
 }
 
 /// HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND): a folder the archive does not have.
@@ -451,6 +462,8 @@ struct MainWindow {
     /// Results of extracting files opened from archives (Enter, F3, F4).
     extract_tx: std::sync::mpsc::Sender<Extracted>,
     extract_rx: std::sync::mpsc::Receiver<Extracted>,
+    /// Per panel: the extraction Enter/F3/F4 inside an archive is waiting for.
+    opening: RefCell<[Option<Opening>; PANELS]>,
     /// Right button held on a list (TC-style: short press marks, drag marks a range,
     /// long press opens the context menu).
     right_press: Cell<Option<RightPress>>,
@@ -584,6 +597,7 @@ pub fn run() -> Result<()> {
         known_archives: RefCell::new(Vec::new()),
         extract_tx,
         extract_rx,
+        opening: RefCell::new([None, None]),
         right_press: Cell::new(None),
         slow_click: Cell::new(None),
         inline_rename: RefCell::new(None),
@@ -1890,6 +1904,7 @@ impl MainWindow {
     /// Starts listing `path` in panel `idx`. The current listing stays visible until the
     /// first result arrives (or, for a quiet refresh, until the listing is complete).
     fn navigate(&self, idx: usize, path: WPath, opts: NavOpts) {
+        self.cancel_opening(idx);
         let archive = self.archive_location(&path);
         let request = {
             let hide = !self.settings.borrow().show_hidden;
@@ -1984,15 +1999,25 @@ impl MainWindow {
             inner.push(u16::from(b'\\'));
         }
         inner.extend_from_slice(&name);
+        // A new request replaces a waiting one (F3 pressed again, or on another file).
+        self.cancel_opening(idx);
         self.set_error(
             idx,
-            format!("Extracting {}...", String::from_utf16_lossy(&name)),
+            format!("Extracting {}... (Esc cancels)", String::from_utf16_lossy(&name)),
         );
+        let token = self.next_generation();
+        let ctl = Arc::new(sc_core::copy::file::Control::default());
+        self.opening.borrow_mut()[idx] = Some(Opening {
+            token,
+            generation: self.panels[idx].st().generation,
+            ctl: ctl.clone(),
+        });
         let tx = self.extract_tx.clone();
         let hwnd_raw = self.hwnd().0 as isize;
-        archive_temp::extract_for_open(loc.archive, inner, move |result| {
+        archive_temp::extract_for_open(loc.archive, inner, ctl, move |result| {
             let _ = tx.send(Extracted {
                 panel: idx,
+                token,
                 kind,
                 result,
                 name,
@@ -2001,14 +2026,39 @@ impl MainWindow {
         });
     }
 
+    /// Cancels the panel's waiting open-from-archive, if any; true if there was one.
+    fn cancel_opening(&self, idx: usize) -> bool {
+        let Some(open) = self.opening.borrow_mut()[idx].take() else {
+            return false;
+        };
+        open.ctl.cancel();
+        self.panels[idx].st_mut().error = None;
+        self.invalidate_chrome(idx);
+        true
+    }
+
     fn on_extracted(&self) {
         while let Ok(done) = self.extract_rx.try_recv() {
             let idx = done.panel;
-            let shown = String::from_utf16_lossy(&done.name);
+            // Only the panel's current request counts, and only while its tab is still
+            // where it was (a late viewer for a file the user has left is a surprise).
+            let current = {
+                let mut opening = self.opening.borrow_mut();
+                let matches = opening[idx].as_ref().is_some_and(|o| o.token == done.token);
+                matches.then(|| opening[idx].take()).flatten()
+            };
+            let Some(open) = current else {
+                continue;
+            };
             self.panels[idx].st_mut().error = None;
             self.invalidate_chrome(idx);
+            if open.generation != self.panels[idx].st().generation {
+                continue;
+            }
+            let shown = String::from_utf16_lossy(&done.name);
             let path = match done.result {
                 Ok(path) => path,
+                Err(sc_core::copy::file::E_ABORTED) => continue,
                 Err(hr) => {
                     let text = sc_core::archive::error_text(hr).map_or_else(
                         || windows::core::Error::from_hresult(HRESULT(hr)).message(),
@@ -2702,6 +2752,9 @@ impl MainWindow {
                 // TC: Ctrl+Down opens the command line history.
                 self.focus_cmd_line();
                 cmdbar::show_dropdown(self.combo.get());
+            }
+            VK_ESCAPE if plain && !shift && self.opening.borrow()[idx].is_some() => {
+                self.cancel_opening(idx);
             }
             VK_ESCAPE if plain && !shift && !self.cmd_text().is_empty() => {
                 cmdbar::set_text(self.combo.get(), "")

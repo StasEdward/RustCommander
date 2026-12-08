@@ -120,6 +120,7 @@ Same dev PC. Release build of the committed `crates/sc-core/examples/archive_ben
 | zip, 10,000 small files in 100 folders (1.4 MB) | 36 ms |
 | tar.gz, 1,024 x 1 MiB files (1 GiB uncompressed, 950 MB compressed) | 2,262 ms |
 
+- Re-measured after adding the tar header guard (review fix): 37 ms and 2,293 ms, within noise.
 - A zip lists from its central directory, so the time grows with the entry count, not the data size.
-- A tar.gz has no directory: listing has to decompress the whole stream (about 450 MB/s here, single-threaded gzip). The listing runs on a worker thread and can be cancelled, and the index is cached (8 archives, checked against size and modified time), so going back into the same archive is instant.
+- A tar.gz has no directory: listing has to decompress the whole stream (about 450 MB/s here, single-threaded gzip). The listing runs on a worker thread (leaving the archive drops its result; the read itself runs to the end), and the index is cached (8 archives, checked against size and modified time), so going back into the same archive is instant.
 - Release exe: 1,150,464 bytes before (commit 9976e16), 1,911,808 bytes after (+761,344 bytes, +66%). The growth is the decompressors (deflate, deflate64, bzip2, LZMA/XZ, 7z), all pure Rust; the exe still needs no DLLs beyond Windows.

@@ -5,6 +5,7 @@
 //! crashed are removed at the next start. A repeated F3 on the same entry of an unchanged
 //! archive reuses the file already extracted.
 
+use sc_core::copy::file::Control;
 use sc_core::path::WPath;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -22,11 +23,20 @@ pub struct Key {
     pub inner: String,
 }
 
+/// Size and modified time of a temp file: a copy edited since (F4) is not reused.
+type FileStamp = (u64, SystemTime);
+
+fn stamp(file: &std::path::Path) -> Option<FileStamp> {
+    let md = std::fs::metadata(file).ok()?;
+    Some((md.len(), md.modified().ok()?))
+}
+
 pub struct TempArea {
     root: PathBuf,
     pid: u32,
     next: AtomicU64,
-    reuse: Mutex<HashMap<Key, PathBuf>>,
+    /// Earlier extractions: the file and its size and mtime right after extraction.
+    reuse: Mutex<HashMap<Key, (PathBuf, FileStamp)>>,
 }
 
 impl TempArea {
@@ -67,15 +77,20 @@ impl TempArea {
         }
     }
 
-    /// The file of an earlier extraction with the same key, if it is still there.
+    /// The file of an earlier extraction with the same key, if it is still there as it
+    /// was extracted.
     pub fn cached(&self, key: &Key) -> Option<PathBuf> {
         let reuse = self.reuse.lock().unwrap_or_else(|e| e.into_inner());
-        reuse.get(key).filter(|f| f.is_file()).cloned()
+        let (file, was) = reuse.get(key)?;
+        (stamp(file).as_ref() == Some(was)).then(|| file.clone())
     }
 
     pub fn remember(&self, key: Key, file: PathBuf) {
+        let Some(now) = stamp(&file) else {
+            return;
+        };
         let mut reuse = self.reuse.lock().unwrap_or_else(|e| e.into_inner());
-        reuse.insert(key, file);
+        reuse.insert(key, (file, now));
     }
 
     /// Removes this process's folder (best effort: a file still open stays).
@@ -129,26 +144,36 @@ pub fn cleanup_stale_at_start() {
 const E_DISK_FULL: i32 = 0x8007_0070_u32 as i32;
 
 /// Extracts `inner` from `archive` into a fresh temp folder on a worker thread and calls
-/// `done` there with the file's path (or an HRESULT).
+/// `done` there with the file's path (or an HRESULT). `ctl.cancel()` stops it (E_ABORTED).
 pub fn extract_for_open(
     archive: WPath,
     inner: Vec<u16>,
+    ctl: std::sync::Arc<Control>,
     done: impl FnOnce(Result<WPath, i32>) + Send + 'static,
 ) {
     let spawned = std::thread::Builder::new()
         .name("sc-archive-open".into())
-        .spawn(move || done(extract_now(&archive, &inner)));
+        .spawn(move || done(extract_now_in(TempArea::global(), &archive, &inner, &ctl)));
     if let Err(e) = spawned {
         eprintln!("failed to spawn archive extraction thread: {e}");
     }
 }
 
-fn extract_now(archive: &WPath, inner: &[u16]) -> Result<WPath, i32> {
+fn extract_now_in(
+    area: &TempArea,
+    archive: &WPath,
+    inner: &[u16],
+    ctl: &Control,
+) -> Result<WPath, i32> {
     use sc_core::archive::extract::{extract_entry, free_space_ok};
-    use sc_core::copy::file::{Control, Counters};
-    let area = TempArea::global();
-    let cancel = std::sync::atomic::AtomicBool::new(false);
-    let index = sc_core::archive::index_for(archive, &cancel)?;
+    use sc_core::copy::file::{Counters, E_ABORTED};
+    if ctl.is_cancelled() {
+        return Err(E_ABORTED);
+    }
+    let index = sc_core::archive::index_for(archive, &ctl.cancel)?;
+    if ctl.is_cancelled() {
+        return Err(E_ABORTED);
+    }
     let entry = index.get(inner).ok_or(0x8007_0002_u32 as i32)?;
     let wide = archive.to_extended();
     let md = std::fs::metadata(String::from_utf16_lossy(
@@ -181,7 +206,7 @@ fn extract_now(archive: &WPath, inner: &[u16]) -> Result<WPath, i32> {
         &index,
         inner,
         &dst,
-        &Control::default(),
+        ctl,
         &Counters::default(),
     )?;
     area.remember(key, PathBuf::from(dst.to_string_lossy()));
@@ -243,6 +268,31 @@ mod tests {
         );
         std::fs::remove_file(&file).unwrap();
         assert_eq!(area.cached(&key(100)), None, "file gone: extract again");
+    }
+
+    #[test]
+    fn temp_reuse_refuses_an_edited_copy() {
+        // F4 edits the temp copy; a later F3 must not show those bytes as the archive's.
+        let r = Root::new("edited");
+        let area = TempArea::new(r.0.clone(), 4242);
+        let file = area.fresh_dir().unwrap().join("f.txt");
+        std::fs::write(&file, "from the archive").unwrap();
+        area.remember(key(100), file.clone());
+        assert_eq!(area.cached(&key(100)), Some(file.clone()));
+        std::fs::write(&file, "edited by the user").unwrap();
+        assert_eq!(area.cached(&key(100)), None);
+    }
+
+    #[test]
+    fn cancelled_open_does_nothing() {
+        let r = Root::new("cancel");
+        let area = TempArea::new(r.0.clone(), 4242);
+        let ctl = Control::default();
+        ctl.cancel();
+        let archive = WPath::parse(&r.0.join("none.zip").to_string_lossy()).unwrap();
+        let got = extract_now_in(&area, &archive, &[u16::from(b'f')], &ctl);
+        assert_eq!(got, Err(sc_core::copy::file::E_ABORTED));
+        assert!(!r.0.join("4242").exists(), "no temp folder made");
     }
 
     #[test]

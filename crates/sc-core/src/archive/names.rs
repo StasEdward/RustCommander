@@ -3,6 +3,10 @@
 //! write outside a target folder (zip-slip, absolute paths, drives, `..`), hit a device
 //! (CON, NUL, COM1…), an alternate data stream (`:`), or a name Windows trims.
 
+/// Deeper entries are left out: no real archive nests this far, and a hostile one could
+/// otherwise exhaust the stack of the code that walks the folder tree.
+pub const MAX_DEPTH: usize = 512;
+
 /// Splits `raw` on `/` and `\`, drops empty, `.`, `..` and drive (`C:`) components, and
 /// sanitizes the rest. None when nothing is left (the entry is not shown).
 pub fn normalize(raw: &str) -> Option<Vec<String>> {
@@ -11,7 +15,7 @@ pub fn normalize(raw: &str) -> Option<Vec<String>> {
         .filter(|c| !c.is_empty() && *c != "." && *c != ".." && !is_drive(c))
         .map(sanitize_component)
         .collect();
-    (!parts.is_empty()).then_some(parts)
+    (!parts.is_empty() && parts.len() <= MAX_DEPTH).then_some(parts)
 }
 
 /// `C:` and similar: a drive letter, never a real name inside an archive.
@@ -58,6 +62,14 @@ mod tests {
 
     fn v(parts: &[&str]) -> Option<Vec<String>> {
         Some(parts.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn normalize_refuses_absurd_depth() {
+        let deep = "a/".repeat(MAX_DEPTH) + "f";
+        assert_eq!(normalize(&deep), None, "deeper than MAX_DEPTH");
+        let ok = "a/".repeat(MAX_DEPTH - 1) + "f";
+        assert_eq!(normalize(&ok).map(|c| c.len()), Some(MAX_DEPTH));
     }
 
     #[test]

@@ -675,6 +675,8 @@ struct Job<'a> {
     totals: Mutex<Totals>,
     /// The archive the sources are extracted from, with its index.
     archive: Option<(WPath, Arc<crate::archive::ArchiveIndex>)>,
+    /// Parsed zip directories of `archive`, shared by the lanes.
+    zips: crate::archive::extract::ZipPool,
 }
 
 impl<'a> Job<'a> {
@@ -755,6 +757,7 @@ impl<'a> Job<'a> {
             hand_over: AtomicBool::new(false),
             totals: Mutex::new(Totals::default()),
             archive: None,
+            zips: crate::archive::extract::ZipPool::default(),
         }
     }
 
@@ -947,6 +950,7 @@ impl<'a> Job<'a> {
             archive,
             index,
             &|l| first.get(l).copied(),
+            &|| !self.ctl().wait_if_paused() || self.ctl().is_cancelled(),
             &mut |i, r| {
                 if !self.ctl().wait_if_paused() {
                     return Ok(false);
@@ -1085,13 +1089,14 @@ impl<'a> Job<'a> {
             None => {
                 #[cfg(test)]
                 self.sh.archive_singles.fetch_add(1, Ordering::SeqCst);
-                crate::archive::extract::extract_entry(
+                crate::archive::extract::extract_entry_with(
                     archive,
                     index,
                     inner,
                     dst,
                     self.ctl(),
                     &lane.counters,
+                    &self.zips,
                 )
             }
         }

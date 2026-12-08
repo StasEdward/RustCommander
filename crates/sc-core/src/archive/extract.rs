@@ -9,7 +9,6 @@ use super::{
 use crate::copy::file::{Control, Counters, E_ABORTED};
 use crate::entry::{ATTR_HIDDEN, ATTR_READONLY, ATTR_SYSTEM};
 use crate::path::WPath;
-use std::collections::HashMap;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::sync::atomic::Ordering;
 
@@ -18,6 +17,31 @@ pub const E_LINK_NOT_COPIED: i32 = 0xA000_0014_u32 as i32;
 
 /// Bytes moved per read/write; pause and cancel are checked between chunks.
 pub const CHUNK: usize = 256 << 10;
+
+type ZipReader = zip::ZipArchive<BufReader<std::fs::File>>;
+
+/// Parsed zip central directories of one archive, kept for reuse: a job's lanes take one,
+/// extract, and give it back, so a large zip is not re-parsed for every file.
+#[derive(Default)]
+pub struct ZipPool {
+    free: std::sync::Mutex<Vec<ZipReader>>,
+}
+
+impl ZipPool {
+    fn take(&self) -> Option<ZipReader> {
+        self.free
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+    }
+
+    fn give(&self, za: ZipReader) {
+        self.free
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(za);
+    }
+}
 
 /// Extracts the file at `inner` to `dst`, which must not exist. A failed or cancelled
 /// extraction leaves no file behind and adds nothing to `counters.bytes_done`.
@@ -29,14 +53,38 @@ pub fn extract_entry(
     ctl: &Control,
     counters: &Counters,
 ) -> Result<(), i32> {
+    extract_entry_with(archive, index, inner, dst, ctl, counters, &ZipPool::default())
+}
+
+/// `extract_entry` reusing parsed zips from `zips` (one pool per archive).
+pub fn extract_entry_with(
+    archive: &WPath,
+    index: &ArchiveIndex,
+    inner: &[u16],
+    dst: &WPath,
+    ctl: &Control,
+    counters: &Counters,
+    zips: &ZipPool,
+) -> Result<(), i32> {
     let entry = index.get(inner).ok_or(E_NOT_FOUND)?;
     check_extractable(entry)?;
     match entry.locator {
         Locator::Zip(i) => {
-            let file = open_read(archive).map_err(|e| io_hr(&e))?;
-            let mut za = zip::ZipArchive::new(BufReader::new(file)).map_err(|_| E_DAMAGED)?;
-            let mut f = za.by_index(i).map_err(|e| map_zip_err(&e))?;
-            write_entry(&mut f, entry, archive, dst, ctl, counters)
+            let mut za = match zips.take() {
+                Some(za) => za,
+                None => {
+                    let file = open_read(archive).map_err(|e| io_hr(&e))?;
+                    #[cfg(test)]
+                    ZIP_PARSES.with(|n| n.set(n.get() + 1));
+                    zip::ZipArchive::new(BufReader::new(file)).map_err(|_| E_DAMAGED)?
+                }
+            };
+            let result = match za.by_index(i) {
+                Ok(mut f) => write_entry(&mut f, entry, archive, dst, ctl, counters),
+                Err(e) => Err(map_zip_err(&e)),
+            };
+            zips.give(za);
+            result
         }
         Locator::Tar { data_offset, .. } if index.format == Format::Tar => {
             let mut file = BufReader::new(open_read(archive).map_err(|e| io_hr(&e))?);
@@ -51,26 +99,23 @@ pub fn extract_entry(
                 counters,
             )
         }
-        Locator::Tar { ordinal, .. } => {
-            let mut tar = tar::Archive::new(tar_reader::open_stream(archive, index.format)?);
-            let mut entries = tar.entries().map_err(|_| E_DAMAGED)?;
-            let ordinal = usize::try_from(ordinal).map_err(|_| E_DAMAGED)?;
-            let mut e = entries
-                .nth(ordinal)
-                .ok_or(E_DAMAGED)?
-                .map_err(|_| E_DAMAGED)?;
-            write_entry(&mut e, entry, archive, dst, ctl, counters)
-        }
-        Locator::SevenZ(i) => {
+        Locator::Tar { .. } | Locator::SevenZ(_) => {
+            // Compressed tar and 7z can only be read front to back: one pass that stops at
+            // this entry (or at Cancel).
             let mut result = Err(E_DAMAGED);
-            for_each_7z(
+            for_each_in_order(
                 archive,
-                &|l| (*l == Locator::SevenZ(i)).then_some(0),
+                index,
+                &|l| (*l == entry.locator).then_some(0),
+                &|| ctl.is_cancelled(),
                 &mut |_, r| {
                     result = write_entry(r, entry, archive, dst, ctl, counters);
                     Ok(false)
                 },
             )?;
+            if ctl.is_cancelled() {
+                return Err(E_ABORTED);
+            }
             result
         }
         Locator::Missing | Locator::Folder => Err(E_DAMAGED),
@@ -108,46 +153,87 @@ fn os_path(path: &WPath) -> String {
     String::from_utf16_lossy(&wide[..wide.len().saturating_sub(1)])
 }
 
-/// One pass over a 7z archive, mapping each decoded entry back to its file index.
+/// One pass over a 7z archive. Blocks without a wanted entry are skipped, and the pass
+/// stops after the last wanted entry or when `stop` says so.
 fn for_each_7z(
     archive: &WPath,
     wanted: &dyn Fn(&Locator) -> Option<usize>,
+    stop: &dyn Fn() -> bool,
     f: &mut dyn FnMut(usize, &mut dyn Read) -> Result<bool, i32>,
 ) -> Result<(), i32> {
+    use sevenz_rust2::EntryDecision;
     let file = BufReader::new(open_read(archive).map_err(|e| io_hr(&e))?);
     #[cfg(test)]
     STREAM_OPENS.with(|n| n.set(n.get() + 1));
     let mut reader = sevenz_rust2::ArchiveReader::new(file, sevenz_rust2::Password::empty())
         .map_err(|e| sevenz_reader::map_err(&e))?;
-    // The decoder hands out entries by reference; find each one's index by name and by
-    // how many earlier entries had the same name.
-    let mut by_name: HashMap<(String, usize), usize> = HashMap::new();
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    for (i, e) in reader.archive().files.iter().enumerate() {
-        let k = seen.entry(e.name.clone()).or_insert(0);
-        by_name.insert((e.name.clone(), *k), i);
-        *k += 1;
+    let (items, block_of, base) = {
+        let a = reader.archive();
+        let items: Vec<Option<usize>> = (0..a.files.len())
+            .map(|i| wanted(&Locator::SevenZ(i)))
+            .collect();
+        (items, a.stream_map.file_block_index.clone(), a.files.as_ptr() as usize)
+    };
+    let mut block_wanted = vec![false; block_of.iter().flatten().max().map_or(0, |m| m + 1)];
+    for (i, item) in items.iter().enumerate() {
+        if let (Some(_), Some(Some(b))) = (item, block_of.get(i)) {
+            block_wanted[*b] = true;
+        }
     }
-    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut remaining = items.iter().flatten().count();
+    let entry_size = std::mem::size_of::<sevenz_rust2::ArchiveEntry>();
     let mut failure = None;
     reader
-        .for_each_entries(|e, r| {
-            let k = seen.entry(e.name.clone()).or_insert(0);
-            let index = by_name.get(&(e.name.clone(), *k)).copied();
-            *k += 1;
-            let Some(item) = index.and_then(|i| wanted(&Locator::SevenZ(i))) else {
-                return Ok(true);
+        .for_each_entries_with_decision(|e, r| {
+            #[cfg(test)]
+            ENTRIES_SEEN.with(|n| n.set(n.get() + 1));
+            if remaining == 0 || stop() {
+                return Ok(EntryDecision::Stop);
+            }
+            // The decoder hands out references into `archive().files`: the offset is the index.
+            let index = (e as *const sevenz_rust2::ArchiveEntry as usize)
+                .checked_sub(base)
+                .map(|off| off / entry_size)
+                .filter(|&i| i < items.len());
+            let Some(i) = index else {
+                return Ok(EntryDecision::Continue);
             };
+            let Some(item) = items[i] else {
+                let block = block_of.get(i).copied().flatten();
+                if block.is_none_or(|b| !block_wanted[b]) {
+                    return Ok(EntryDecision::SkipBlock);
+                }
+                // A solid block: what comes before a wanted entry must be decoded.
+                return Ok(if drain(r, stop) { EntryDecision::Continue } else { EntryDecision::Stop });
+            };
+            remaining -= 1;
             match f(item, r) {
-                Ok(go_on) => Ok(go_on),
+                Ok(true) if remaining > 0 => Ok(EntryDecision::Continue),
+                Ok(_) => Ok(EntryDecision::Stop),
                 Err(hr) => {
                     failure = Some(hr);
-                    Ok(false)
+                    Ok(EntryDecision::Stop)
                 }
             }
         })
         .map_err(|e| sevenz_reader::map_err(&e))?;
     failure.map_or(Ok(()), Err)
+}
+
+/// Reads `r` to its end in chunks, giving up when `stop` says so; true when it got there.
+fn drain(r: &mut dyn Read, stop: &dyn Fn() -> bool) -> bool {
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        if stop() {
+            return false;
+        }
+        match r.read(&mut buf) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return true, // the decoder reports the damage itself
+        }
+    }
 }
 
 /// Writes the data of `entry` from `src` to `dst` (which must not exist): at most the
@@ -219,7 +305,7 @@ fn stream(
     Ok(out)
 }
 
-/// Date, Mark of the Web and attributes, in an order that leaves a read-only file
+/// Date, Mark of the Web (where the volume can hold it) and attributes, in an order that leaves a read-only file
 /// writable until its last step.
 fn finish(out: std::fs::File, entry: &IndexEntry, archive: &WPath, dst: &str) -> Result<(), i32> {
     let mtime = entry.entry.mtime;
@@ -230,7 +316,16 @@ fn finish(out: std::fs::File, entry: &IndexEntry, archive: &WPath, dst: &str) ->
     out.sync_data().ok();
     drop(out);
     if let Ok(zone) = std::fs::read(format!("{}:Zone.Identifier", os_path(archive))) {
-        std::fs::write(format!("{dst}:Zone.Identifier"), zone).map_err(|e| io_hr(&e))?;
+        let stream = format!("{dst}:Zone.Identifier");
+        #[cfg(test)]
+        let stream = if FAIL_MOTW.with(std::cell::Cell::get) {
+            format!("{dst}\\not-a-folder:Zone.Identifier")
+        } else {
+            stream
+        };
+        // Best effort, as in Explorer: volumes without streams (FAT32, exFAT, some shares)
+        // cannot hold it, and failing every file there would make extraction useless.
+        let _ = std::fs::write(stream, zone);
     }
     let keep = entry.entry.attrs & (ATTR_READONLY | ATTR_HIDDEN | ATTR_SYSTEM);
     if keep != 0 {
@@ -274,14 +369,18 @@ pub fn for_each_in_order(
     archive: &WPath,
     index: &ArchiveIndex,
     wanted: &dyn Fn(&Locator) -> Option<usize>,
+    stop: &dyn Fn() -> bool,
     f: &mut dyn FnMut(usize, &mut dyn Read) -> Result<bool, i32>,
 ) -> Result<(), i32> {
     match index.format {
-        Format::SevenZ => for_each_7z(archive, wanted, f),
+        Format::SevenZ => for_each_7z(archive, wanted, stop, f),
         Format::Zip => {
             let file = open_read(archive).map_err(|e| io_hr(&e))?;
             let mut za = zip::ZipArchive::new(BufReader::new(file)).map_err(|_| E_DAMAGED)?;
             for i in 0..za.len() {
+                if stop() {
+                    break;
+                }
                 let Some(item) = wanted(&Locator::Zip(i)) else {
                     continue;
                 };
@@ -293,19 +392,37 @@ pub fn for_each_in_order(
             Ok(())
         }
         _ => {
+            let mut remaining = index.wanted_count(wanted);
+            if remaining == 0 {
+                return Ok(());
+            }
             #[cfg(test)]
             STREAM_OPENS.with(|n| n.set(n.get() + 1));
             let mut tar = tar::Archive::new(tar_reader::open_stream(archive, index.format)?);
             for (ordinal, e) in tar.entries().map_err(|_| E_DAMAGED)?.enumerate() {
+                if stop() {
+                    break;
+                }
+                #[cfg(test)]
+                ENTRIES_SEEN.with(|n| n.set(n.get() + 1));
                 let mut e = e.map_err(|_| E_DAMAGED)?;
                 let locator = Locator::Tar {
                     ordinal: ordinal as u64,
                     data_offset: e.raw_file_position(),
                 };
-                if let Some(item) = wanted(&locator)
-                    && !f(item, &mut e)?
-                {
-                    break;
+                match wanted(&locator) {
+                    Some(item) => {
+                        remaining -= 1;
+                        if !f(item, &mut e)? || remaining == 0 {
+                            break;
+                        }
+                    }
+                    // Skip the data here, in chunks, so Cancel is seen inside large entries.
+                    None => {
+                        if !drain(&mut e, stop) {
+                            break;
+                        }
+                    }
                 }
             }
             Ok(())
@@ -351,6 +468,12 @@ fn available_bytes(_: &WPath) -> Option<u64> {
 thread_local! {
     /// Decoders opened by this thread (each pass runs on the caller's thread).
     static STREAM_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Zip central directories parsed for single extractions.
+    static ZIP_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Entries a one-pass read has looked at (wanted or not).
+    static ENTRIES_SEEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Makes the Mark of the Web write fail, as on a volume without streams.
+    static FAIL_MOTW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -549,6 +672,25 @@ mod tests {
     }
 
     #[test]
+    fn motw_write_failure_keeps_the_file() {
+        // FAT32/exFAT sticks and some shares have no alternate data streams.
+        let t = TempDir::new("x-motw-fat");
+        let zp = t.file("dl.zip");
+        make_zip(&zp);
+        std::fs::write(
+            format!("{}:Zone.Identifier", zp.display()),
+            "[ZoneTransfer]\r\nZoneId=3\r\n",
+        )
+        .unwrap();
+        let dst = t.file("d.txt");
+        FAIL_MOTW.with(|f| f.set(true));
+        let r = extract(&zp, "d.txt", &dst);
+        FAIL_MOTW.with(|f| f.set(false));
+        assert_eq!(r, Ok(()));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"dd");
+    }
+
+    #[test]
     fn sequential_extracts_tar_gz_in_one_pass() {
         let t = TempDir::new("x-seq");
         let mut b = tar::Builder::new(Vec::new());
@@ -580,6 +722,7 @@ mod tests {
             &wpath(&gp),
             &ix,
             &|l| pick.iter().position(|p| p == l),
+            &|| false,
             &mut |item, r| {
                 let mut s = String::new();
                 r.read_to_string(&mut s).unwrap();
@@ -600,6 +743,162 @@ mod tests {
         );
     }
 
+    fn tgz_of(t: &TempDir, n: usize) -> std::path::PathBuf {
+        let mut b = tar::Builder::new(Vec::new());
+        for i in 0..n {
+            let data = format!("file {i}");
+            let mut h = tar::Header::new_ustar();
+            h.set_size(data.len() as u64);
+            h.set_cksum();
+            b.append_data(&mut h, format!("f{i}.txt"), data.as_bytes())
+                .unwrap();
+        }
+        let gp = t.file("n.tar.gz");
+        let mut e = flate2::write::GzEncoder::new(
+            std::fs::File::create(&gp).unwrap(),
+            flate2::Compression::default(),
+        );
+        e.write_all(&b.into_inner().unwrap()).unwrap();
+        e.finish().unwrap();
+        gp
+    }
+
+    fn seen() -> usize {
+        ENTRIES_SEEN.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn one_pass_tar_stops_after_last_wanted() {
+        let t = TempDir::new("x-stop-tar");
+        let gp = tgz_of(&t, 6);
+        let ix = index_of(&gp);
+        let want = ix.get(&w("f1.txt")).unwrap().locator;
+        let before = seen();
+        let mut got = 0;
+        for_each_in_order(
+            &wpath(&gp),
+            &ix,
+            &|l| (*l == want).then_some(0),
+            &|| false,
+            &mut |_, _| {
+                got += 1;
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(got, 1);
+        assert_eq!(seen() - before, 2, "f0, f1, then stop");
+    }
+
+    #[test]
+    fn one_pass_7z_stops_after_last_wanted() {
+        // make_7z writes one block per file, so later blocks need not be decoded.
+        let t = TempDir::new("x-stop-7z");
+        let sp = t.file("t.7z");
+        crate::archive::index::tests::make_7z(&sp);
+        let ix = index_of(&sp);
+        let want = ix.get(&w("a\\b\\c.txt")).unwrap().locator;
+        let before = seen();
+        let mut got = Vec::new();
+        for_each_in_order(
+            &wpath(&sp),
+            &ix,
+            &|l| (*l == want).then_some(0),
+            &|| false,
+            &mut |_, r| {
+                let mut v = Vec::new();
+                r.read_to_end(&mut v).unwrap();
+                got.push(v);
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(got, [b"hello c".to_vec()]);
+        let looked = seen() - before;
+        assert!(looked <= 2, "stopped after the wanted file ({looked} seen)");
+    }
+
+    #[test]
+    fn one_pass_stops_when_cancelled() {
+        let t = TempDir::new("x-stop-cancel");
+        let gp = tgz_of(&t, 6);
+        let ix = index_of(&gp);
+        let want: Vec<Locator> = ["f1.txt", "f4.txt"]
+            .iter()
+            .map(|n| ix.get(&w(n)).unwrap().locator)
+            .collect();
+        let cancelled = std::cell::Cell::new(false);
+        let before = seen();
+        let mut got = Vec::new();
+        for_each_in_order(
+            &wpath(&gp),
+            &ix,
+            &|l| want.iter().position(|p| p == l),
+            &|| cancelled.get(),
+            &mut |i, _| {
+                got.push(i);
+                cancelled.set(true); // the user presses Cancel during the first file
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(got, [0]);
+        assert_eq!(seen() - before, 2, "no entry looked at after Cancel");
+    }
+
+    #[test]
+    fn extract_entry_honours_cancel_in_streams() {
+        let t = TempDir::new("x-cancel-walk");
+        let gp = tgz_of(&t, 6);
+        let ix = index_of(&gp);
+        let ctl = Control::default();
+        ctl.cancel();
+        let dst = t.file("f5.txt");
+        let before = seen();
+        let r = extract_entry(
+            &wpath(&gp),
+            &ix,
+            &w("f5.txt"),
+            &wpath(&dst),
+            &ctl,
+            &Counters::default(),
+        );
+        assert_eq!(r, Err(crate::copy::file::E_ABORTED));
+        assert_eq!(seen() - before, 0, "nothing decoded after Cancel");
+        assert!(!dst.exists());
+    }
+
+    #[test]
+    fn zip_central_directory_parsed_once_per_pool() {
+        let t = TempDir::new("x-pool");
+        let zp = t.file("many.zip");
+        {
+            let mut z = zip::ZipWriter::new(std::fs::File::create(&zp).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            for i in 0..20 {
+                z.start_file(format!("f{i}.txt"), o).unwrap();
+                z.write_all(b"x").unwrap();
+            }
+            z.finish().unwrap();
+        }
+        let ix = index_of(&zp);
+        let pool = ZipPool::default();
+        let before = ZIP_PARSES.with(std::cell::Cell::get);
+        for i in 0..20 {
+            extract_entry_with(
+                &wpath(&zp),
+                &ix,
+                &w(&format!("f{i}.txt")),
+                &wpath(&t.file(&format!("o{i}.txt"))),
+                &Control::default(),
+                &Counters::default(),
+                &pool,
+            )
+            .unwrap();
+        }
+        assert_eq!(ZIP_PARSES.with(std::cell::Cell::get) - before, 1);
+    }
+
     #[test]
     fn sequential_7z_in_one_pass() {
         let t = TempDir::new("x-seq7");
@@ -615,6 +914,7 @@ mod tests {
             &wpath(&sp),
             &ix,
             &|l| want.iter().position(|p| p == l),
+            &|| false,
             &mut |i, r| {
                 let mut v = Vec::new();
                 r.read_to_end(&mut v).unwrap();

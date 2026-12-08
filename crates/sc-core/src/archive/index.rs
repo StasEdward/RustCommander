@@ -71,6 +71,8 @@ pub struct ArchiveIndex {
     pub format: Format,
     /// Folder (upper-cased inner path, "" = root) → its entries.
     folders: HashMap<Vec<u16>, Vec<IndexEntry>>,
+    /// Folder → upper-cased entry name → position in `folders`, for `get`.
+    names: HashMap<Vec<u16>, HashMap<Vec<u16>, usize>>,
 }
 
 const SEP: u16 = b'\\' as u16;
@@ -133,6 +135,17 @@ impl ArchiveIndex {
             .sum()
     }
 
+    /// How many distinct data locations `wanted` picks (a one-pass read can stop after them).
+    pub fn wanted_count(&self, wanted: &dyn Fn(&Locator) -> Option<usize>) -> usize {
+        self.folders
+            .values()
+            .flatten()
+            .map(|e| e.locator)
+            .filter(|l| wanted(l).is_some())
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    }
+
     /// The entry at `inner` (a file or folder), if any.
     pub fn get(&self, inner: &[u16]) -> Option<&IndexEntry> {
         let split = inner.iter().rposition(|&c| c == SEP);
@@ -140,10 +153,9 @@ impl ArchiveIndex {
             Some(i) => (&inner[..i], &inner[i + 1..]),
             None => (&inner[..0], inner),
         };
-        let key = upper(name);
-        self.list(parent)?
-            .iter()
-            .find(|e| upper(&e.entry.name) == key)
+        let folder = upper(parent);
+        let at = *self.names.get(&folder)?.get(&upper(name))?;
+        self.folders.get(&folder)?.get(at)
     }
 }
 
@@ -262,7 +274,22 @@ pub(crate) fn from_raw(format: Format, raw: Vec<RawEntry>) -> ArchiveIndex {
     }
     let mut folders = HashMap::new();
     emit(&root, &[], &mut folders);
-    ArchiveIndex { format, folders }
+    let names = folders
+        .iter()
+        .map(|(k, list)| {
+            let by_name = list
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (upper(&e.entry.name), i))
+                .collect();
+            (k.clone(), by_name)
+        })
+        .collect();
+    ArchiveIndex {
+        format,
+        folders,
+        names,
+    }
 }
 
 /// Gives a name not used yet in this folder (case-insensitive): `name`, or `name (2)`…
@@ -670,6 +697,122 @@ pub(crate) mod tests {
         );
         assert!(ix.get(&w("secret.txt")).unwrap().encrypted);
         let _ = E_ENCRYPTED;
+    }
+
+    #[test]
+    fn very_deep_entry_does_not_crash() {
+        // ~30,000 levels used to overflow the worker's stack in the recursive build.
+        let t = TempDir::new("deep");
+        let p = t.file("deep.zip");
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&p).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        z.start_file("a/".repeat(30_000) + "f.txt", o).unwrap();
+        z.write_all(b"x").unwrap();
+        z.start_file("ok.txt", o).unwrap();
+        z.write_all(b"y").unwrap();
+        z.finish().unwrap();
+        let ix = build_index(&wpath(&p), &AtomicBool::new(false)).unwrap();
+        let root: Vec<String> = ix
+            .list(&[])
+            .unwrap()
+            .iter()
+            .map(|e| String::from_utf16_lossy(&e.entry.name))
+            .collect();
+        assert_eq!(root, ["ok.txt"], "the absurd entry is left out");
+    }
+
+    /// A tar with one PAX header of `pax_len` bytes (a valid comment record), then a file.
+    fn tar_with_pax(pax_len: usize) -> Vec<u8> {
+        let fixed = "comment=".len() + 1;
+        let mut total = pax_len;
+        let body = loop {
+            let k = total - total.to_string().len() - 1 - fixed;
+            let rec = format!("{total} comment={}\n", "a".repeat(k));
+            if rec.len() == total {
+                break rec;
+            }
+            total = pax_len;
+            total += rec.len() - pax_len;
+        };
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_ustar();
+        h.set_entry_type(tar::EntryType::XHeader);
+        h.set_size(body.len() as u64);
+        h.set_cksum();
+        b.append_data(&mut h, "PaxHeader", body.as_bytes()).unwrap();
+        let mut h = tar::Header::new_ustar();
+        h.set_size(2);
+        h.set_cksum();
+        b.append_data(&mut h, "f.txt", &b"ff"[..]).unwrap();
+        b.into_inner().unwrap()
+    }
+
+    fn tgz(t: &TempDir, name: &str, tar: &[u8]) -> std::path::PathBuf {
+        let p = t.file(name);
+        let mut e = flate2::write::GzEncoder::new(
+            std::fs::File::create(&p).unwrap(),
+            flate2::Compression::fast(),
+        );
+        e.write_all(tar).unwrap();
+        e.finish().unwrap();
+        p
+    }
+
+    #[test]
+    fn oversized_metadata_header_is_damage() {
+        // The tar crate reads PAX and GNU long-name headers whole into memory: a tiny .tar.gz
+        // declaring gigabytes there would exhaust memory and abort the process.
+        let t = TempDir::new("pax-big");
+        let p = tgz(&t, "big.tar.gz", &tar_with_pax(2 << 20));
+        assert_eq!(
+            build_index(&wpath(&p), &AtomicBool::new(false)).err(),
+            Some(E_DAMAGED)
+        );
+        // Normal metadata headers still work.
+        let p = tgz(&t, "small.tar.gz", &tar_with_pax(300));
+        let ix = build_index(&wpath(&p), &AtomicBool::new(false)).unwrap();
+        assert!(ix.get(&w("f.txt")).is_some());
+    }
+
+    #[test]
+    fn long_names_and_pax_sizes_keep_the_stream_in_step() {
+        // GNU long names ('L') and a PAX size= override (data longer than the ustar field
+        // says) must not confuse the header guard.
+        let mut b = tar::Builder::new(Vec::new());
+        let long = format!("{}/{}.txt", "d".repeat(150), "n".repeat(120));
+        let mut h = tar::Header::new_gnu();
+        h.set_size(3);
+        h.set_cksum();
+        b.append_data(&mut h, &long, &b"abc"[..]).unwrap();
+        let rec = "13 size=1000\n";
+        let mut h = tar::Header::new_ustar();
+        h.set_entry_type(tar::EntryType::XHeader);
+        h.set_size(rec.len() as u64);
+        h.set_cksum();
+        b.append_data(&mut h, "PaxHeader", rec.as_bytes()).unwrap();
+        let mut h = tar::Header::new_ustar();
+        h.set_size(0); // the PAX record says 1000
+        h.set_cksum();
+        // Without into_inner(), which would add the end-of-archive blocks here.
+        let mut raw = b.get_ref().clone();
+        // The ustar header by hand, then 1000 bytes of data (2 blocks).
+        h.set_path("big.bin").unwrap();
+        h.set_cksum();
+        raw.extend_from_slice(h.as_bytes());
+        raw.extend(std::iter::repeat_n(7u8, 1024));
+        let mut h = tar::Header::new_ustar();
+        h.set_path("last.txt").unwrap();
+        h.set_size(1);
+        h.set_cksum();
+        raw.extend_from_slice(h.as_bytes());
+        raw.push(b'z');
+        raw.extend(std::iter::repeat_n(0u8, 511 + 1024));
+        let t = TempDir::new("pax-step");
+        let p = tgz(&t, "step.tar.gz", &raw);
+        let ix = build_index(&wpath(&p), &AtomicBool::new(false)).unwrap();
+        assert_eq!(ix.get(&w("big.bin")).unwrap().entry.size, 1000);
+        assert!(ix.get(&w("last.txt")).is_some(), "still in step after big.bin");
+        assert_eq!(ix.list(&w(&"d".repeat(150))).unwrap().len(), 1);
     }
 
     #[test]
