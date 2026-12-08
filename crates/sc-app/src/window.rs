@@ -3328,6 +3328,9 @@ impl MainWindow {
     /// history), the file mask and the overwrite mode; a plain name for a single item
     /// copies/renames it within the same folder, a relative path goes under the source folder.
     fn copy_or_move(&self, idx: usize, is_move: bool) {
+        if self.exiting.get() {
+            return; // exit is waiting for the running jobs to stop
+        }
         let Some((base, names)) = self.selection(idx) else {
             return;
         };
@@ -3403,6 +3406,11 @@ impl MainWindow {
     /// Starts a copy/move job (or queues it with `queue`) and opens its progress window.
     /// `idx`/`base` are the source panel and folder: refreshed and unmarked when it is done.
     fn start_copy_job(&self, idx: usize, base: WPath, spec: JobSpec, queue: bool) {
+        if self.exiting.get() {
+            // Exit is waiting for the running jobs: none may start (the F5/F6 dialog may
+            // have been open when it began).
+            return;
+        }
         let verb = match spec.kind {
             Kind::Copy => "Copy",
             Kind::Move => "Move",
@@ -3525,8 +3533,10 @@ impl MainWindow {
         self.run_op(idx, op, None, false);
     }
 
-    /// Exit with copy jobs running: asks, then cancels them all and waits up to 3 s for
-    /// them to finish, handling messages meanwhile. Returns whether the window may close.
+    /// Exit with copy jobs running: asks, then cancels them all and waits, handling
+    /// messages, until every job has finished: one still inside a copy removes its partial
+    /// file only once it stops, so the process must not end before. No job can start
+    /// meanwhile. Returns whether the window may close.
     fn stop_copy_jobs(&self) -> bool {
         if self.exiting.get() {
             return false; // already waiting
@@ -3554,27 +3564,41 @@ impl MainWindow {
             return false;
         }
         self.exiting.set(true);
+        let title = wide("StasevCommander — stopping operations...");
+        // SAFETY: valid HWND; NUL-terminated text for the duration of the call.
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd(), PCWSTR(title.as_ptr()));
+        }
         let windows: Vec<HWND> = self.copy_jobs.borrow().values().map(|j| j.hwnd).collect();
         for h in windows {
             copy_window::cancel(h);
         }
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut quit = None;
         let mut msg = MSG::default();
-        // SAFETY: a plain message pump on the UI thread; WM_QUIT is put back for the main
-        // loop.
+        // SAFETY: a plain message pump on the UI thread, like the main loop. A WM_QUIT is
+        // held until the jobs are done, then put back for the main loop.
         unsafe {
-            'wait: while !self.copy_jobs.borrow().is_empty() && Instant::now() < deadline {
-                MsgWaitForMultipleObjects(None, false, 50, QS_ALLINPUT);
+            while !self.copy_jobs.borrow().is_empty() {
+                MsgWaitForMultipleObjects(None, false, 100, QS_ALLINPUT);
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_QUIT {
-                        PostQuitMessage(msg.wParam.0 as i32);
-                        break 'wait;
+                        quit = Some(msg.wParam.0 as i32);
+                        continue;
                     }
-                    if !copy_window::is_dialog_message(&msg) {
-                        let _ = TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
+                    if search::is_dialog_message(&msg) || copy_window::is_dialog_message(&msg) {
+                        continue;
                     }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
                 }
+                // Also without the wake message (a full queue would lose it).
+                let events: Vec<(u64, JobEvent)> = self.job_rx.try_iter().collect();
+                for (id, ev) in events {
+                    self.on_copy_event(id, ev);
+                }
+            }
+            if let Some(code) = quit {
+                PostQuitMessage(code);
             }
         }
         true
