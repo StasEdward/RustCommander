@@ -39,11 +39,11 @@ use windows::core::{PCWSTR, w};
 
 const CLASS: PCWSTR = w!("RustCommander.Viewer");
 /// Largest in-memory copy of a file that cannot be mapped (open for writing elsewhere).
-const SNAPSHOT_LIMIT: u64 = 64 << 20;
+pub(crate) const SNAPSHOT_LIMIT: u64 = 64 << 20;
 /// Files above this open in hex mode (the text line index costs time and memory).
 const TEXT_DEFAULT_LIMIT: u64 = 256 << 20;
 /// Characters decoded per line at most (very long lines are cut on screen).
-const MAX_LINE_CHARS: usize = 4096;
+pub(crate) const MAX_LINE_CHARS: usize = 4096;
 const HEX_BYTES: usize = 16;
 const TAB: usize = 4;
 
@@ -54,14 +54,14 @@ enum Mode {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Encoding {
+pub(crate) enum Encoding {
     Utf8,
     Utf16,
     Ansi,
 }
 
 impl Encoding {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Encoding::Utf8 => "UTF-8",
             Encoding::Utf16 => "UTF-16LE",
@@ -70,7 +70,7 @@ impl Encoding {
     }
 }
 
-enum Data {
+pub(crate) enum Data {
     Empty,
     Mapped {
         mapping: HANDLE,
@@ -80,8 +80,13 @@ enum Data {
     Owned(Vec<u8>),
 }
 
+// SAFETY: a Data owns its mapping (or buffer) outright; nothing else refers to the view, and
+// the mapping handle and view may be used and released from any thread. The file compare
+// loads files on a worker thread and hands them to the window this way.
+unsafe impl Send for Data {}
+
 impl Data {
-    fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         match self {
             Data::Empty => &[],
             // SAFETY: the view maps `len` readable bytes and lives as long as `self`;
@@ -201,22 +206,7 @@ impl Viewer {
         while matches!(units.last(), Some(&0x0A) | Some(&0x0D)) {
             units.pop();
         }
-        let mut out = Vec::with_capacity(units.len());
-        for u in units {
-            match u {
-                0x09 => {
-                    let n = TAB - out.len() % TAB;
-                    out.extend(std::iter::repeat_n(b' ' as u16, n));
-                }
-                // Other control characters would draw as boxes or move nothing.
-                0..=0x1F => out.push(0x00B7),
-                _ => out.push(u),
-            }
-            if out.len() >= MAX_LINE_CHARS {
-                break;
-            }
-        }
-        out
+        display_units(&units)
     }
 
     fn hex_row(&self, row: usize) -> Vec<u16> {
@@ -245,6 +235,48 @@ impl Viewer {
     }
 }
 
+/// A line as drawn: tabs expanded, other control characters as a middle dot, cut at
+/// `MAX_LINE_CHARS`.
+pub(crate) fn display_units(units: &[u16]) -> Vec<u16> {
+    display_units_upto(units, MAX_LINE_CHARS)
+}
+
+/// `display_units` cut at `limit` characters.
+pub(crate) fn display_units_upto(units: &[u16], limit: usize) -> Vec<u16> {
+    let mut out = Vec::with_capacity(units.len().min(limit));
+    for &u in units {
+        match u {
+            0x09 => {
+                let n = TAB - out.len() % TAB;
+                out.extend(std::iter::repeat_n(b' ' as u16, n));
+            }
+            // Other control characters would draw as boxes or move nothing.
+            0..=0x1F => out.push(0x00B7),
+            _ => out.push(u),
+        }
+        if out.len() >= limit {
+            out.truncate(limit);
+            break;
+        }
+    }
+    out
+}
+
+/// The whole text of a file from `start` (after a BOM) in UTF-16.
+pub(crate) fn decode(bytes: &[u8], encoding: Encoding, start: usize) -> Vec<u16> {
+    let b = &bytes[start.min(bytes.len())..];
+    match encoding {
+        Encoding::Utf16 => b
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect(),
+        Encoding::Utf8 => String::from_utf8_lossy(b).encode_utf16().collect(),
+        Encoding::Ansi => ansi_to_wide(b),
+    }
+}
+
 fn ansi_to_wide(bytes: &[u8]) -> Vec<u16> {
     if bytes.is_empty() {
         return Vec::new();
@@ -266,7 +298,7 @@ fn ansi_to_wide(bytes: &[u8]) -> Vec<u16> {
     }
 }
 
-fn detect_encoding(bytes: &[u8]) -> (Encoding, usize) {
+pub(crate) fn detect_encoding(bytes: &[u8]) -> (Encoding, usize) {
     if bytes.starts_with(&[0xFF, 0xFE]) {
         return (Encoding::Utf16, 2);
     }
@@ -294,7 +326,7 @@ fn detect_encoding(bytes: &[u8]) -> (Encoding, usize) {
 }
 
 /// Opens the file: memory-mapped if nobody writes it, otherwise a bounded snapshot.
-fn load(path: &WPath) -> Result<(Data, u64, bool), String> {
+pub(crate) fn load(path: &WPath) -> Result<(Data, u64, bool), String> {
     let ext = path.to_extended();
     let open = |share| {
         // SAFETY: NUL-terminated path; the handle is closed by the caller.

@@ -62,6 +62,19 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
 - **Viewer** (F3): text and hex modes. It is memory-mapped, so large files open instantly. It
   can open files that another program has open for writing. F4 opens the file in an external
   editor, Notepad by default.
+- **Folder compare and synchronization.** Shift+F2 colors the entries of both panels by how
+  they compare with the other side: only here (blue), newer (green), same time but another
+  size (orange), older (dim); folders on both sides are compared with all their contents on
+  a worker thread. Times within 2 seconds count as equal (FAT). It re-compares after a
+  refresh and turns off when a panel leaves its folder. Ctrl+Shift+F2 synchronizes the two
+  folder trees: it shows what goes each way, then copies the items that exist only on one
+  side and the newer files in both directions with the copy engine. Nothing is deleted;
+  files with the same time and another size are left alone.
+- **File compare** (Ctrl+Shift+F3): two files side by side. Text files as a line diff
+  (removed, added and changed lines highlighted, aligned with gaps), binary or very large
+  files by offset in hex with the differing bytes highlighted (H switches). N / Shift+N jump
+  to the next / previous difference. The two marked files of a panel are compared, or the
+  file under the cursor in each panel (or the one with the same name in the other panel).
 - **Command line** under the panels. `cd` changes the panel folder; other commands run in it.
   History is kept between sessions. Typing in a panel goes to the command line.
 - **Drive bar** with drive icons. An info bar shows the drive label and free space and has
@@ -175,6 +188,9 @@ Pull requests get the same checks and build, with the exe attached to the run as
 | Ctrl+R | Refresh |
 | Ctrl+L | Calculate occupied space |
 | Alt+Shift+Enter | Calculate sizes of all folders (sorted by Size: folders by that size) |
+| Shift+F2 | Compare the panels' folders (again: off) |
+| Ctrl+Shift+F2 | Synchronize the panels' folders |
+| Ctrl+Shift+F3 | Compare two files by content |
 | Ctrl+U | Swap panels |
 | Ctrl+T / Ctrl+W / Ctrl+Tab | New tab / close tab / next tab |
 | Ctrl+Enter / Ctrl+Shift+Enter | Put name / full path into the command line |
@@ -214,12 +230,13 @@ Done:
 - Dark theme.
 - Browsing zip, 7z, tar and RAR archives, RAR volume sets and passwords.
 - Writing into zip archives: copy, move, new folder, rename, delete, F4 save-back.
+- Folder compare and synchronization; file compare (text and hex).
 
 Planned or not done yet:
 - NTFS MFT/USN-based instant search index.
 - Configurable fonts, colors and hotkeys.
 - Passwords for zip and 7z; writing into 7z and tar; packing new archives.
-- FTP, multi-rename, file compare, checksums.
+- FTP, multi-rename, checksums.
 
 ## License
 

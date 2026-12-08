@@ -14,7 +14,7 @@ fn eq_ignore_case(a: &[u16], b: &[u16]) -> bool {
 }
 
 /// True if `path` equals `folder` or lies under it (case-insensitive, per component).
-fn is_inside(path: &WPath, folder: &WPath) -> bool {
+pub fn is_inside(path: &WPath, folder: &WPath) -> bool {
     let (p, f) = (path.as_wide(), folder.as_wide());
     if !starts_with_ignore_case(p, f) {
         return false;
@@ -58,6 +58,7 @@ pub fn resolve_target(
                 return Err(ERR_INSIDE.to_string());
             }
         }
+        Target::Mirror { .. } => {}
         Target::As(full) => {
             if sources
                 .iter()
@@ -134,6 +135,13 @@ pub fn decide(mode: OverwriteMode, src_mtime: u64, dst_mtime: u64) -> Decision {
             }
         }
         OverwriteMode::RenameAll => Decision::Rename(Vec::new()),
+        OverwriteMode::OverwriteOlderSync => {
+            if src_mtime > dst_mtime.saturating_add(crate::compare::TIME_TOLERANCE) {
+                Decision::Overwrite
+            } else {
+                Decision::Skip
+            }
+        }
     }
 }
 
@@ -237,6 +245,15 @@ mod tests {
         assert_eq!(auto_rename(&w("a.txt"), false, &exists), w("a (3).txt"));
         assert_eq!(auto_rename(&w("d"), true, &|_| false), w("d (2)"));
         assert_eq!(auto_rename(&w("v1.2"), true, &|_| false), w("v1.2 (2)"));
+    }
+
+    #[test]
+    fn sync_overwrites_only_clearly_older_targets() {
+        const S: u64 = 10_000_000;
+        let m = OverwriteMode::OverwriteOlderSync;
+        assert_eq!(decide(m, 103 * S, 100 * S), Decision::Overwrite);
+        assert_eq!(decide(m, 101 * S, 100 * S), Decision::Skip, "within 2 s");
+        assert_eq!(decide(m, 100 * S, 103 * S), Decision::Skip, "target newer");
     }
 
     #[test]

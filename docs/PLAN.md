@@ -205,6 +205,11 @@ Each milestone ends with a release build, size measurement, and the acceptance c
 - Settings UI (fonts, colors, hotkeys, theme mode); the file itself exists since M0.
 - Optional MFT/USN index via elevated helper.
 
+### Compare and synchronize (done 2026-12-08)
+- Shift+F2 folder compare in the panels, Ctrl+Shift+F2 synchronization (no deletes),
+  Ctrl+Shift+F3 file compare (text diff / hex). Design:
+  `docs/superpowers/specs/2026-12-08-compare-design.md`.
+
 ### Archives as folders
 - Step 1, done (2026-12-08): read-only browsing of zip, 7z, tar, tar.gz, tar.bz2 and tar.xz
   in the panel with pure Rust crates; open/view/edit from a temp copy, F5 extracts through the
