@@ -398,6 +398,15 @@ pub(crate) fn error_answer(id: i32, windows_copy: bool) -> Option<ErrorAnswer> {
     })
 }
 
+/// The conflict question's heading: an encrypted archive entry says what overwriting does.
+pub(crate) fn conflict_heading(c: &sc_core::copy::ConflictInfo) -> &'static str {
+    if c.dst_encrypted {
+        "The target is encrypted in the archive; overwriting saves the new version without a password."
+    } else {
+        "The target already exists. Overwrite it?"
+    }
+}
+
 /// Errors whose Retry asks for the archive password first.
 pub(crate) fn retry_needs_password(hr: i32) -> bool {
     use sc_core::archive::{E_PASSWORD_REQUIRED, E_WRONG_PASSWORD, E_WRONG_PASSWORD_OR_DAMAGED};
@@ -1299,7 +1308,7 @@ fn init_question(dlg: HWND, st: &QState) {
     set_item_text(dlg, IDCANCEL.0, "Cancel");
     let default = match &st.ask {
         Ask::Conflict(c) => {
-            set_item_text(dlg, ID_Q_HEAD, "The target already exists. Overwrite it?");
+            set_item_text(dlg, ID_Q_HEAD, conflict_heading(c));
             set_item_text(dlg, ID_Q_TLABEL, "Target:");
             set_item_text(dlg, ID_Q_TPATH, &c.target.to_string());
             set_item_text(
@@ -1484,6 +1493,26 @@ mod tests {
 
     fn wp(s: &str) -> WPath {
         WPath::parse(s).unwrap()
+    }
+
+    #[test]
+    fn encrypted_target_changes_the_question() {
+        let mut c = sc_core::copy::ConflictInfo {
+            source: wp(r"C:\s\a.txt"),
+            target: wp(r"C:\a.zip\a.txt"),
+            src_size: 1,
+            src_mtime: 0,
+            dst_size: 1,
+            dst_mtime: 0,
+            dst_attrs: 0,
+            dst_encrypted: false,
+        };
+        assert_eq!(
+            conflict_heading(&c),
+            "The target already exists. Overwrite it?"
+        );
+        c.dst_encrypted = true;
+        assert!(conflict_heading(&c).contains("without a password"));
     }
 
     #[test]

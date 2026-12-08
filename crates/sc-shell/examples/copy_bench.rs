@@ -37,6 +37,8 @@ fn main() {
             sources: vec![WPath::parse(&src.to_string_lossy()).expect("source path")],
             source_archive: None,
             password: None,
+            target_archive: None,
+            archive_edit: None,
             target: Target::Into(WPath::parse(&dst_dir.to_string_lossy()).expect("dest path")),
             mask: MaskSet::parse("*.*"),
             mode: OverwriteMode::OverwriteAll,

@@ -104,9 +104,22 @@ pub struct JobSpec {
     pub source_archive: Option<WPath>,
     /// The password for `source_archive` (encrypted RAR names or files).
     pub password: Option<crate::archive::Password>,
+    /// The target is inside this zip archive (F5/F6 into it); with `source_archive` the
+    /// same archive, a copy or move within it.
+    pub target_archive: Option<WPath>,
+    /// Changes to a zip archive (F8, F7, rename, saving an edited file back): `sources`
+    /// are not used.
+    pub archive_edit: Option<ArchiveEdit>,
     pub target: Target,
     pub mask: MaskSet,
     pub mode: OverwriteMode,
+}
+
+/// A list of changes to one zip archive, written in one rewrite.
+#[derive(Debug, Clone)]
+pub struct ArchiveEdit {
+    pub archive: WPath,
+    pub changes: Vec<crate::archive::zip_write::ZipChange>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +159,9 @@ pub struct ConflictInfo {
     pub dst_size: u64,
     pub dst_mtime: u64,
     pub dst_attrs: u32,
+    /// The existing target is an encrypted archive entry: replacing it stores the new
+    /// version without a password (asked even under "Overwrite all").
+    pub dst_encrypted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -548,6 +564,9 @@ fn run_job(
     {
         panic!("test hook: job panics");
     }
+    if spec.archive_edit.is_some() || spec.target_archive.is_some() {
+        return run_archive_write(id, spec, sh, events, wake);
+    }
     let mut summary = empty_summary();
     let moving = spec.kind == Kind::Move;
     *lock(&sh.state) = JobState::Scanning;
@@ -557,13 +576,33 @@ fn run_job(
     } else {
         Vec::new()
     };
+    // Reading an archive: no rewrite of it may replace the file while this job runs
+    // (and a rewrite already running is waited for).
+    let _reading = match &spec.source_archive {
+        Some(a) if !moving => match crate::archive::gate::read(a, &sh.ctl.cancel) {
+            Some(g) => Some(g),
+            None => {
+                summary.state = JobState::Cancelled;
+                return summary;
+            }
+        },
+        _ => None,
+    };
     // Archive sources: read-only, planned from the archive's index.
     let archive = match &spec.source_archive {
+        // F6 out of a zip: extract, then remove what was extracted. Other archives are
+        // read-only.
         Some(a) if moving => {
+            match crate::archive::index_for(a, spec.password.as_ref(), &sh.ctl.cancel) {
+                Ok(ix) if ix.format == crate::archive::Format::Zip => {
+                    return move_out_of_zip(id, spec, sh, events, wake, a, &ix);
+                }
+                Ok(_) => summary
+                    .failed
+                    .push((a.clone(), crate::archive::E_READ_ONLY)),
+                Err(hr) => summary.failed.push((a.clone(), hr)),
+            }
             summary.state = JobState::Failed;
-            summary
-                .failed
-                .push((a.clone(), crate::archive::E_READ_ONLY));
             return summary;
         }
         Some(a) => match crate::archive::index_for(a, spec.password.as_ref(), &sh.ctl.cancel) {
@@ -625,6 +664,367 @@ fn run_job(
         job.links_left(&mut summary.links_not_copied);
     }
     job.finish(summary)
+}
+
+/// The mode for a conflict on an archive entry: an encrypted entry is never replaced
+/// without a question ("Overwrite all" and "Overwrite older" ask for it).
+fn archive_mode(mode: OverwriteMode, encrypted: bool) -> OverwriteMode {
+    match mode {
+        OverwriteMode::OverwriteAll | OverwriteMode::OverwriteOlder if encrypted => {
+            OverwriteMode::Ask
+        }
+        m => m,
+    }
+}
+
+/// The path inside `archive` of the display path `p` (`archive\inner`), `""` for the
+/// archive's root; None when `p` is not inside it.
+fn inner_of(archive: &WPath, p: &WPath) -> Option<String> {
+    let (a, d) = (archive.as_wide(), p.as_wide());
+    let up = |s: &[u16]| String::from_utf16_lossy(s).to_uppercase();
+    if d.len() < a.len() || up(&d[..a.len()]) != up(a) {
+        return None;
+    }
+    if d.len() == a.len() {
+        return Some(String::new());
+    }
+    (d[a.len()] == u16::from(b'\\')).then(|| String::from_utf16_lossy(&d[a.len() + 1..]))
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+fn same_archive(a: &WPath, b: &WPath) -> bool {
+    let k = |p: &WPath| crate::archive::set_key(p).to_string_lossy().to_uppercase();
+    k(a) == k(b)
+}
+
+/// Rewrites `archive` with `changes` under its write gate; errors ask Retry/Skip like a
+/// copy error. Ok(true) when written, Ok(false) when given up (reported in `summary`).
+fn write_changes(
+    job: &Job,
+    archive: &WPath,
+    changes: &[crate::archive::zip_write::ZipChange],
+    counters: &Counters,
+    summary: &mut Summary,
+) -> bool {
+    loop {
+        match crate::archive::zip_write::rewrite(archive, changes, job.ctl(), counters) {
+            Ok(()) => return true,
+            Err(crate::copy::file::E_ABORTED) => {
+                summary.state = JobState::Cancelled;
+                return false;
+            }
+            Err(hr) => match job.ask_error(archive, hr, false, false) {
+                Choice::Retry => continue,
+                Choice::Stop => {
+                    summary.state = JobState::Cancelled;
+                    return false;
+                }
+                _ => {
+                    summary.state = JobState::Failed;
+                    summary.failed.push((archive.clone(), hr));
+                    return false;
+                }
+            },
+        }
+    }
+}
+
+/// F5/F6 into a zip (from disk, or within the same zip) and archive edits (F8, F7,
+/// rename, save-back): decided like a copy, written in one rewrite under the archive's
+/// write gate. Sources of a move into a zip are deleted only after the rewrite.
+fn run_archive_write(
+    id: u64,
+    spec: &JobSpec,
+    sh: &Shared,
+    events: &Sender<(u64, JobEvent)>,
+    wake: &(dyn Fn() + Send + Sync),
+) -> Summary {
+    use crate::archive::zip_write::ZipChange;
+    let mut summary = empty_summary();
+    *lock(&sh.state) = JobState::Scanning;
+    let lane = Arc::new(Lane::default());
+    *lock(&sh.lanes) = vec![lane.clone()];
+    let archive = match (&spec.archive_edit, &spec.target_archive) {
+        (Some(e), _) => e.archive.clone(),
+        (None, Some(a)) => a.clone(),
+        (None, None) => return summary,
+    };
+    // Wait for the reads and writes running on the archive; nobody starts one meanwhile.
+    let Some(_writing) = crate::archive::gate::write(&archive, &sh.ctl.cancel) else {
+        summary.state = JobState::Cancelled;
+        return summary;
+    };
+    let empty = Plan::default();
+    if let Some(edit) = &spec.archive_edit {
+        *lock(&sh.state) = JobState::Running;
+        sh.files_total
+            .store(edit.changes.len() as u64, Ordering::Relaxed);
+        let job = Job::new(id, spec, sh, events, wake, &empty);
+        if write_changes(&job, &archive, &edit.changes, &lane.counters, &mut summary) {
+            summary.state = JobState::Done;
+            summary.files_copied = edit.changes.len() as u64;
+        }
+        return summary;
+    }
+    let index = match crate::archive::index_for(&archive, None, &sh.ctl.cancel) {
+        Ok(ix) if ix.format == crate::archive::Format::Zip => ix,
+        Ok(_) => {
+            summary.state = JobState::Failed;
+            summary
+                .failed
+                .push((archive.clone(), crate::archive::E_READ_ONLY));
+            return summary;
+        }
+        Err(hr) => {
+            summary.state = JobState::Failed;
+            summary.failed.push((archive.clone(), hr));
+            return summary;
+        }
+    };
+    let within = spec
+        .source_archive
+        .as_ref()
+        .is_some_and(|s| same_archive(s, &archive));
+    let moving = spec.kind == Kind::Move;
+    let plan = if within {
+        plan_from_archive(&index, &archive, &spec.sources, &spec.target, &spec.mask)
+    } else {
+        scan(&spec.sources, &spec.target, &spec.mask, &sh.ctl.cancel)
+    };
+    summary.links_not_copied = plan.links_skipped.clone();
+    summary.failed.extend(plan.unreadable.iter().cloned());
+    if sh.ctl.is_cancelled() {
+        summary.state = JobState::Cancelled;
+        return summary;
+    }
+    let job = Job::new(id, spec, sh, events, wake, &plan);
+    let mut changes: Vec<ZipChange> = Vec::new();
+    let mut taken: HashSet<String> = HashSet::new();
+    for d in &plan.dirs {
+        let Some(inner) = inner_of(&archive, &d.target) else {
+            continue;
+        };
+        if !inner.is_empty()
+            && index.get(&wide(&inner)).is_none()
+            && taken.insert(inner.to_uppercase())
+        {
+            changes.push(ZipChange::AddDir { inner });
+        }
+    }
+    let mut done: Vec<&PlanFile> = Vec::new();
+    for f in &plan.files {
+        if sh.ctl.is_cancelled() {
+            summary.state = JobState::Cancelled;
+            return summary;
+        }
+        let Some(mut target) = inner_of(&archive, &f.target) else {
+            summary
+                .failed
+                .push((f.source.clone(), crate::archive::E_READ_ONLY));
+            continue;
+        };
+        let from = if within {
+            inner_of(&archive, &f.source)
+        } else {
+            None
+        };
+        // Moving or copying a folder into itself, or a file onto itself.
+        if let Some(src) = &from {
+            let (s, t) = (src.to_uppercase(), target.to_uppercase());
+            if s == t || t.starts_with(&format!("{s}\\")) {
+                summary.failed.push((f.source.clone(), E_SAME_FILE));
+                continue;
+            }
+        }
+        let mut replace_existing = false;
+        if let Some(e) = index.get(&wide(&target)) {
+            if e.entry.is_dir() {
+                summary.failed.push((f.source.clone(), E_SAME_FILE));
+                continue;
+            }
+            let info = ConflictInfo {
+                source: f.source.clone(),
+                target: f.target.clone(),
+                src_size: f.size,
+                src_mtime: f.mtime,
+                dst_size: e.entry.size,
+                dst_mtime: e.entry.mtime,
+                dst_attrs: e.entry.attrs,
+                dst_encrypted: e.encrypted,
+            };
+            let Some(decision) = job.decide_conflict(info) else {
+                summary.state = JobState::Cancelled;
+                return summary;
+            };
+            match decision {
+                Decision::Copy | Decision::Overwrite => replace_existing = true,
+                Decision::Skip | Decision::AskUser => {
+                    summary.skipped.push(f.source.clone());
+                    continue;
+                }
+                Decision::Rename(_) => {
+                    let (dir, name) = match target.rsplit_once('\\') {
+                        Some((d, n)) => (format!("{d}\\"), n.to_string()),
+                        None => (String::new(), target.clone()),
+                    };
+                    let free = auto_rename(&wide(&name), false, &|n| {
+                        let cand = format!("{dir}{}", String::from_utf16_lossy(n));
+                        index.get(&wide(&cand)).is_some() || taken.contains(&cand.to_uppercase())
+                    });
+                    target = format!("{dir}{}", String::from_utf16_lossy(&free));
+                }
+            }
+        }
+        taken.insert(target.to_uppercase());
+        match from {
+            Some(src) => {
+                if replace_existing {
+                    changes.push(ZipChange::Delete {
+                        inner: target.clone(),
+                    });
+                }
+                changes.push(if moving {
+                    ZipChange::Rename {
+                        from: src,
+                        to: target,
+                    }
+                } else {
+                    ZipChange::Copy {
+                        from: src,
+                        to: target,
+                    }
+                });
+            }
+            None => changes.push(ZipChange::AddFile {
+                inner: target,
+                source: f.source.clone(),
+                mtime: f.mtime,
+                attrs: f.attrs,
+            }),
+        }
+        done.push(f);
+    }
+    // A move within the zip with everything selected: the moved folders' own entries go.
+    if within && moving && spec.mask.is_match_all() {
+        for d in &plan.dirs {
+            if let Some(src) = inner_of(&archive, &d.source)
+                && !src.is_empty()
+            {
+                changes.push(ZipChange::Delete { inner: src });
+            }
+        }
+    }
+    let archive_size = std::fs::metadata(archive.to_string_lossy()).map_or(0, |m| m.len());
+    sh.files_total.store(done.len() as u64, Ordering::Relaxed);
+    sh.bytes_total
+        .store(plan.bytes + archive_size, Ordering::Relaxed);
+    *lock(&sh.state) = JobState::Running;
+    if changes.is_empty() {
+        summary.state = JobState::Done;
+        return summary;
+    }
+    if !write_changes(&job, &archive, &changes, &lane.counters, &mut summary) {
+        return summary;
+    }
+    summary.files_copied = done.len() as u64;
+    sh.files_done.store(done.len() as u64, Ordering::Relaxed);
+    // A move from disk: the sources go now that the archive holds them.
+    if moving && !within {
+        for f in &done {
+            delete_file(&f.source);
+        }
+        for d in plan.dirs.iter().rev() {
+            let _ = std::fs::remove_dir(d.source.to_string_lossy());
+        }
+    }
+    summary.state = JobState::Done;
+    summary
+}
+
+/// F6 out of a zip: extract like a copy, then remove from the archive exactly what was
+/// extracted (whole items when everything in them came out and the mask takes all).
+fn move_out_of_zip(
+    id: u64,
+    spec: &JobSpec,
+    sh: &Shared,
+    events: &Sender<(u64, JobEvent)>,
+    wake: &(dyn Fn() + Send + Sync),
+    archive: &WPath,
+    index: &crate::archive::ArchiveIndex,
+) -> Summary {
+    use crate::archive::zip_write::ZipChange;
+    let mut copy = spec.clone();
+    copy.kind = Kind::Copy;
+    let mut summary = run_job(id, &copy, sh, events, wake);
+    if summary.state != JobState::Done {
+        return summary;
+    }
+    let plan = plan_from_archive(index, archive, &spec.sources, &spec.target, &spec.mask);
+    let up = |p: &WPath| p.to_string_lossy().to_uppercase();
+    let not_done: HashSet<String> = summary
+        .skipped
+        .iter()
+        .chain(summary.failed.iter().map(|(p, _)| p))
+        .map(up)
+        .collect();
+    let under = |p: &WPath, top: &WPath| {
+        let (p, t) = (up(p), up(top));
+        p == t || p.starts_with(&format!("{t}\\"))
+    };
+    let mut changes = Vec::new();
+    for s in &spec.sources {
+        let Some(inner) = inner_of(archive, s) else {
+            continue;
+        };
+        let files: Vec<&PlanFile> = plan.files.iter().filter(|f| under(&f.source, s)).collect();
+        // A link inside the archive is not extracted: it, and its folders, stay.
+        let all_out = files.iter().all(|f| !not_done.contains(&up(&f.source)))
+            && !plan.unreadable.iter().any(|(p, _)| under(p, s))
+            && !plan.links_skipped.iter().any(|p| under(p, s));
+        let is_dir = index.get(&wide(&inner)).is_some_and(|e| e.entry.is_dir());
+        if all_out && spec.mask.is_match_all() {
+            let change = if is_dir {
+                ZipChange::DeleteTree { inner }
+            } else {
+                ZipChange::Delete { inner }
+            };
+            changes.push((s.clone(), change));
+        } else {
+            for f in files.iter().filter(|f| !not_done.contains(&up(&f.source))) {
+                if let Some(i) = inner_of(archive, &f.source) {
+                    changes.push((f.source.clone(), ZipChange::Delete { inner: i }));
+                }
+            }
+        }
+    }
+    if changes.is_empty() {
+        return summary;
+    }
+    let Some(_writing) = crate::archive::gate::write(archive, &sh.ctl.cancel) else {
+        summary.state = JobState::Cancelled;
+        return summary;
+    };
+    // Written to meanwhile (a writer waiting while this extracted got the archive first):
+    // what was extracted may no longer be what is in it. Nothing is deleted; the items
+    // are listed as not moved.
+    if crate::archive::extract::check_unchanged(index).is_err() {
+        summary.failed.extend(
+            changes
+                .into_iter()
+                .map(|(p, _)| (p, crate::archive::E_CHANGED)),
+        );
+        return summary;
+    }
+    let changes: Vec<ZipChange> = changes.into_iter().map(|(_, c)| c).collect();
+    let empty = Plan::default();
+    let job = Job::new(id, spec, sh, events, wake, &empty);
+    let lane = Arc::new(Lane::default());
+    *lock(&sh.lanes) = vec![lane.clone()];
+    write_changes(&job, archive, &changes, &lane.counters, &mut summary);
+    summary
 }
 
 /// What a lane does with one file after looking at its target.
@@ -1258,6 +1658,7 @@ impl<'a> Job<'a> {
             dst_size: dst.size,
             dst_mtime: dst.mtime,
             dst_attrs: dst.attrs,
+            dst_encrypted: false,
         };
         let Some(decision) = self.decide_conflict(info) else {
             return Action::Stop;
@@ -1279,7 +1680,9 @@ impl<'a> Job<'a> {
     /// `None` when the job stops (cancel, or the user's "Cancel").
     fn decide_conflict(&self, info: ConflictInfo) -> Option<Decision> {
         let (src_mtime, dst_mtime) = (info.src_mtime, info.dst_mtime);
-        let mut decision = decide(*lock(&self.mode), src_mtime, dst_mtime);
+        let encrypted = info.dst_encrypted;
+        let mode_now = || archive_mode(*lock(&self.mode), encrypted);
+        let mut decision = decide(mode_now(), src_mtime, dst_mtime);
         if decision != Decision::AskUser {
             return Some(decision);
         }
@@ -1288,7 +1691,7 @@ impl<'a> Job<'a> {
             return None;
         }
         // Another lane's "... all" answer may have come while we waited our turn.
-        decision = decide(*lock(&self.mode), src_mtime, dst_mtime);
+        decision = decide(mode_now(), src_mtime, dst_mtime);
         if decision != Decision::AskUser {
             return Some(decision);
         }
@@ -1791,6 +2194,8 @@ mod tests {
             sources,
             source_archive: None,
             password: None,
+            target_archive: None,
+            archive_edit: None,
             target: Target::Into(into),
             mask: MaskSet::parse("*.*"),
             mode,
@@ -2499,6 +2904,8 @@ mod tests {
             sources,
             source_archive: None,
             password: None,
+            target_archive: None,
+            archive_edit: None,
             target: Target::Into(into),
             mask: MaskSet::parse(mask),
             mode,
@@ -3315,6 +3722,8 @@ mod tests {
                 .collect(),
             source_archive: Some(a),
             password: None,
+            target_archive: None,
+            archive_edit: None,
             target: Target::Into(into),
             mask: MaskSet::parse("*.*"),
             mode,
@@ -3423,6 +3832,360 @@ mod tests {
             Some("encrypted_members_multivol.part1.rar"),
             "the archive's name, for the password prompt"
         );
+    }
+
+    // ----- writing into zip archives -----
+
+    fn zip_with(p: &Path, entries: &[(&str, &[u8])]) {
+        let mut z = zip::ZipWriter::new(std::fs::File::create(p).unwrap());
+        for (name, data) in entries {
+            if name.ends_with('/') {
+                z.add_directory(*name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+            } else {
+                z.start_file(*name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                std::io::Write::write_all(&mut z, data).unwrap();
+            }
+        }
+        z.finish().unwrap();
+    }
+
+    fn zip_read(p: &Path, name: &str) -> Option<Vec<u8>> {
+        let mut za = zip::ZipArchive::new(std::fs::File::open(p).unwrap()).unwrap();
+        let mut f = za.by_name(name).ok()?;
+        let mut v = Vec::new();
+        std::io::Read::read_to_end(&mut f, &mut v).unwrap();
+        Some(v)
+    }
+
+    /// F5/F6 of disk items into `inner` of the zip (`""` = its root).
+    fn into_zip(sources: Vec<WPath>, zip: &Path, inner: &str, kind: Kind) -> JobSpec {
+        let a = wp(zip);
+        let dir = if inner.is_empty() {
+            a.clone()
+        } else {
+            WPath::parse(&format!("{}\\{inner}", a.to_string_lossy())).unwrap()
+        };
+        JobSpec {
+            kind,
+            sources,
+            source_archive: None,
+            password: None,
+            target_archive: Some(a),
+            archive_edit: None,
+            target: Target::Into(dir),
+            mask: MaskSet::parse("*.*"),
+            mode: OverwriteMode::Ask,
+        }
+    }
+
+    fn in_zip(zip: &Path, inner: &str) -> WPath {
+        WPath::parse(&format!("{}\\{inner}", wp(zip).to_string_lossy())).unwrap()
+    }
+
+    #[test]
+    fn copy_into_zip_adds_files() {
+        let t = Tmp::new("zw_copy_in");
+        let z = t.path("a.zip");
+        zip_with(&z, &[("x.txt", b"x")]);
+        t.file("src\\t\\a.txt", b"aaa");
+        t.file("src\\t\\sub\\b.txt", b"bb");
+        let out = run(
+            into_zip(vec![t.w("src\\t")], &z, "", Kind::Copy),
+            no_questions,
+        );
+        assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        assert_eq!(zip_read(&z, "t/a.txt").unwrap(), b"aaa");
+        assert_eq!(zip_read(&z, "t/sub/b.txt").unwrap(), b"bb");
+        assert_eq!(zip_read(&z, "x.txt").unwrap(), b"x");
+        assert!(t.path("src\\t\\a.txt").exists(), "a copy keeps the sources");
+    }
+
+    #[test]
+    fn move_into_zip_deletes_sources_after() {
+        let t = Tmp::new("zw_move_in");
+        let z = t.path("a.zip");
+        zip_with(&z, &[("x.txt", b"x")]);
+        t.file("src\\t\\a.txt", b"aaa");
+        let out = run(
+            into_zip(vec![t.w("src\\t")], &z, "", Kind::Move),
+            no_questions,
+        );
+        assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        assert_eq!(zip_read(&z, "t/a.txt").unwrap(), b"aaa");
+        assert!(
+            !t.path("src\\t").exists(),
+            "moved: the source folder is gone"
+        );
+    }
+
+    #[test]
+    fn move_into_zip_failure_keeps_sources() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = Tmp::new("zw_move_fail");
+        let z = t.path("a.zip");
+        zip_with(&z, &[("x.txt", b"x")]);
+        t.file("src\\a.txt", b"aaa");
+        let hold = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0x1)
+            .open(&z)
+            .unwrap();
+        let out = run(
+            into_zip(vec![t.w("src\\a.txt")], &z, "", Kind::Move),
+            |h, ev| {
+                if let JobEvent::Error(_) = ev {
+                    h.answer_error(ErrorAnswer::Skip);
+                }
+            },
+        );
+        drop(hold);
+        assert_ne!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        assert!(
+            t.path("src\\a.txt").exists(),
+            "nothing moved, nothing deleted"
+        );
+        assert!(zip_read(&z, "a.txt").is_none());
+    }
+
+    #[test]
+    fn conflict_in_zip_asks() {
+        let t = Tmp::new("zw_conflict");
+        let z = t.path("a.zip");
+        zip_with(&z, &[("a.txt", b"old!")]);
+        t.file("src\\a.txt", b"new");
+        let mut seen = None;
+        let out = run(
+            into_zip(vec![t.w("src\\a.txt")], &z, "", Kind::Copy),
+            |h, ev| {
+                if let JobEvent::Conflict(c) = ev {
+                    seen = Some(c.dst_size);
+                    h.answer_conflict(ConflictAnswer::Overwrite);
+                }
+            },
+        );
+        assert_eq!(seen, Some(4), "the entry's size");
+        assert_eq!(out.summary.state, JobState::Done);
+        assert_eq!(zip_read(&z, "a.txt").unwrap(), b"new");
+    }
+
+    #[test]
+    fn encrypted_entry_is_always_asked() {
+        assert_eq!(
+            archive_mode(OverwriteMode::OverwriteAll, true),
+            OverwriteMode::Ask
+        );
+        assert_eq!(
+            archive_mode(OverwriteMode::OverwriteOlder, true),
+            OverwriteMode::Ask
+        );
+        assert_eq!(
+            archive_mode(OverwriteMode::SkipAll, true),
+            OverwriteMode::SkipAll
+        );
+        assert_eq!(
+            archive_mode(OverwriteMode::OverwriteAll, false),
+            OverwriteMode::OverwriteAll
+        );
+    }
+
+    #[test]
+    fn move_out_of_zip_removes_extracted_entries() {
+        let t = Tmp::new("zw_move_out");
+        let z = t.path("a.zip");
+        zip_with(&z, &[("a.txt", b"aaa"), ("b.txt", b"bbb")]);
+        t.file("dst\\b.txt", b"mine");
+        let mut spec = archive_spec(&z, &["a.txt", "b.txt"], t.w("dst"), OverwriteMode::Ask);
+        spec.kind = Kind::Move;
+        let out = run(spec, |h, ev| {
+            if let JobEvent::Conflict(_) = ev {
+                h.answer_conflict(ConflictAnswer::Skip);
+            }
+        });
+        assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        assert_eq!(std::fs::read(t.path("dst\\a.txt")).unwrap(), b"aaa");
+        assert!(zip_read(&z, "a.txt").is_none(), "moved out");
+        assert_eq!(
+            zip_read(&z, "b.txt").unwrap(),
+            b"bbb",
+            "skipped: stays in the zip"
+        );
+        assert_eq!(std::fs::read(t.path("dst\\b.txt")).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn move_out_keeps_entries_changed_during_extraction() {
+        use crate::archive::zip_write::{ZipChange, rewrite};
+        let t = Tmp::new("zw_move_changed");
+        let z = t.path("a.zip");
+        zip_with(&z, &[("a.txt", b"aaa"), ("b.txt", b"bbb")]);
+        t.file("dst\\b.txt", b"mine");
+        t.file("newer", b"NEWER");
+        let mut spec = archive_spec(&z, &["a.txt", "b.txt"], t.w("dst"), OverwriteMode::Ask);
+        spec.kind = Kind::Move;
+        let out = run(spec, |h, ev| {
+            if let JobEvent::Conflict(_) = ev {
+                // Someone saves a.txt into the zip while the move waits (an F4 save-back
+                // that got the archive right after the extraction let go of it).
+                let change = ZipChange::AddFile {
+                    inner: "a.txt".into(),
+                    source: t.w("newer"),
+                    mtime: 0,
+                    attrs: 0,
+                };
+                rewrite(
+                    &wp(&z),
+                    &[change],
+                    &Control::default(),
+                    &Counters::default(),
+                )
+                .unwrap();
+                h.answer_conflict(ConflictAnswer::Skip);
+            }
+        });
+        assert_ne!(out.summary.state, JobState::Running);
+        assert_eq!(
+            zip_read(&z, "a.txt").unwrap(),
+            b"NEWER",
+            "the write that came in meanwhile is not deleted"
+        );
+        assert_eq!(zip_read(&z, "b.txt").unwrap(), b"bbb");
+    }
+
+    #[test]
+    fn move_out_keeps_link_entries() {
+        let t = Tmp::new("zw_move_link");
+        let z = t.path("a.zip");
+        {
+            let mut w = zip::ZipWriter::new(std::fs::File::create(&z).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            w.add_directory("d/", o).unwrap();
+            w.start_file("d/x.txt", o).unwrap();
+            std::io::Write::write_all(&mut w, b"xx").unwrap();
+            w.add_symlink("d/l", "x.txt", o).unwrap();
+            w.add_symlink("top", "d/x.txt", o).unwrap();
+            w.finish().unwrap();
+        }
+        for item in ["d", "top"] {
+            let mut spec = archive_spec(&z, &[item], t.w("dst"), OverwriteMode::Ask);
+            spec.kind = Kind::Move;
+            let out = run(spec, no_questions);
+            assert_ne!(out.summary.state, JobState::Running);
+        }
+        assert_eq!(std::fs::read(t.path("dst\\d\\x.txt")).unwrap(), b"xx");
+        assert!(zip_read(&z, "d/x.txt").is_none(), "extracted: moved out");
+        let za = zip::ZipArchive::new(std::fs::File::open(&z).unwrap()).unwrap();
+        let names: Vec<String> = za.file_names().map(|n| n.unwrap().to_string()).collect();
+        assert!(
+            names.iter().any(|n| n == "d/l"),
+            "link not extracted: stays {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n == "top"),
+            "link not extracted: stays {names:?}"
+        );
+    }
+
+    #[test]
+    fn copy_and_move_within_zip() {
+        let t = Tmp::new("zw_within");
+        let z = t.path("a.zip");
+        zip_with(&z, &[("d/", b""), ("d/x.txt", b"xx"), ("m.txt", b"mm")]);
+        let mut copy = into_zip(vec![in_zip(&z, "d\\x.txt")], &z, "e", Kind::Copy);
+        copy.source_archive = Some(wp(&z));
+        let out = run(copy, no_questions);
+        assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        assert_eq!(zip_read(&z, "e/x.txt").unwrap(), b"xx");
+        assert_eq!(zip_read(&z, "d/x.txt").unwrap(), b"xx");
+        let mut mv = into_zip(vec![in_zip(&z, "m.txt")], &z, "d", Kind::Move);
+        mv.source_archive = Some(wp(&z));
+        let out = run(mv, no_questions);
+        assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        assert_eq!(zip_read(&z, "d/m.txt").unwrap(), b"mm");
+        assert!(zip_read(&z, "m.txt").is_none());
+    }
+
+    #[test]
+    fn archive_edit_delete_and_new_folder() {
+        use crate::archive::zip_write::ZipChange;
+        let t = Tmp::new("zw_edit");
+        let z = t.path("a.zip");
+        zip_with(&z, &[("a.txt", b"a"), ("b.txt", b"b")]);
+        let spec = JobSpec {
+            kind: Kind::Copy,
+            sources: Vec::new(),
+            source_archive: None,
+            password: None,
+            target_archive: None,
+            archive_edit: Some(ArchiveEdit {
+                archive: wp(&z),
+                changes: vec![
+                    ZipChange::Delete {
+                        inner: "a.txt".into(),
+                    },
+                    ZipChange::AddDir {
+                        inner: "New".into(),
+                    },
+                ],
+            }),
+            target: Target::Into(wp(&z)),
+            mask: MaskSet::parse("*.*"),
+            mode: OverwriteMode::Ask,
+        };
+        let out = run(spec, no_questions);
+        assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        assert!(zip_read(&z, "a.txt").is_none());
+        assert_eq!(zip_read(&z, "b.txt").unwrap(), b"b");
+        let za = zip::ZipArchive::new(std::fs::File::open(&z).unwrap()).unwrap();
+        assert!(za.file_names().any(|n| n.is_ok_and(|n| n == "New/")));
+    }
+
+    #[test]
+    fn write_waits_for_running_read() {
+        use crate::archive::zip_write::ZipChange;
+        let t = Tmp::new("zw_wait");
+        let z = t.path("a.zip");
+        zip_with(&z, &[("a.txt", &[5u8; 1 << 20]), ("b.txt", b"b")]);
+        t.dir("dst");
+        let (reader, rrx) = launch(archive_spec(&z, &["a.txt"], t.w("dst"), OverwriteMode::Ask));
+        reader.pause();
+        // Running: it holds the archive's read gate (taken before planning).
+        wait_until("the reader runs", || {
+            matches!(
+                reader.progress().state,
+                JobState::Running | JobState::Paused
+            )
+        });
+        let edit = JobSpec {
+            kind: Kind::Copy,
+            sources: Vec::new(),
+            source_archive: None,
+            password: None,
+            target_archive: None,
+            archive_edit: Some(ArchiveEdit {
+                archive: wp(&z),
+                changes: vec![ZipChange::Delete {
+                    inner: "b.txt".into(),
+                }],
+            }),
+            target: Target::Into(wp(&z)),
+            mask: MaskSet::parse("*.*"),
+            mode: OverwriteMode::Ask,
+        };
+        let (writer, wrx) = launch(edit);
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(
+            zip_read(&z, "b.txt").is_some(),
+            "the write waits for the read"
+        );
+        reader.resume();
+        let r = drive(&reader, &rrx, no_questions);
+        let w = drive(&writer, &wrx, no_questions);
+        assert_eq!(r.summary.state, JobState::Done, "{:?}", r.summary);
+        assert_eq!(w.summary.state, JobState::Done, "{:?}", w.summary);
+        assert!(zip_read(&z, "b.txt").is_none());
     }
 
     #[test]
@@ -3623,8 +4386,10 @@ mod tests {
 
     #[test]
     fn archive_move_refused() {
+        // Only zips can be changed: F6 out of a 7z is refused.
         let t = Tmp::new("arc_move");
-        let z = test_zip(&t);
+        let z = t.path("arc.7z");
+        crate::archive::index::tests::make_7z(&z);
         t.dir("dst");
         let mut s = archive_spec(&z, &["d.txt"], t.w("dst"), OverwriteMode::Ask);
         s.kind = Kind::Move;

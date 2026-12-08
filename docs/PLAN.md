@@ -209,7 +209,10 @@ Each milestone ends with a release build, size measurement, and the acceptance c
 - Step 1, done (2026-12-08): read-only browsing of zip, 7z, tar, tar.gz, tar.bz2 and tar.xz
   in the panel with pure Rust crates; open/view/edit from a temp copy, F5 extracts through the
   copy engine. Design: `docs/superpowers/specs/2026-12-08-archive-browse-design.md`.
-- Step 2, later: save an edited file back into a zip (repack), then copy/delete inside zips.
+- Step 2, done (2026-12-08): writing into zips by rewriting them (untouched entries copied
+  raw, atomic swap with `ReplaceFileW`): F5/F6 into, out of and within a zip, F7, rename, F8,
+  F4 save-back with an exit question, a reader/writer gate per archive.
+  Design: `docs/superpowers/specs/2026-12-08-zip-write-design.md`.
 - RAR, done (2026-12-08): RAR 1.3-7 with the pure Rust `rars` crate, volume sets, encrypted
   names and files with a password dialog. Design: `docs/superpowers/specs/2026-12-08-rar-design.md`.
 - Passwords for zip and 7z, later (the dialog and the password plumbing are ready for them).

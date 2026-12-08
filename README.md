@@ -27,12 +27,22 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
   Overwrite all older, Rename, with an "all" variant for each. Errors can be retried or
   skipped. It is faster than Explorer's copy on many small files (see
   [docs/metrics.md](docs/metrics.md)).
-- **Archives as folders (read-only).** Enter on a `.zip`, `.7z`, `.tar`, `.tar.gz`/`.tgz`,
+- **Archives as folders.** Enter on a `.zip`, `.7z`, `.tar`, `.tar.gz`/`.tgz`,
   `.tar.bz2`/`.tbz2`/`.tbz` or `.tar.xz`/`.txz` opens it in the same tab like a folder;
   Ctrl+PgDn opens any file whose content is one of these formats. Inside, Enter runs a file,
-  F3 views it and F4 edits it (from a private temp copy that is removed at exit, so edits are
-  not saved back), and F5 extracts to the other panel with the copy engine (progress, pause,
-  conflicts). Writing commands (F6, F7, F8, rename, attributes) are refused.
+  F3 views it and F4 edits it (from a private temp copy that is removed at exit), and F5
+  extracts to the other panel with the copy engine (progress, pause, conflicts).
+- **Zip archives are writable.** F5/F6 into an open zip adds files (F6 deletes the sources
+  only after the archive is written), F6 out of a zip extracts and then removes what came
+  out, F5/F6 within one zip copies or moves entries, F7 makes a folder, Shift+F6 renames and
+  F8 deletes (after a confirmation: there is no Recycle Bin inside an archive). F4 on a file
+  in a zip asks "Update ... in ...?" when the editor is closed and the file changed (for an
+  editor that hands the file to a window already open, a box asks to click OK when done);
+  exit asks about edits not saved yet. Each change rewrites the zip into a temp file next to
+  it, copying the untouched entries as they are (compression and encryption kept), and
+  swaps it in with `ReplaceFileW`, so a failure or Cancel leaves the original as it was.
+  Overwriting an encrypted entry is always asked about: the new version is not encrypted.
+  7z, tar and RAR stay read-only; attributes and properties inside a zip are refused.
 - **RAR archives** (RAR 1.3 to RAR 7, solid or not) open the same way, read-only, with the
   pure Rust `rars` decoder. Enter on any volume of a set (`x.part2.rar`, `x.r00`) opens the
   whole set; a file split across volumes shows once with its full size, and when a volume is
@@ -64,7 +74,7 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
   - Select/unselect by mask (Num+ / Num-), invert, same extension.
   - Copy names or paths to the clipboard.
   - Quick filter (Ctrl+S).
-  - Folder sizes (Alt+Shift+Enter).
+  - Folder sizes (Alt+Shift+Enter); sorted by Size, folders then follow their computed size.
 - **Dark and light theme.** Follows Windows or can be set by hand. Dark menus, scroll bars and
   title bar use undocumented uxtheme functions where available, with a light fallback.
 - **Per-monitor DPI aware** (Per-Monitor V2), and long paths (`\\?\`) are supported.
@@ -164,7 +174,7 @@ Pull requests get the same checks and build, with the exe attached to the run as
 | Ctrl+H | Show / hide hidden and system files |
 | Ctrl+R | Refresh |
 | Ctrl+L | Calculate occupied space |
-| Alt+Shift+Enter | Calculate sizes of all folders |
+| Alt+Shift+Enter | Calculate sizes of all folders (sorted by Size: folders by that size) |
 | Ctrl+U | Swap panels |
 | Ctrl+T / Ctrl+W / Ctrl+Tab | New tab / close tab / next tab |
 | Ctrl+Enter / Ctrl+Shift+Enter | Put name / full path into the command line |
@@ -202,13 +212,13 @@ Done:
 - Quick filter and folder sizes.
 - Command line, menu bar, drive bar, button bar.
 - Dark theme.
-- Browsing zip, 7z, tar and RAR archives (read-only), RAR volume sets and passwords.
+- Browsing zip, 7z, tar and RAR archives, RAR volume sets and passwords.
+- Writing into zip archives: copy, move, new folder, rename, delete, F4 save-back.
 
 Planned or not done yet:
 - NTFS MFT/USN-based instant search index.
 - Configurable fonts, colors and hotkeys.
-- Sorting by computed folder size.
-- Saving edits back into zip archives; passwords for zip and 7z.
+- Passwords for zip and 7z; writing into 7z and tar; packing new archives.
 - FTP, multi-rename, file compare, checksums.
 
 ## License

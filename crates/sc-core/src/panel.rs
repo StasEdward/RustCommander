@@ -7,8 +7,8 @@
 use crate::entry::Entry;
 use crate::mask::Mask;
 use crate::path::WPath;
-use crate::sort::{SortSpec, compare, starts_with_ignore_case};
-use std::collections::HashSet;
+use crate::sort::{SortSpec, compare_with, starts_with_ignore_case};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Row<'a> {
@@ -38,6 +38,9 @@ pub struct PanelModel {
     filter_text: String,
     /// Hidden entries (hidden attribute) are left out of `view`.
     hide_hidden: bool,
+    /// Computed folder sizes (Space, Alt+Shift+Enter) by name: the Size column and, after
+    /// `resort_now`, the sort by size. Kept across a refresh of the same folder.
+    dir_sizes: HashMap<Box<[u16]>, u64>,
 }
 
 /// Whether an entry is shown: quick filter and the hidden-files setting.
@@ -152,9 +155,30 @@ impl PanelModel {
     fn resort(&mut self) {
         let entries = &self.entries;
         let spec = self.sort;
+        let sizes = &self.dir_sizes;
+        let size = |e: &Entry| sizes.get(&e.name).copied();
         // Names are unique within a directory, so an unstable sort is deterministic.
-        self.view
-            .sort_unstable_by(|&a, &b| compare(&entries[a as usize], &entries[b as usize], spec));
+        self.view.sort_unstable_by(|&a, &b| {
+            compare_with(&entries[a as usize], &entries[b as usize], spec, &size)
+        });
+    }
+
+    /// Re-sorts with the folder sizes known now (the end of a size calculation).
+    pub fn resort_now(&mut self) {
+        self.resort();
+    }
+
+    /// A computed folder size; the order changes only at the next re-sort.
+    pub fn set_dir_size(&mut self, name: Box<[u16]>, bytes: u64) {
+        self.dir_sizes.insert(name, bytes);
+    }
+
+    pub fn dir_size(&self, name: &[u16]) -> Option<u64> {
+        self.dir_sizes.get(name).copied()
+    }
+
+    pub fn clear_dir_sizes(&mut self) {
+        self.dir_sizes.clear();
     }
 
     pub fn row_count(&self) -> usize {
@@ -325,6 +349,46 @@ mod tests {
             Row::Parent => "..".into(),
             Row::Entry(_, e) => String::from_utf16_lossy(&e.name),
         }
+    }
+
+    #[test]
+    fn model_sorts_by_dir_sizes_after_resort_now() {
+        let mut m = PanelModel::new(SortSpec {
+            key: SortKey::Size,
+            descending: true,
+        });
+        m.reset(
+            WPath::parse(r"C:\").unwrap(),
+            vec![e("a", 0, true), e("b", 0, true), e("f.txt", 1, false)],
+        );
+        assert_eq!(row_name(&m, 0), "a");
+        m.set_dir_size(w("b").into_boxed_slice(), 50);
+        m.set_dir_size(w("a").into_boxed_slice(), 5);
+        assert_eq!(row_name(&m, 0), "a", "no re-sort while sizes arrive");
+        assert_eq!(m.dir_size(&w("b")), Some(50));
+        m.resort_now();
+        assert_eq!(row_name(&m, 0), "b");
+        assert_eq!(row_name(&m, 1), "a");
+        m.clear_dir_sizes();
+        assert_eq!(m.dir_size(&w("b")), None);
+    }
+
+    #[test]
+    fn sizes_survive_quiet_reset() {
+        let mut m = PanelModel::new(SortSpec {
+            key: SortKey::Size,
+            descending: true,
+        });
+        let path = WPath::parse(r"C:\").unwrap();
+        m.reset(path.clone(), vec![e("a", 0, true), e("b", 0, true)]);
+        m.set_dir_size(w("b").into_boxed_slice(), 50);
+        m.resort_now();
+        // A watcher refresh lists the same folder again.
+        m.reset(
+            path,
+            vec![e("a", 0, true), e("b", 0, true), e("c", 0, true)],
+        );
+        assert_eq!(row_name(&m, 0), "b");
     }
 
     #[test]

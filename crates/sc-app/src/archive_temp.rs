@@ -223,6 +223,8 @@ fn extract_now_in(
     if ctl.is_cancelled() {
         return Err(E_ABORTED);
     }
+    // Waits for a rewrite of the archive; none may start while this one is extracted.
+    let _reading = sc_core::archive::gate::read(archive, &ctl.cancel).ok_or(E_ABORTED)?;
     let index = sc_core::archive::index_for(archive, password, &ctl.cancel)?;
     if ctl.is_cancelled() {
         return Err(E_ABORTED);

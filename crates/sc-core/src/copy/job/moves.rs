@@ -185,6 +185,7 @@ impl Job<'_> {
                     dst_size: old.size,
                     dst_mtime: old.mtime,
                     dst_attrs: old.attrs,
+                    dst_encrypted: false,
                 };
                 match self.decide_conflict(info) {
                     None => return LinkStep::Stop,

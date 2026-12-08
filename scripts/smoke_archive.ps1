@@ -1,6 +1,6 @@
 # Archive smoke test: Enter on a zip opens it as a folder, a folder inside it and back with
 # "..", ".." from the archive root returns to its folder with the cursor on the zip, F3 views
-# a file from it, F5 extracts to the other panel, F8 is refused (read-only), and the temp
+# a file from it, F5 extracts to the other panel, F8 asks and Cancel keeps the zip, and the temp
 # folder of the run is removed at exit. Uses target\m4\release; files only in %TEMP%.
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -119,15 +119,14 @@ try {
     Check ((Test-Path "$t\d1\b.txt") -and ([IO.File]::ReadAllText("$t\d1\b.txt") -eq 'bbb')) "extracted bytes are right"
   }
 
-  # F8 inside the zip: refused, no delete confirmation, the archive is unchanged.
+  # F8 inside the zip: asks to delete from the archive; Cancel leaves the zip as it was.
   Start-Sleep -Milliseconds 500
   [void][AU]::SetForegroundWindow($main)
-  $before = @([AU]::Windows([uint32]$p.Id) | Where-Object { $_.Value -like '#32770|*' }).Count
   GoRow $list 2; Key $list 0x77
-  Start-Sleep -Milliseconds 1000
-  $after = @([AU]::Windows([uint32]$p.Id) | Where-Object { $_.Value -like '#32770|*' }).Count
-  Check ($after -eq $before) "F8 inside the zip opens no delete dialog ($before -> $after)"
-  Check ((Get-Item "$t\src\test.zip").Length -eq $zipLen) "the zip is unchanged"
+  $box = FindWindow $p '#32770|Delete'
+  Check ($box -ne [IntPtr]::Zero) "F8 inside the zip asks for confirmation"
+  if ($box -ne [IntPtr]::Zero) { Post $box 0x111 2 ([AU]::GetDlgItem($box, 2)); Start-Sleep -Milliseconds 800 }
+  Check ((Get-Item "$t\src\test.zip").Length -eq $zipLen) "Cancel: the zip is unchanged"
   Check ((Rows $list) -eq 3) "the zip still lists 3 rows"
 
   # Exit: the run's temp folder goes away.

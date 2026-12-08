@@ -19,6 +19,7 @@ use crate::copy_window;
 use crate::darkmode::{self, DarkMode, TitleBarStatus, UndocStatus};
 use crate::dialog::{self, DialogColors};
 use crate::drivebar::{self, Drive, DriveInfo, DriveSlot, IconCache, InfoButton};
+use crate::edit_session::{self, Exit, Session, State as EditState};
 use crate::icons::Icons;
 use crate::inline_edit;
 use crate::listview::{self, COL_ATTR, COL_DATE, COL_EXT, COL_NAME, COL_SIZE};
@@ -114,6 +115,9 @@ const WM_APP_INLINE_END: u32 = WM_APP + 8;
 const WM_APP_COPY_EVENT: u32 = WM_APP + 9;
 /// A file opened from an archive has been extracted (see `archive_temp`).
 const WM_APP_EXTRACTED: u32 = WM_APP + 10;
+/// The editor of a file edited from a zip ended, or its Done box was closed (wparam:
+/// session id; lparam: `edit_session::Exit`).
+const WM_APP_EDIT_DONE: u32 = WM_APP + 11;
 /// List view timers (ids chosen not to clash with the control's own).
 const TIMER_LONG_PRESS: usize = 0x5C01;
 const TIMER_SLOW_CLICK: usize = 0x5C02;
@@ -218,6 +222,73 @@ impl Passwords {
         }
         gone
     }
+}
+
+/// `loc.inner` joined with `name` (`\`-separated inner path).
+fn inner_join(loc: &ArchiveLoc, name: &[u16]) -> String {
+    let mut inner = String::from_utf16_lossy(&loc.inner);
+    if !inner.is_empty() {
+        inner.push('\\');
+    }
+    inner.push_str(&String::from_utf16_lossy(name));
+    inner
+}
+
+/// F8 inside a zip: folders go with everything below them.
+fn zip_changes_for_delete(
+    loc: &ArchiveLoc,
+    names: &[Vec<u16>],
+    index: &sc_core::archive::ArchiveIndex,
+) -> Vec<sc_core::archive::zip_write::ZipChange> {
+    use sc_core::archive::zip_write::ZipChange;
+    names
+        .iter()
+        .map(|n| {
+            let inner = inner_join(loc, n);
+            let w: Vec<u16> = inner.encode_utf16().collect();
+            if index.get(&w).is_some_and(|e| e.entry.is_dir()) {
+                ZipChange::DeleteTree { inner }
+            } else {
+                ZipChange::Delete { inner }
+            }
+        })
+        .collect()
+}
+
+/// Rename inside a zip (a folder renames everything below it).
+fn rename_change(
+    loc: &ArchiveLoc,
+    old: &[u16],
+    new: &str,
+    is_dir: bool,
+) -> sc_core::archive::zip_write::ZipChange {
+    use sc_core::archive::zip_write::ZipChange;
+    let from = inner_join(loc, old);
+    let to = inner_join(loc, &new.encode_utf16().collect::<Vec<u16>>());
+    if is_dir {
+        ZipChange::RenameTree { from, to }
+    } else {
+        ZipChange::Rename { from, to }
+    }
+}
+
+/// Renaming `old` to `new` in the zip folder `loc` would land on another entry (names
+/// match case-insensitively, as in the panel); a change of case of `old` itself is fine.
+fn zip_rename_clash(
+    loc: &ArchiveLoc,
+    ix: &sc_core::archive::ArchiveIndex,
+    old: &[u16],
+    new: &str,
+) -> bool {
+    let same_entry = String::from_utf16_lossy(old).to_uppercase() == new.to_uppercase();
+    let target: Vec<u16> = inner_join(loc, &new.encode_utf16().collect::<Vec<u16>>())
+        .encode_utf16()
+        .collect();
+    !same_entry && ix.get(&target).is_some()
+}
+
+fn only_zip_text() -> String {
+    "Only zip archives can be changed".to_string()
 }
 
 /// What a tab inside an archive is saved as: inside an archive with encrypted names, the
@@ -343,10 +414,10 @@ struct TabState {
     feed: Option<String>,
     /// Ctrl+S: typed characters go to the quick filter.
     filter_mode: bool,
-    /// Computed folder sizes (Alt+Shift+Enter, F3 on a folder), by entry name.
-    dir_sizes: HashMap<Box<[u16]>, u64>,
-    /// Folder sizes are being calculated.
+    /// Folder sizes are being calculated (they are kept in the model).
     sizing: bool,
+    /// The running calculation is of every folder (Alt+Shift+Enter): re-sort at its end.
+    resort_after_sizes: bool,
     /// The tab shows the inside of an archive (read-only; no watcher).
     archive: Option<ArchiveLoc>,
     /// The index the archive listing used (encrypted flags, names encrypted, volumes).
@@ -378,8 +449,8 @@ impl TabState {
             hist_pos: 0,
             feed: None,
             filter_mode: false,
-            dir_sizes: HashMap::new(),
             sizing: false,
+            resort_after_sizes: false,
             archive: None,
             archive_index: None,
             listing_cancel: ListingCancel::default(),
@@ -572,6 +643,11 @@ struct MainWindow {
     queue: JobQueue,
     /// Exit is waiting for the cancelled jobs to finish.
     exiting: Cell<bool>,
+    /// Files edited (F4) from zip archives, to be offered for saving back.
+    edit_sessions: RefCell<Vec<Session>>,
+    next_edit: Cell<u64>,
+    /// "Update and exit": close once the update jobs have finished.
+    exit_after_saves: Cell<bool>,
 }
 
 /// A copy/move job: its progress window and what is needed once it has finished.
@@ -700,6 +776,9 @@ pub fn run() -> Result<()> {
         job_rx,
         queue: JobQueue::new(),
         exiting: Cell::new(false),
+        edit_sessions: RefCell::new(Vec::new()),
+        next_edit: Cell::new(1),
+        exit_after_saves: Cell::new(false),
     });
 
     // SAFETY: no preconditions; NULL module name means the exe itself.
@@ -1430,6 +1509,10 @@ impl MainWindow {
                 self.on_extracted();
                 LRESULT(0)
             }
+            WM_APP_EDIT_DONE => {
+                self.on_edit_exit(wparam.0 as u64, Exit::from_code(lparam.0));
+                LRESULT(0)
+            }
             WM_APP_INLINE_END => {
                 self.end_inline_rename(wparam.0 == 1, Some(HWND(lparam.0 as _)));
                 LRESULT(0)
@@ -1481,7 +1564,7 @@ impl MainWindow {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_CLOSE => {
-                if !self.stop_copy_jobs() {
+                if !self.ask_unsaved_edits() || !self.stop_copy_jobs() {
                     return LRESULT(0);
                 }
                 self.save_settings();
@@ -2088,6 +2171,329 @@ impl MainWindow {
         remember_in(&mut known, archive, &|a| in_use.contains(a));
     }
 
+    /// The zip archive panel `idx` shows, with its index; None outside archives and for
+    /// other formats.
+    fn zip_panel(&self, idx: usize) -> Option<(ArchiveLoc, Arc<sc_core::archive::ArchiveIndex>)> {
+        let st = self.panels[idx].st();
+        let loc = st.archive.clone()?;
+        let ix = st.archive_index.clone()?;
+        (ix.format == sc_core::archive::Format::Zip).then_some((loc, ix))
+    }
+
+    /// `p` is an archive's root or a folder inside it (from the cached index).
+    fn archive_dir_exists(&self, p: &WPath) -> bool {
+        let Some(loc) = self.archive_location(p) else {
+            return false;
+        };
+        if loc.inner.is_empty() {
+            return true;
+        }
+        let password = self.password_for(&loc.archive);
+        let no = std::sync::atomic::AtomicBool::new(false);
+        sc_core::archive::index_for(&loc.archive, password.as_ref(), &no)
+            .is_ok_and(|ix| ix.get(&loc.inner).is_some_and(|e| e.entry.is_dir()))
+    }
+
+    /// Inside an archive that is not a zip: says so and returns true (nothing is changed).
+    fn refuse_unless_zip(&self, idx: usize) -> bool {
+        if self.panels[idx].st().archive.is_none() || self.zip_panel(idx).is_some() {
+            return false;
+        }
+        self.set_error(idx, only_zip_text());
+        true
+    }
+
+    /// Runs `changes` on the zip panel `idx` shows, as a job (progress window, waits for
+    /// other work on the archive).
+    fn start_archive_edit(
+        &self,
+        idx: usize,
+        loc: &ArchiveLoc,
+        changes: Vec<sc_core::archive::zip_write::ZipChange>,
+    ) -> Option<u64> {
+        let base = self.panels[idx].st().model.path().cloned()?;
+        let spec = JobSpec {
+            kind: Kind::Copy,
+            sources: Vec::new(),
+            source_archive: None,
+            password: None,
+            target_archive: None,
+            archive_edit: Some(sc_core::copy::ArchiveEdit {
+                archive: loc.archive.clone(),
+                changes,
+            }),
+            target: Target::Into(base.clone()),
+            mask: MaskSet::parse("*.*"),
+            mode: OverwriteMode::Ask,
+        };
+        self.start_copy_job(idx, base, spec, false)
+    }
+
+    /// F4 on a file in a zip: starts the editor through an edit session, so a changed copy
+    /// is offered to be saved back. False when the panel is not in a zip.
+    fn edit_from_zip(
+        &self,
+        idx: usize,
+        editor: &str,
+        path: &WPath,
+        dir: Option<WPath>,
+        inner: &[u16],
+    ) -> bool {
+        let Some((loc, index)) = self.zip_panel(idx) else {
+            return false;
+        };
+        let temp = std::path::PathBuf::from(path.to_string());
+        let archive_file = std::path::PathBuf::from(loc.archive.to_string());
+        let (Some(file_stamp), Some(archive_stamp)) = (
+            edit_session::stamp(&temp),
+            edit_session::stamp(&archive_file),
+        ) else {
+            return false;
+        };
+        let id = self.next_edit.get();
+        self.next_edit.set(id + 1);
+        self.edit_sessions.borrow_mut().push(Session {
+            id,
+            panel: idx,
+            archive: loc.archive.clone(),
+            inner: inner.to_vec(),
+            temp,
+            file_stamp,
+            archive_stamp,
+            encrypted: index.get(inner).is_some_and(|e| e.encrypted),
+            state: EditState::Editing,
+        });
+        let hwnd_raw = self.hwnd().0 as isize;
+        edit_session::launch(editor.to_string(), path, dir, move |exit| {
+            post(hwnd_raw, WM_APP_EDIT_DONE, id as usize, exit as isize);
+        });
+        true
+    }
+
+    /// The editor of session `id` ended (or its Done box was closed): ask about a changed
+    /// copy; an editor that ended at once gets the Done box first.
+    fn on_edit_exit(&self, id: u64, exit: Exit) {
+        let (idx, now_changed, names) = {
+            let sessions = self.edit_sessions.borrow();
+            let Some(s) = sessions.iter().find(|s| s.id == id) else {
+                return;
+            };
+            if !matches!(s.state, EditState::Editing | EditState::WaitingDone) {
+                return;
+            }
+            let changed = edit_session::changed(s, edit_session::stamp(&s.temp));
+            (s.panel, changed, edit_session::names(s))
+        };
+        let set_state = |state| {
+            if let Some(s) = self
+                .edit_sessions
+                .borrow_mut()
+                .iter_mut()
+                .find(|s| s.id == id)
+            {
+                s.state = state;
+            }
+        };
+        if now_changed {
+            set_state(EditState::Changed);
+            self.ask_save_edit(id);
+            return;
+        }
+        match exit {
+            Exit::Failed => {
+                set_state(EditState::Discarded);
+                self.set_error(idx, format!("Cannot start the editor for {}", names.0));
+            }
+            Exit::AtOnce => {
+                set_state(EditState::WaitingDone);
+                let hwnd_raw = self.hwnd().0 as isize;
+                edit_session::wait_done(names.0, names.1, move || {
+                    post(
+                        hwnd_raw,
+                        WM_APP_EDIT_DONE,
+                        id as usize,
+                        Exit::Later as isize,
+                    );
+                });
+            }
+            Exit::Later => set_state(EditState::Discarded),
+        }
+    }
+
+    /// "Update f.txt in a.zip?" for a changed session; Yes starts the update job.
+    fn ask_save_edit(&self, id: u64) {
+        let text = {
+            let sessions = self.edit_sessions.borrow();
+            let Some(s) = sessions.iter().find(|s| s.id == id) else {
+                return;
+            };
+            let archive_now = edit_session::stamp(&std::path::PathBuf::from(s.archive.to_string()));
+            edit_session::question(s, archive_now != Some(s.archive_stamp))
+        };
+        let text = wide(&text);
+        // SAFETY: valid HWND and NUL-terminated strings.
+        let answer = unsafe {
+            MessageBoxW(
+                Some(self.hwnd()),
+                PCWSTR(text.as_ptr()),
+                APP_TITLE,
+                MB_YESNO | MB_ICONQUESTION,
+            )
+        };
+        if answer == IDYES {
+            self.save_edit(id);
+        } else if let Some(s) = self
+            .edit_sessions
+            .borrow_mut()
+            .iter_mut()
+            .find(|s| s.id == id)
+        {
+            s.state = EditState::Discarded;
+        }
+    }
+
+    /// Starts the job that puts session `id`'s temp copy into its archive. False when it
+    /// could not be started (the session stays Changed).
+    fn save_edit(&self, id: u64) -> bool {
+        use sc_core::archive::zip_write::ZipChange;
+        use std::os::windows::fs::MetadataExt;
+        let (idx, loc, change) = {
+            let sessions = self.edit_sessions.borrow();
+            let Some(s) = sessions.iter().find(|s| s.id == id) else {
+                return false;
+            };
+            let Ok(md) = std::fs::metadata(&s.temp) else {
+                self.set_error(s.panel, format!("Cannot read {}", s.temp.display()));
+                return false;
+            };
+            let Some(source) = WPath::parse(&s.temp.to_string_lossy()) else {
+                return false;
+            };
+            let loc = ArchiveLoc {
+                archive: s.archive.clone(),
+                inner: Vec::new(),
+            };
+            let change = ZipChange::AddFile {
+                inner: String::from_utf16_lossy(&s.inner),
+                source,
+                mtime: md.last_write_time(),
+                attrs: md.file_attributes(),
+            };
+            (s.panel, loc, change)
+        };
+        let Some(job) = self.start_archive_edit(idx, &loc, vec![change]) else {
+            return false;
+        };
+        if let Some(s) = self
+            .edit_sessions
+            .borrow_mut()
+            .iter_mut()
+            .find(|s| s.id == id)
+        {
+            s.state = EditState::Saving(job);
+        }
+        true
+    }
+
+    /// Exit with edited copies not saved into their archives: Yes updates them and exits
+    /// when that is done, No exits, Cancel stays. True when exit may go on now.
+    fn ask_unsaved_edits(&self) -> bool {
+        if self.exiting.get() || edit_session::pending(&self.edit_sessions.borrow()) == 0 {
+            return true;
+        }
+        let (unsaved, open): (Vec<u64>, usize) = {
+            let sessions = self.edit_sessions.borrow();
+            let mut unsaved = Vec::new();
+            let mut open = 0;
+            for s in sessions.iter() {
+                let live = matches!(
+                    s.state,
+                    EditState::Editing | EditState::WaitingDone | EditState::Changed
+                );
+                if !live {
+                    continue;
+                }
+                if edit_session::changed(s, edit_session::stamp(&s.temp)) {
+                    unsaved.push(s.id);
+                } else if s.state != EditState::Changed {
+                    open += 1; // the editor (or its Done box) is still up
+                }
+            }
+            (unsaved, open)
+        };
+        let Some(text) = edit_session::exit_text(unsaved.len(), open) else {
+            return true;
+        };
+        let text = wide(&text);
+        let style = if unsaved.is_empty() {
+            MB_OKCANCEL | MB_ICONWARNING
+        } else {
+            MB_YESNOCANCEL | MB_ICONWARNING
+        };
+        // SAFETY: valid HWND and NUL-terminated strings; no borrow is held.
+        let answer =
+            unsafe { MessageBoxW(Some(self.hwnd()), PCWSTR(text.as_ptr()), APP_TITLE, style) };
+        if answer == IDOK {
+            return true;
+        }
+        if answer == IDNO {
+            for s in self.edit_sessions.borrow_mut().iter_mut() {
+                if unsaved.contains(&s.id) {
+                    s.state = EditState::Discarded;
+                }
+            }
+            return true;
+        }
+        if answer == IDYES {
+            let mut started = false;
+            for id in unsaved {
+                if let Some(s) = self
+                    .edit_sessions
+                    .borrow_mut()
+                    .iter_mut()
+                    .find(|s| s.id == id)
+                {
+                    s.state = EditState::Changed;
+                }
+                started |= self.save_edit(id);
+            }
+            self.exit_after_saves.set(started);
+        }
+        false
+    }
+
+    /// An update job of an edit session finished: Saved, or Changed again so exit asks.
+    /// With "Update and exit", closes when the last job is done and every save worked.
+    fn on_edit_job_finished(&self, job: u64, done: bool) {
+        let mut failed = false;
+        for s in self.edit_sessions.borrow_mut().iter_mut() {
+            if s.state == EditState::Saving(job) {
+                s.state = if done {
+                    EditState::Saved
+                } else {
+                    EditState::Changed
+                };
+                failed |= !done;
+            }
+        }
+        if !self.exit_after_saves.get() {
+            return;
+        }
+        if failed {
+            self.exit_after_saves.set(false); // the job window says why; exit is off
+            return;
+        }
+        let saving = self
+            .edit_sessions
+            .borrow()
+            .iter()
+            .any(|s| matches!(s.state, EditState::Saving(_)));
+        if !saving && self.copy_jobs.borrow().is_empty() {
+            self.exit_after_saves.set(false);
+            post(self.hwnd().0 as isize, WM_CLOSE, 0, 0);
+        }
+    }
+
     /// Shows "Archives are read-only" and returns true when panel `idx` is inside one.
     fn refuse_in_archive(&self, idx: usize) -> bool {
         if self.panels[idx].st().archive.is_none() {
@@ -2383,8 +2789,10 @@ impl MainWindow {
                 }
                 OpenKind::Edit => {
                     let editor = self.settings.borrow().editor.clone();
-                    run_program(editor, format!("\"{path}\""), dir);
-                    self.set_error(idx, "Edited copy is not saved into the archive".into());
+                    if !self.edit_from_zip(idx, &editor, &path, dir.clone(), &done.inner) {
+                        run_program(editor, format!("\"{path}\""), dir);
+                        self.set_error(idx, "Edited copy is not saved into the archive".into());
+                    }
                 }
             }
         }
@@ -2578,7 +2986,7 @@ impl MainWindow {
             if !quiet {
                 st.feed = None;
                 st.filter_mode = false;
-                st.dir_sizes.clear();
+                st.model.clear_dir_sizes();
                 if !st.model.filter_text().is_empty() {
                     st.model.set_filter("");
                 }
@@ -3246,6 +3654,7 @@ impl MainWindow {
             if st.pending.is_some() {
                 return; // still loading: sizes would be lost when it is shown
             }
+            let all = names.is_none();
             let names = names.unwrap_or_else(|| {
                 (0..st.model.row_count())
                     .filter_map(|r| match st.model.row(r) {
@@ -3258,6 +3667,7 @@ impl MainWindow {
                 return;
             }
             st.sizing = true;
+            st.resort_after_sizes = all;
             SizeRequest {
                 tag: idx,
                 generation: st.generation,
@@ -3292,7 +3702,7 @@ impl MainWindow {
                 let row = {
                     let mut st = panel.st_mut();
                     let row = st.model.row_of_name(&name);
-                    st.dir_sizes.insert(name.into_boxed_slice(), size.bytes);
+                    st.model.set_dir_size(name.into_boxed_slice(), size.bytes);
                     row
                 };
                 if let Some(row) = row {
@@ -3300,7 +3710,25 @@ impl MainWindow {
                 }
             }
             SizeEvent::Done { .. } => {
-                panel.st_mut().sizing = false;
+                let list = panel.list();
+                let cursor = listview::cursor(list);
+                let moved_to = {
+                    let mut st = panel.st_mut();
+                    st.sizing = false;
+                    let resort = std::mem::take(&mut st.resort_after_sizes)
+                        && st.model.sort().key == SortKey::Size;
+                    resort.then(|| {
+                        let entry = cursor.and_then(|r| st.model.entry_index(r));
+                        st.model.resort_now();
+                        entry.and_then(|e| st.model.row_of_entry(e))
+                    })
+                };
+                if let Some(row) = moved_to {
+                    listview::invalidate(list);
+                    if let Some(row) = row {
+                        listview::set_cursor(list, row);
+                    }
+                }
                 self.invalidate_chrome(idx);
             }
         }
@@ -3932,8 +4360,8 @@ impl MainWindow {
             return; // exit is waiting for the running jobs to stop
         }
         let in_archive = self.panels[idx].st().archive.clone();
-        if is_move && in_archive.is_some() {
-            self.set_error(idx, read_only_text());
+        if is_move && in_archive.is_some() && self.zip_panel(idx).is_none() {
+            self.set_error(idx, only_zip_text());
             return;
         }
         let Some((base, names)) = self.selection(idx) else {
@@ -3985,21 +4413,25 @@ impl MainWindow {
         }
         let sources: Vec<WPath> = names.iter().map(|n| base.join(n)).collect();
         let input = copy_dialog::absolutize(&choice.target, &base);
-        let target = match names::resolve_target(&input, &base, &sources, &wpath_is_dir) {
+        // A folder inside an archive counts as a folder (it is not one on disk).
+        let is_dir = |p: &WPath| wpath_is_dir(p) || self.archive_dir_exists(p);
+        let target = match names::resolve_target(&input, &base, &sources, &is_dir) {
             Ok(t) => t,
             Err(e) => {
                 self.set_error(idx, format!("{verb}: {e}"));
                 return;
             }
         };
-        // Nothing is ever written into an archive (F5 into the other panel's archive, or a
-        // plain name for an item inside one).
+        // Into an archive: zip only (the job refuses others), never from another archive.
         let target_dir = match &target {
             Target::Into(dir) => dir.clone(),
             Target::As(path) => path.parent().map_or_else(|| path.clone(), |(d, _)| d),
         };
-        if self.archive_location(&target_dir).is_some() {
-            self.set_error(idx, read_only_text());
+        let target_archive = self.archive_location(&target_dir).map(|l| l.archive);
+        if let (Some(t), Some(s)) = (&target_archive, &in_archive)
+            && sc_core::archive::set_key(t) != sc_core::archive::set_key(&s.archive)
+        {
+            self.set_error(idx, "Copying between archives is not supported yet".into());
             return;
         }
         // The resolved absolute target goes to the history, not the text as typed.
@@ -4040,6 +4472,8 @@ impl MainWindow {
             sources,
             source_archive: in_archive.map(|l| l.archive),
             password,
+            target_archive,
+            archive_edit: None,
             target,
             mask: MaskSet::parse(&choice.mask),
             mode: choice.mode,
@@ -4049,15 +4483,16 @@ impl MainWindow {
 
     /// Starts a copy/move job (or queues it with `queue`) and opens its progress window.
     /// `idx`/`base` are the source panel and folder: refreshed and unmarked when it is done.
-    fn start_copy_job(&self, idx: usize, base: WPath, spec: JobSpec, queue: bool) {
+    fn start_copy_job(&self, idx: usize, base: WPath, spec: JobSpec, queue: bool) -> Option<u64> {
         if self.exiting.get() {
             // Exit is waiting for the running jobs: none may start (the F5/F6 dialog may
             // have been open when it began).
-            return;
+            return None;
         }
-        let verb = match spec.kind {
-            Kind::Copy => "Copy",
-            Kind::Move => "Move",
+        let verb = match (&spec.archive_edit, spec.kind) {
+            (Some(_), _) => "Update",
+            (None, Kind::Copy) => "Copy",
+            (None, Kind::Move) => "Move",
         };
         let (dest, new_name) = match &spec.target {
             Target::Into(dir) => (dir.clone(), None),
@@ -4065,13 +4500,14 @@ impl MainWindow {
                 Some((parent, leaf)) => (parent, Some(leaf)),
                 None => {
                     self.set_error(idx, format!("{verb}: invalid target path"));
-                    return;
+                    return None;
                 }
             },
         };
-        let from = match spec.sources.as_slice() {
-            [one] => one.to_string(),
-            many => format!("{} items in {base}", many.len()),
+        let from = match (&spec.archive_edit, spec.sources.as_slice()) {
+            (Some(e), _) => e.archive.to_string(),
+            (None, [one]) => one.to_string(),
+            (None, many) => format!("{} items in {base}", many.len()),
         };
         let to = match &spec.target {
             Target::Into(dir) => folder_text(&dir.to_string()),
@@ -4097,7 +4533,7 @@ impl MainWindow {
                 // Nobody could answer its questions: stop it.
                 job.cancel();
                 self.set_error(idx, format!("{verb}: {}", e.message().trim_end()));
-                return;
+                return None;
             }
         };
         copy_window::set_route(hwnd, &from, &to);
@@ -4113,6 +4549,7 @@ impl MainWindow {
                 new_name,
             },
         );
+        Some(id)
     }
 
     /// Routes a job event to its progress window; `Finished` also refreshes the panels.
@@ -4127,6 +4564,7 @@ impl MainWindow {
                 if let Some(job) = job {
                     self.on_copy_finished(job, &summary);
                 }
+                self.on_edit_job_finished(id, summary.state == JobState::Done);
             }
             other => copy_window::on_event(hwnd, other),
         }
@@ -4259,7 +4697,7 @@ impl MainWindow {
     /// cursor in place (TC style). The box covers the name and extension columns and
     /// starts with the name without its extension selected.
     fn rename(&self, idx: usize) {
-        if self.refuse_in_archive(idx) {
+        if self.refuse_unless_zip(idx) {
             return;
         }
         // Only one box at a time: a box still open elsewhere is accepted first.
@@ -4378,6 +4816,20 @@ impl MainWindow {
             return;
         }
         let new_w: Vec<u16> = new.encode_utf16().collect();
+        if let Some((loc, ix)) = self.zip_panel(r.panel) {
+            let old_inner: Vec<u16> = inner_join(&loc, &r.name).encode_utf16().collect();
+            let is_dir = ix.get(&old_inner).is_some_and(|e| e.entry.is_dir());
+            if zip_rename_clash(&loc, &ix, &r.name, new) {
+                self.set_error(r.panel, format!("Rename: {new} already exists"));
+                return;
+            }
+            self.start_archive_edit(
+                r.panel,
+                &loc,
+                vec![rename_change(&loc, &r.name, new, is_dir)],
+            );
+            return;
+        }
         let op = FileOp::Rename {
             source: r.base.join(&r.name).as_wide().to_vec(),
             new_name: new_w.clone(),
@@ -4569,9 +5021,14 @@ impl MainWindow {
             return None;
         }
         let st = self.panels[idx].try_st()?;
-        // Inside an archive nothing can be renamed: the click just stays a click (no
+        // Inside an archive only zips can be renamed; elsewhere the click stays a click (no
         // "read-only" message for something the user did not ask for).
-        (st.archive.is_none() && matches!(st.model.row(row), Some(Row::Entry(..)))).then_some(row)
+        let writable = st.archive.is_none()
+            || st
+                .archive_index
+                .as_ref()
+                .is_some_and(|ix| ix.format == sc_core::archive::Format::Zip);
+        (writable && matches!(st.model.row(row), Some(Row::Entry(..)))).then_some(row)
     }
 
     /// Starts the rename only after the double-click time, so a double click still opens.
@@ -4613,7 +5070,27 @@ impl MainWindow {
 
     /// F7: new folder in the active panel.
     fn new_folder(&self, idx: usize) {
-        if self.refuse_in_archive(idx) {
+        if self.refuse_unless_zip(idx) {
+            return;
+        }
+        if let Some((loc, _)) = self.zip_panel(idx) {
+            let Some(name) = self.ask("New folder", "Folder name:", "", None) else {
+                return;
+            };
+            let name = name.trim().to_string();
+            if name.is_empty() || !inline_edit::is_valid_name(&name) {
+                self.set_error(
+                    idx,
+                    "New folder: a name cannot contain \\ / : * ? \" < > |".into(),
+                );
+                return;
+            }
+            let inner = inner_join(&loc, &name.encode_utf16().collect::<Vec<u16>>());
+            self.start_archive_edit(
+                idx,
+                &loc,
+                vec![sc_core::archive::zip_write::ZipChange::AddDir { inner }],
+            );
             return;
         }
         let Some(base) = self.panels[idx].st().model.path().cloned() else {
@@ -4637,7 +5114,33 @@ impl MainWindow {
     /// F8 / Del: to the Recycle Bin after our confirmation. Shift: permanently (the
     /// shell asks for confirmation itself).
     fn delete(&self, idx: usize, permanent: bool) {
-        if self.refuse_in_archive(idx) {
+        if self.refuse_unless_zip(idx) {
+            return;
+        }
+        if let Some((loc, ix)) = self.zip_panel(idx) {
+            let Some((_, names)) = self.selection(idx) else {
+                return;
+            };
+            let archive_name = loc.archive.parent().map_or_else(
+                || loc.archive.to_string(),
+                |(_, n)| String::from_utf16_lossy(&n),
+            );
+            let text = wide(&format!(
+                "Delete {} from {archive_name}? It cannot be restored.",
+                Self::describe(&names)
+            ));
+            // SAFETY: valid owner and NUL-terminated strings; no borrow is held.
+            let answer = unsafe {
+                MessageBoxW(
+                    Some(self.hwnd()),
+                    PCWSTR(text.as_ptr()),
+                    w!("Delete"),
+                    MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON1,
+                )
+            };
+            if answer == IDOK {
+                self.start_archive_edit(idx, &loc, zip_changes_for_delete(&loc, &names, &ix));
+            }
             return;
         }
         let Some((base, names)) = self.selection(idx) else {
@@ -5513,8 +6016,8 @@ impl MainWindow {
             (Row::Parent, _) => copy_text(item, &[]),
             (Row::Entry(_, e), COL_NAME) => copy_text(item, e.stem()),
             (Row::Entry(_, e), COL_EXT) => copy_text(item, e.ext()),
-            (Row::Entry(_, e), COL_SIZE) if e.is_dir() => match st.dir_sizes.get(&e.name) {
-                Some(&size) => copy_str(item, &group_thousands(size)),
+            (Row::Entry(_, e), COL_SIZE) if e.is_dir() => match st.model.dir_size(&e.name) {
+                Some(size) => copy_str(item, &group_thousands(size)),
                 None => copy_str(item, "<DIR>"),
             },
             (Row::Entry(_, e), COL_SIZE) => copy_str(item, &group_thousands(e.size)),
@@ -6266,6 +6769,80 @@ mod tests {
         assert_eq!(p.get(&a), Some(sc_core::archive::Password::new("1")));
         p.forget(&a);
         assert!(p.get(&a).is_none());
+    }
+
+    #[test]
+    fn zip_rename_onto_existing_name_is_a_clash() {
+        let loc = ArchiveLoc {
+            archive: WPath::parse(r"C:\a.zip").unwrap(),
+            inner: "sub".encode_utf16().collect(),
+        };
+        let ix = sc_core::archive::index::from_raw_for_tests(&[
+            ("sub/f.txt", false),
+            ("sub/b.txt", false),
+            ("sub/d/", true),
+        ]);
+        let f: Vec<u16> = "f.txt".encode_utf16().collect();
+        assert!(zip_rename_clash(&loc, &ix, &f, "b.txt"), "exact name");
+        assert!(
+            zip_rename_clash(&loc, &ix, &f, "B.TXT"),
+            "same name in another case"
+        );
+        assert!(zip_rename_clash(&loc, &ix, &f, "d"), "a folder");
+        assert!(
+            !zip_rename_clash(&loc, &ix, &f, "F.TXT"),
+            "only its own case changes"
+        );
+        assert!(!zip_rename_clash(&loc, &ix, &f, "g.txt"));
+    }
+
+    #[test]
+    fn zip_delete_and_rename_changes() {
+        use sc_core::archive::zip_write::ZipChange;
+        let loc = ArchiveLoc {
+            archive: WPath::parse(r"C:\a.zip").unwrap(),
+            inner: "sub".encode_utf16().collect(),
+        };
+        let ix =
+            sc_core::archive::index::from_raw_for_tests(&[("sub/f.txt", false), ("sub/d/", true)]);
+        let names: Vec<Vec<u16>> = ["f.txt", "d"]
+            .iter()
+            .map(|n| n.encode_utf16().collect())
+            .collect();
+        assert_eq!(
+            zip_changes_for_delete(&loc, &names, &ix),
+            vec![
+                ZipChange::Delete {
+                    inner: r"sub\f.txt".into()
+                },
+                ZipChange::DeleteTree {
+                    inner: r"sub\d".into()
+                },
+            ]
+        );
+        assert_eq!(
+            rename_change(
+                &loc,
+                &"f.txt".encode_utf16().collect::<Vec<u16>>(),
+                "g.txt",
+                false
+            ),
+            ZipChange::Rename {
+                from: r"sub\f.txt".into(),
+                to: r"sub\g.txt".into()
+            }
+        );
+        let root = ArchiveLoc {
+            inner: Vec::new(),
+            ..loc
+        };
+        assert_eq!(
+            rename_change(&root, &"d".encode_utf16().collect::<Vec<u16>>(), "e", true),
+            ZipChange::RenameTree {
+                from: "d".into(),
+                to: "e".into()
+            }
+        );
     }
 
     #[test]

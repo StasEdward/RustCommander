@@ -188,7 +188,7 @@ pub fn extract_entry_with(
 }
 
 /// `E_CHANGED` when the archive file is no longer the one `index` was built from.
-fn check_unchanged(index: &ArchiveIndex) -> Result<(), i32> {
+pub(crate) fn check_unchanged(index: &ArchiveIndex) -> Result<(), i32> {
     // A volume that is gone or different: the index no longer describes the archive.
     let same = index
         .stamp
@@ -444,6 +444,12 @@ fn set_attributes(path: &str, attrs: u32) -> Result<(), i32> {
 #[cfg(not(windows))]
 fn set_attributes(_: &str, _: u32) -> Result<(), i32> {
     Ok(())
+}
+
+/// Sets a file's attributes (tests of other modules).
+#[cfg(test)]
+pub(crate) fn tests_set_attributes(path: &std::path::Path, attrs: u32) {
+    set_attributes(&path.to_string_lossy(), attrs).unwrap();
 }
 
 /// One pass over the archive in its stored order, for formats that can only be read

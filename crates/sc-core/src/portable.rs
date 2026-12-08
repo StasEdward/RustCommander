@@ -128,10 +128,17 @@ mod tests {
         fs::write(exe.join(LEGACY_SETTINGS_FILE_NAME), "old").unwrap();
         let loc = resolve(Some(&exe), None).unwrap();
         assert_eq!(fs::read_to_string(&loc.file).unwrap(), "old");
-        assert!(exe.join(LEGACY_SETTINGS_FILE_NAME).exists(), "kept for going back");
+        assert!(
+            exe.join(LEGACY_SETTINGS_FILE_NAME).exists(),
+            "kept for going back"
+        );
         fs::write(&loc.file, "new").unwrap();
         resolve(Some(&exe), None).unwrap();
-        assert_eq!(fs::read_to_string(&loc.file).unwrap(), "new", "never overwritten");
+        assert_eq!(
+            fs::read_to_string(&loc.file).unwrap(),
+            "new",
+            "never overwritten"
+        );
         let _ = fs::remove_dir_all(&exe);
 
         // %APPDATA%\StasevCommander\StasevCommander.ini.

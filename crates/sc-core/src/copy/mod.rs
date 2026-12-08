@@ -7,8 +7,8 @@ pub mod plan;
 pub mod queue;
 
 pub use job::{
-    ConflictInfo, E_LINK_UNCHECKED, E_SAME_FILE, ErrorAnswer, ErrorInfo, JobEvent, JobHandle,
-    JobSpec, JobState, Progress, Summary, start,
+    ArchiveEdit, ConflictInfo, E_LINK_UNCHECKED, E_SAME_FILE, ErrorAnswer, ErrorInfo, JobEvent,
+    JobHandle, JobSpec, JobState, Progress, Summary, start,
 };
 pub use queue::JobQueue;
 

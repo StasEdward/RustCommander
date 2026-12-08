@@ -137,3 +137,15 @@ Same dev PC. Release build of `crates/sc-core/examples/archive_bench.rs` (median
 - The archives were written by `rars`, not by WinRAR (none on this PC); its compression differs from WinRAR's, so the extraction speed is indicative only. No comparison with 7-Zip: none is installed.
 - Release exe: 1,947,136 bytes before (the rename, commit 38bdedb), 3,517,440 bytes after (+1,570,304 bytes, +81%). The growth is the RAR decoder family (RAR 1.3 to 7 codecs, filters, PPMd), AES/SHA/HMAC for encrypted archives and BLAKE2sp. Still one file with no DLLs.
 - Then the release profile switched from `panic = "abort"` to `panic = "unwind"` (review fix: a decoder panic on a hostile archive is caught and reported instead of ending the program and its copy jobs): 4,566,016 bytes (+1,048,576, unwind tables). Total growth from RAR support and unwinding: +2,618,880 bytes.
+
+## Writing into zip archives (2026-12-08)
+Same dev PC. Release build of `crates/sc-core/examples/archive_bench.rs zipwrite`, median of 3. It times `zip_write::rewrite` with one `AddFile` of a small file: the whole archive is rewritten into a temp file next to it (every other entry copied raw, without recompressing) and swapped in with `ReplaceFileW`. The archives are written to %TEMP% (C:, NVMe) just before and are in the page cache.
+
+| archive | add one small file, median |
+|---|---|
+| zip, 10,000 small files in 100 folders (1.4 MB) | 80 ms |
+| zip, 8 x 128 MiB deflated files (1 GiB uncompressed, 950 MB) | 741 ms (about 1,220 MiB/s of archive) |
+
+- A rewrite costs one read and one write of the archive, so adding to a large zip takes as long as copying it. With many entries the per-entry work (central directory, local headers) dominates: 10,000 entries take about 8 us each.
+- Warm cache, one machine, 3 runs.
+- Release exe: 4,588,032 bytes before (commit fe1f69d, the branch point), 5,013,504 bytes after (+425,472 bytes, +9%). The growth is the zip writer with its deflate compressor and the write paths in the copy engine and the UI.
