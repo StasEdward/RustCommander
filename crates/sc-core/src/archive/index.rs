@@ -294,15 +294,29 @@ pub(crate) fn from_raw(format: Format, raw: Vec<RawEntry>) -> ArchiveIndex {
     }
 }
 
+/// Names given so far in one folder (upper-cased), and for each duplicated name the next
+/// counter to try, so many duplicates are named in linear time.
+#[derive(Default)]
+struct Used {
+    names: std::collections::HashSet<Vec<u16>>,
+    next: HashMap<(Vec<u16>, bool), u32>,
+}
+
 /// Gives a name not used yet in this folder (case-insensitive): `name`, or `name (2)`…
-fn unique(name: &str, is_dir: bool, used: &mut std::collections::HashSet<Vec<u16>>) -> Vec<u16> {
+fn unique(name: &str, is_dir: bool, used: &mut Used) -> Vec<u16> {
     let w: Vec<u16> = name.encode_utf16().collect();
-    let pick = if used.contains(&upper(&w)) {
-        crate::copy::names::auto_rename(&w, is_dir, &|n| used.contains(&upper(n)))
+    let key = upper(&w);
+    let pick = if used.names.contains(&key) {
+        let start = used.next.get(&(key.clone(), is_dir)).copied().unwrap_or(2);
+        let (pick, n) = crate::copy::names::auto_rename_from(&w, is_dir, start, &|n| {
+            used.names.contains(&upper(n))
+        });
+        used.next.insert((key, is_dir), n + 1);
+        pick
     } else {
         w
     };
-    used.insert(upper(&pick));
+    used.names.insert(upper(&pick));
     pick
 }
 
@@ -310,7 +324,7 @@ fn unique(name: &str, is_dir: bool, used: &mut std::collections::HashSet<Vec<u16
 /// Returns the newest date in it, used for synthesized folders.
 fn emit(dir: &Dir, path: &[u16], out: &mut HashMap<Vec<u16>, Vec<IndexEntry>>) -> u64 {
     use crate::entry::{ATTR_DIRECTORY, ATTR_REPARSE_POINT};
-    let mut used = std::collections::HashSet::new();
+    let mut used = Used::default();
     let mut list = Vec::new();
     let mut newest = 0;
     for node in &dir.children {
@@ -503,6 +517,21 @@ pub(crate) mod tests {
         );
         assert_eq!(names_of(&ix, ""), ["a"]);
         assert_eq!(names_of(&ix, "a"), ["ok.txt"]);
+    }
+
+    #[test]
+    fn many_identical_names_stay_fast() {
+        // Each duplicate used to probe " (2)", " (3)"... from the start: quadratic.
+        let n = 20_000;
+        let entries = (0..n).map(|_| raw("a.txt", RawKind::File)).collect();
+        let t = std::time::Instant::now();
+        let ix = from_raw(Format::Zip, entries);
+        let took = t.elapsed();
+        let names: std::collections::HashSet<String> = names_of(&ix, "").into_iter().collect();
+        assert_eq!(names.len(), n, "all distinct");
+        assert!(names.contains("a.txt") && names.contains("a (2).txt"));
+        assert!(names.contains(&format!("a ({n}).txt")));
+        assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
     }
 
     #[test]
