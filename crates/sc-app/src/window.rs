@@ -4040,6 +4040,8 @@ impl MainWindow {
             sources,
             source_archive: in_archive.map(|l| l.archive),
             password,
+            target_archive: None,
+            archive_edit: None,
             target,
             mask: MaskSet::parse(&choice.mask),
             mode: choice.mode,

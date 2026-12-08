@@ -153,6 +153,8 @@ mod tests {
             sources: vec![wp(src)],
             source_archive: None,
             password: None,
+            target_archive: None,
+            archive_edit: None,
             target: Target::Into(wp(into)),
             mask: MaskSet::parse("*.*"),
             mode: OverwriteMode::Ask,
