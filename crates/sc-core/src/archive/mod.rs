@@ -103,6 +103,27 @@ pub fn detect_by_content(path: &WPath) -> Option<Format> {
     None
 }
 
+/// An empty tar has no header, only zero blocks, so content alone cannot tell it from
+/// any file of zeros: it is recognized when the name says tar (`x.tar`, `x.tar.gz`...)
+/// and the (decompressed) data starts with a zero block or is empty.
+pub fn detect_empty_tar(path: &WPath) -> Option<Format> {
+    use std::io::Read;
+    let name = path.as_wide().rsplit(|&c| c == u16::from(b'\\')).next()?;
+    let format = detect_by_name(name)?;
+    let file = std::io::BufReader::new(open_read(path).ok()?);
+    let mut r: Box<dyn Read> = match format {
+        Format::Tar => Box::new(file),
+        Format::TarGz => Box::new(flate2::read::GzDecoder::new(file)),
+        Format::TarBz2 => Box::new(bzip2::read::BzDecoder::new(file)),
+        Format::TarXz => Box::new(lzma_rust2::XzReader::new(file, false)),
+        Format::Zip | Format::SevenZ => return None,
+    };
+    let mut block = [0u8; 512];
+    let n = read_full(&mut r, &mut block);
+    let zeros = (n == 0 || n == 512) && block[..n].iter().all(|&b| b == 0);
+    zeros.then_some(format)
+}
+
 /// Splits a panel path into (archive file, path inside it) when it points into an archive:
 /// a `known` archive (entered with Ctrl+PgDn, or restored) is a prefix, or a component has
 /// an archive extension and `is_file` confirms it is a file. A path with no such component

@@ -164,7 +164,9 @@ impl ArchiveIndex {
 pub fn build_index(path: &WPath, cancel: &AtomicBool) -> Result<ArchiveIndex, i32> {
     // Open first so a missing or locked file reports its own error, not "not an archive".
     drop(super::open_read(path).map_err(|e| super::io_hr(&e))?);
-    let format = detect_by_content(path).ok_or(E_NOT_ARCHIVE)?;
+    let format = detect_by_content(path)
+        .or_else(|| super::detect_empty_tar(path))
+        .ok_or(E_NOT_ARCHIVE)?;
     let raw = match format {
         Format::Zip => super::zip_reader::read_zip(path, format, cancel)?,
         Format::SevenZ => super::sevenz_reader::read_7z(path, format, cancel)?,
@@ -545,6 +547,34 @@ pub(crate) mod tests {
         assert_eq!(names_of(&ix, ""), ["only"]);
         assert_eq!(names_of(&ix, "only"), ["sub"]);
         assert!(ix.list(&w("only\\sub")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn empty_tar_archives_list_empty() {
+        // tar writes only its end-of-archive zero blocks; there is no header to recognize.
+        let t = TempDir::new("empty-tar");
+        let empty = tar::Builder::new(Vec::new()).into_inner().unwrap();
+        let tp = t.file("e.tar");
+        std::fs::write(&tp, &empty).unwrap();
+        let gp = t.file("e.tar.gz");
+        {
+            let mut e = flate2::write::GzEncoder::new(
+                std::fs::File::create(&gp).unwrap(),
+                flate2::Compression::default(),
+            );
+            e.write_all(&empty).unwrap();
+            e.finish().unwrap();
+        }
+        for p in [&tp, &gp] {
+            assert!(index_of(p).list(&w("")).unwrap().is_empty(), "{p:?}");
+        }
+        // Zero blocks are only an empty tar when the name says tar.
+        let zp = t.file("zeros.zip");
+        std::fs::write(&zp, &empty).unwrap();
+        assert_eq!(
+            build_index(&wpath(&zp), &AtomicBool::new(false)).err(),
+            Some(E_NOT_ARCHIVE)
+        );
     }
 
     /// A zip written by hand with a CP437 name (0x81 = 'ü') and no UTF-8 flag.
