@@ -187,6 +187,19 @@ pub fn detect_by_content(path: &WPath) -> Option<Format> {
     None
 }
 
+/// A RAR dictionary size as text ("8 GB"); None when unknown (0).
+pub fn dictionary_text(bytes: u64) -> Option<String> {
+    (bytes > 0).then(|| format!("{} GB", (bytes + (1 << 29)) >> 30))
+}
+
+/// The memory-limit error with the dictionary the archive asks for, when known.
+pub fn memory_limit_text(max_dictionary: u64) -> String {
+    match dictionary_text(max_dictionary) {
+        Some(size) => format!("Needs more memory than allowed (dictionary of {size})"),
+        None => "Needs more memory than allowed (dictionary over 4 GB)".to_string(),
+    }
+}
+
 /// Runs a reader on untrusted archive data; a panic in it (a decoder bug a hostile
 /// archive can reach) is reported as a damaged archive instead of ending the program.
 pub fn guarded<T>(f: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> {
@@ -471,6 +484,23 @@ pub(crate) mod tests {
         let rar = temp("old13.rar");
         std::fs::write(&rar, &old).unwrap();
         assert_eq!(detect_by_content(&wpath(&rar)), Some(Format::Rar));
+    }
+
+    #[test]
+    fn memory_text_names_the_dictionary() {
+        assert_eq!(
+            memory_limit_text(8 << 30),
+            "Needs more memory than allowed (dictionary of 8 GB)"
+        );
+        assert_eq!(
+            memory_limit_text(6 << 29),
+            "Needs more memory than allowed (dictionary of 3 GB)"
+        );
+        assert_eq!(
+            memory_limit_text(0),
+            "Needs more memory than allowed (dictionary over 4 GB)",
+            "size unknown"
+        );
     }
 
     #[test]

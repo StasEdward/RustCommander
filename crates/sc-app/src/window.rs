@@ -2323,6 +2323,16 @@ impl MainWindow {
                     }
                     continue;
                 }
+                Err(sc_core::archive::E_MEMORY_LIMIT) => {
+                    let dict = self.panels[idx]
+                        .st()
+                        .archive_index
+                        .as_ref()
+                        .map_or(0, |ix| ix.max_dictionary);
+                    let text = sc_core::archive::memory_limit_text(dict);
+                    self.set_error(idx, format!("Cannot open {shown}: {text}"));
+                    continue;
+                }
                 Err(sc_core::archive::E_VOLUME_MISSING)
                     if self.missing_volume_name(idx).is_some() =>
                 {

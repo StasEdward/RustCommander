@@ -412,6 +412,9 @@ pub(crate) fn retry_needs_password(hr: i32) -> bool {
 pub(crate) fn error_text_with_detail(hr: i32, detail: Option<&str>) -> String {
     match detail {
         Some(name) if hr == sc_core::archive::E_VOLUME_MISSING => format!("Volume missing: {name}"),
+        Some(size) if hr == sc_core::archive::E_MEMORY_LIMIT => {
+            format!("Needs more memory than allowed (dictionary of {size})")
+        }
         _ => hr_message(hr),
     }
 }
@@ -1508,6 +1511,10 @@ mod tests {
         assert_eq!(
             error_text_with_detail(E_DAMAGED, None),
             "The archive is damaged"
+        );
+        assert_eq!(
+            error_text_with_detail(sc_core::archive::E_MEMORY_LIMIT, Some("8 GB")),
+            "Needs more memory than allowed (dictionary of 8 GB)"
         );
     }
 

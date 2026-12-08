@@ -499,6 +499,24 @@ fn empty_summary() -> Summary {
     }
 }
 
+/// What an error's question can add from the archive: the missing volume's name, the
+/// archive's name for a password prompt, or the dictionary size for the memory limit.
+fn error_detail(
+    archive: Option<&(WPath, Arc<crate::archive::ArchiveIndex>)>,
+    hr: i32,
+) -> Option<String> {
+    let file_name = |p: &WPath| p.parent().map(|(_, name)| String::from_utf16_lossy(&name));
+    let (a, ix) = archive?;
+    match hr {
+        crate::archive::E_VOLUME_MISSING => ix.missing_volume.as_ref().and_then(file_name),
+        crate::archive::E_PASSWORD_REQUIRED
+        | crate::archive::E_WRONG_PASSWORD
+        | crate::archive::E_WRONG_PASSWORD_OR_DAMAGED => file_name(a),
+        crate::archive::E_MEMORY_LIMIT => crate::archive::dictionary_text(ix.max_dictionary),
+        _ => None,
+    }
+}
+
 /// RAR members with dictionaries above this run on one lane: several decoders each holding
 /// up to 4 GiB would add up.
 const RAR_BIG_DICTIONARY: u64 = 256 << 20;
@@ -1366,20 +1384,7 @@ impl<'a> Job<'a> {
             && (0..self.spec.sources.len()).any(|k| {
                 !self.is_link_item(Some(k)) && self.remaining[k].load(Ordering::Relaxed) > 0
             });
-        // The missing volume's name, or for password errors the archive's (for the prompt).
-        let file_name = |p: &WPath| p.parent().map(|(_, name)| String::from_utf16_lossy(&name));
-        let detail = match (&self.archive, hr) {
-            (Some((_, ix)), crate::archive::E_VOLUME_MISSING) => {
-                ix.missing_volume.as_ref().and_then(file_name)
-            }
-            (
-                Some((a, _)),
-                crate::archive::E_PASSWORD_REQUIRED
-                | crate::archive::E_WRONG_PASSWORD
-                | crate::archive::E_WRONG_PASSWORD_OR_DAMAGED,
-            ) => file_name(a),
-            _ => None,
-        };
+        let detail = error_detail(self.archive.as_ref(), hr);
         let info = ErrorInfo {
             path: path.clone(),
             hresult: hr,
@@ -3489,6 +3494,22 @@ mod tests {
             std::fs::read(t.path("dst\\tiny.txt")).unwrap(),
             b"AAAAAAAA\n"
         );
+    }
+
+    #[test]
+    fn memory_errors_name_the_dictionary() {
+        let mut ix = crate::archive::index::from_raw(crate::archive::Format::Rar, Vec::new());
+        ix.max_dictionary = 8 << 30;
+        let a = (wp(Path::new(r"C:\x\big.rar")), Arc::new(ix));
+        assert_eq!(
+            error_detail(Some(&a), crate::archive::E_MEMORY_LIMIT).as_deref(),
+            Some("8 GB")
+        );
+        assert_eq!(
+            error_detail(Some(&a), crate::archive::E_WRONG_PASSWORD).as_deref(),
+            Some("big.rar")
+        );
+        assert_eq!(error_detail(None, crate::archive::E_MEMORY_LIMIT), None);
     }
 
     #[test]
