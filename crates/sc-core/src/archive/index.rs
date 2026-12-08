@@ -173,6 +173,8 @@ pub fn build_index(path: &WPath, cancel: &AtomicBool) -> Result<ArchiveIndex, i3
     let raw = match format {
         Format::Zip => super::zip_reader::read_zip(path, format, cancel)?,
         Format::SevenZ => super::sevenz_reader::read_7z(path, format, cancel)?,
+        // Listing RAR comes with its reader (rar_reader).
+        Format::Rar => return Err(super::E_UNSUPPORTED),
         _ => super::tar_reader::read_tar(path, format, cancel)?,
     };
     let mut index = from_raw(format, raw);

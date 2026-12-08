@@ -16,6 +16,9 @@ lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "x
 sevenz-rust2 = { version = "=0.25", default-features = false, features = ["bzip2", "deflate"] }
 tar = { version = "0.4", default-features = false }
 zip = { version = "9", default-features = false, features = ["deflate-flate2", "deflate64", "bzip2", "lzma", "xz"] }
+# RAR 1.3-7 (read, volumes, RAR4/RAR5 encryption), pure Rust; no writer.
+rars = { version = "0.13.3", default-features = false, features = ["encryption"] }
+zeroize = "1"
 
 [dev-dependencies]
 lzma-rust2 = { version = "0.25", features = ["encoder"] }
