@@ -367,18 +367,25 @@ pub(crate) fn start_gated(
     let spawned = std::thread::Builder::new()
         .name(format!("copy-job-{id}"))
         .spawn(move || {
-            let summary = if shared.gate.wait_open(&shared.ctl) {
-                run_job(id, &spec, &shared, &events, &*wake)
+            let mut exit = ExitGuard {
+                id,
+                shared,
+                events,
+                wake,
+                sent: false,
+            };
+            let summary = if exit.shared.gate.wait_open(&exit.shared.ctl) {
+                run_job(id, &spec, &exit.shared, &exit.events, &*exit.wake)
             } else {
                 Summary {
                     state: JobState::Cancelled,
                     ..empty_summary()
                 }
             };
-            *lock(&shared.state) = summary.state;
-            let _ = events.send((id, JobEvent::Finished(summary)));
-            wake();
-            shared.gate.set_finished();
+            *lock(&exit.shared.state) = summary.state;
+            let _ = exit.events.send((id, JobEvent::Finished(summary)));
+            exit.sent = true;
+            (exit.wake)();
         });
     if spawned.is_err() {
         *lock(&handle.shared.state) = JobState::Failed;
@@ -391,6 +398,34 @@ pub(crate) fn start_gated(
         handle.shared.gate.set_finished();
     }
     handle
+}
+
+/// Ends the job thread's work however it exits. If the thread unwinds before `Finished`
+/// was sent (a panic in the job or a lane), it reports a `Failed` job so the UI and the
+/// queue never wait for it; the gate is always marked finished.
+struct ExitGuard {
+    id: u64,
+    shared: Arc<Shared>,
+    events: Sender<(u64, JobEvent)>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    sent: bool,
+}
+
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        if !self.sent {
+            *lock(&self.shared.state) = JobState::Failed;
+            let summary = Summary {
+                state: JobState::Failed,
+                ..empty_summary()
+            };
+            let _ = self.events.send((self.id, JobEvent::Finished(summary)));
+            // A second panic while unwinding would abort the process.
+            let wake = &self.wake;
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake()));
+        }
+        self.shared.gate.set_finished();
+    }
 }
 
 fn empty_summary() -> Summary {
@@ -411,6 +446,14 @@ fn run_job(
     events: &Sender<(u64, JobEvent)>,
     wake: &(dyn Fn() + Send + Sync),
 ) -> Summary {
+    #[cfg(test)]
+    if spec
+        .sources
+        .iter()
+        .any(|p| p.to_string_lossy().contains("__panic__"))
+    {
+        panic!("test hook: job panics");
+    }
     let mut summary = empty_summary();
     let moving = spec.kind == Kind::Move;
     *lock(&sh.state) = JobState::Scanning;

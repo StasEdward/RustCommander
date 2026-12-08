@@ -236,4 +236,29 @@ mod tests {
         assert!(!t.path("out2").exists(), "cancelled job created its target");
         assert!(t.path("out3\\c.txt").exists());
     }
+
+    #[test]
+    fn panicking_job_finishes_failed_and_frees_the_queue() {
+        let t = Tmp::new("panic");
+        let a = t.file(r"src\__panic__.txt", "a");
+        let b = t.file(r"src\b.txt", "b");
+        let (tx, rx) = channel();
+        let q = JobQueue::new();
+        let h1 = q.push(spec(&a, &t.path("out1")), tx.clone(), Arc::new(|| {}));
+        let h2 = q.push(spec(&b, &t.path("out2")), tx, Arc::new(|| {}));
+        let (id, ev) = next(&rx);
+        assert_eq!(id, h1.id());
+        let JobEvent::Finished(s) = ev else {
+            panic!("expected Finished, got {ev:?}")
+        };
+        assert_eq!(s.state, JobState::Failed);
+        assert_eq!(h1.progress().state, JobState::Failed);
+        let (id, ev) = next(&rx);
+        assert_eq!(id, h2.id());
+        let JobEvent::Finished(s) = ev else {
+            panic!("expected Finished, got {ev:?}")
+        };
+        assert_eq!(s.state, JobState::Done);
+        assert!(t.path(r"out2\b.txt").exists());
+    }
 }
