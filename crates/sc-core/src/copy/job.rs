@@ -320,11 +320,17 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct JobHandle {
     id: u64,
     shared: Arc<Shared>,
+    source_archive: Option<WPath>,
 }
 
 impl JobHandle {
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// The archive the job extracts from, if any.
+    pub fn source_archive(&self) -> Option<&WPath> {
+        self.source_archive.as_ref()
     }
 
     pub fn progress(&self) -> Progress {
@@ -422,6 +428,7 @@ pub(crate) fn start_gated(
     let handle = JobHandle {
         id,
         shared: shared.clone(),
+        source_archive: spec.source_archive.clone(),
     };
     let (fallback_events, fallback_wake) = (events.clone(), wake.clone());
     let spawned = std::thread::Builder::new()
@@ -3448,6 +3455,17 @@ mod tests {
             0,
             "no file decoded again from the start"
         );
+    }
+
+    #[test]
+    fn handle_knows_its_source_archive() {
+        let t = Tmp::new("rar_handle");
+        rar_copies(&t, &["stored.rar"]);
+        t.dir("dst");
+        let spec = rar_spec(&t.path("stored.rar"), &["x"], t.w("dst"), None);
+        let (h, rx) = launch(spec);
+        assert_eq!(h.source_archive(), Some(&wp(&t.path("stored.rar"))));
+        let _ = drive(&h, &rx, |_, _| {});
     }
 
     #[test]

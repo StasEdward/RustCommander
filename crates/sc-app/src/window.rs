@@ -2039,7 +2039,7 @@ impl MainWindow {
         let hwnd_raw = self.hwnd().0 as isize;
         match archive {
             Some(loc) => {
-                let password = self.passwords.borrow().get(&loc.archive);
+                let password = self.password_for(&loc.archive);
                 spawn_archive_listing(
                     request,
                     loc,
@@ -2125,7 +2125,7 @@ impl MainWindow {
             .and_then(|ix| ix.get(&inner).map(|e| e.encrypted))
             .unwrap_or(false);
         if encrypted
-            && self.passwords.borrow().get(&loc.archive).is_none()
+            && self.password_for(&loc.archive).is_none()
             && !self.ask_password(&loc.archive, false)
         {
             return;
@@ -2179,7 +2179,7 @@ impl MainWindow {
         });
         let tx = self.extract_tx.clone();
         let hwnd_raw = self.hwnd().0 as isize;
-        let password = self.passwords.borrow().get(&archive);
+        let password = self.password_for(&archive);
         let inner_back = inner.clone();
         archive_temp::extract_for_open(archive, inner, password, ctl, move |result| {
             let _ = tx.send(Extracted {
@@ -2242,6 +2242,18 @@ impl MainWindow {
             }
         }
         true
+    }
+
+    /// The password known for `archive`, taking over those typed in copy windows first.
+    fn password_for(&self, archive: &WPath) -> Option<sc_core::archive::Password> {
+        let typed = archive_temp::take_handed_over_passwords();
+        if !typed.is_empty() {
+            let mut known = self.passwords.borrow_mut();
+            for (a, p) in typed {
+                known.set(a, p);
+            }
+        }
+        self.passwords.borrow().get(archive)
     }
 
     /// The file name of the first missing volume of the archive panel `idx` shows.
@@ -4011,7 +4023,7 @@ impl MainWindow {
                         })
                 });
             if needs
-                && self.passwords.borrow().get(&loc.archive).is_none()
+                && self.password_for(&loc.archive).is_none()
                 && !self.ask_password(&loc.archive, false)
             {
                 return;
@@ -4019,7 +4031,7 @@ impl MainWindow {
         }
         let password = in_archive
             .as_ref()
-            .and_then(|l| self.passwords.borrow().get(&l.archive));
+            .and_then(|l| self.password_for(&l.archive));
         // The engine creates a missing target folder on its own thread.
         let spec = JobSpec {
             kind: if is_move { Kind::Move } else { Kind::Copy },

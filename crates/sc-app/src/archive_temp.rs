@@ -156,6 +156,21 @@ pub fn forget(archive: &WPath) {
     TempArea::global().forget_encrypted(&set.to_string_lossy().to_uppercase());
 }
 
+/// Passwords typed outside the panels (Retry in a copy window), for the panels to take
+/// over: F3 on the same archive then does not ask again.
+static HANDED_OVER: Mutex<Vec<(WPath, sc_core::archive::Password)>> = Mutex::new(Vec::new());
+
+pub fn hand_over_password(archive: WPath, password: sc_core::archive::Password) {
+    HANDED_OVER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((archive, password));
+}
+
+pub fn take_handed_over_passwords() -> Vec<(WPath, sc_core::archive::Password)> {
+    std::mem::take(&mut *HANDED_OVER.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 pub fn cleanup_on_exit() {
     TempArea::global().cleanup_own();
 }
@@ -443,6 +458,16 @@ mod tests {
         drop(f);
         let b = extract_now_in(&area, &archive, &inner, None, &ctl).unwrap();
         assert_ne!(a, b, "a later volume changed: extracted again");
+    }
+
+    #[test]
+    fn typed_passwords_are_handed_over_once() {
+        let a = WPath::parse(r"C:\x\s.rar").unwrap();
+        hand_over_password(a.clone(), sc_core::archive::Password::new("pw"));
+        let got = take_handed_over_passwords();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, a);
+        assert!(take_handed_over_passwords().is_empty());
     }
 
     #[test]
