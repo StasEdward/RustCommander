@@ -184,6 +184,59 @@ struct Shared {
     last_lane: AtomicUsize,
     answer: Mutex<Option<Answer>>,
     answer_cv: Condvar,
+    /// Held closed while a queued job waits for its turn.
+    gate: Arc<Gate>,
+}
+
+/// Holds a job back until the queue opens it, and tells the queue when the job is over.
+#[derive(Debug)]
+pub(crate) struct Gate {
+    /// `(open, finished)`.
+    st: Mutex<(bool, bool)>,
+    cv: Condvar,
+}
+
+impl Gate {
+    pub(crate) fn new(open: bool) -> Arc<Gate> {
+        Arc::new(Gate {
+            st: Mutex::new((open, false)),
+            cv: Condvar::new(),
+        })
+    }
+
+    pub(crate) fn open(&self) {
+        lock(&self.st).0 = true;
+        self.cv.notify_all();
+    }
+
+    /// Wakes a waiting job after its cancel flag was set.
+    fn poke(&self) {
+        // Under the lock, so the waiter cannot miss the flag between its check and its wait.
+        let _g = lock(&self.st);
+        self.cv.notify_all();
+    }
+
+    /// Blocks until open or cancelled; returns whether the job may run.
+    fn wait_open(&self, ctl: &Control) -> bool {
+        let mut st = lock(&self.st);
+        while !st.0 && !ctl.is_cancelled() {
+            st = self.cv.wait(st).unwrap_or_else(PoisonError::into_inner);
+        }
+        !ctl.is_cancelled()
+    }
+
+    /// The job sent its `Finished` event (or never started).
+    fn set_finished(&self) {
+        lock(&self.st).1 = true;
+        self.cv.notify_all();
+    }
+
+    pub(crate) fn wait_finished(&self) {
+        let mut st = lock(&self.st);
+        while !st.1 {
+            st = self.cv.wait(st).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -253,6 +306,7 @@ impl JobHandle {
     /// are removed; finished ones stay.
     pub fn cancel(&self) {
         self.shared.ctl.cancel();
+        self.shared.gate.poke();
         // Under the answer lock, so a lane cannot miss it between its check and its wait.
         let _slot = lock(&self.shared.answer);
         self.shared.answer_cv.notify_all();
@@ -279,6 +333,18 @@ pub fn start(
     events: Sender<(u64, JobEvent)>,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) -> JobHandle {
+    start_gated(spec, events, wake, Gate::new(true))
+}
+
+/// [`start`] with a gate: the job reports `Queued` and does nothing (no scan, no target)
+/// until the gate opens. Cancelling it meanwhile finishes it `Cancelled`. The gate is marked
+/// finished once `Finished` was sent.
+pub(crate) fn start_gated(
+    spec: JobSpec,
+    events: Sender<(u64, JobEvent)>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    gate: Arc<Gate>,
+) -> JobHandle {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let shared = Arc::new(Shared {
         ctl: Control::default(),
@@ -291,6 +357,7 @@ pub fn start(
         last_lane: AtomicUsize::new(0),
         answer: Mutex::new(None),
         answer_cv: Condvar::new(),
+        gate,
     });
     let handle = JobHandle {
         id,
@@ -300,10 +367,18 @@ pub fn start(
     let spawned = std::thread::Builder::new()
         .name(format!("copy-job-{id}"))
         .spawn(move || {
-            let summary = run_job(id, &spec, &shared, &events, &*wake);
+            let summary = if shared.gate.wait_open(&shared.ctl) {
+                run_job(id, &spec, &shared, &events, &*wake)
+            } else {
+                Summary {
+                    state: JobState::Cancelled,
+                    ..empty_summary()
+                }
+            };
             *lock(&shared.state) = summary.state;
             let _ = events.send((id, JobEvent::Finished(summary)));
             wake();
+            shared.gate.set_finished();
         });
     if spawned.is_err() {
         *lock(&handle.shared.state) = JobState::Failed;
@@ -313,6 +388,7 @@ pub fn start(
         };
         let _ = fallback_events.send((id, JobEvent::Finished(summary)));
         fallback_wake();
+        handle.shared.gate.set_finished();
     }
     handle
 }

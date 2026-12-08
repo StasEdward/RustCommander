@@ -4,11 +4,13 @@ pub mod file;
 pub mod job;
 pub mod names;
 pub mod plan;
+pub mod queue;
 
 pub use job::{
     ConflictInfo, ErrorAnswer, ErrorInfo, JobEvent, JobHandle, JobSpec, JobState, Progress,
     Summary, start,
 };
+pub use queue::JobQueue;
 
 use crate::path::WPath;
 
