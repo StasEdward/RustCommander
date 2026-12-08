@@ -40,6 +40,11 @@ pub(crate) struct RarSet {
     pub check_values: bool,
     /// Per member (index order): its data is encrypted.
     pub encrypted: Vec<bool>,
+    /// A solid archive or set.
+    pub solid: bool,
+    /// The missing volume comes before the ones read (entered from a later volume): a
+    /// solid set cannot be decoded without it.
+    pub missing_start: bool,
 }
 
 /// What the listing learned besides the entries.
@@ -69,6 +74,10 @@ pub(crate) fn read_options(password: Option<&Password>) -> rars::ArchiveReadOpti
 /// first, so a later checksum failure is damage; otherwise it may be either.
 pub(crate) fn map_err_for(e: &rars::Error, set: &RarSet, member_encrypted: bool) -> i32 {
     let hr = map_err(e);
+    // A solid set read from a later volume: its data depends on the volume that is not there.
+    if set.solid && set.missing_start && matches!(hr, E_DAMAGED | E_UNSUPPORTED) {
+        return E_VOLUME_MISSING;
+    }
     // Data decrypted with a wrong password is garbage: it fails as a bad checksum or as
     // any other decoding damage.
     if hr != E_WRONG_PASSWORD && !(hr == E_DAMAGED && member_encrypted) {
@@ -179,7 +188,8 @@ pub(crate) fn open_set(
         let entered_p = std_path(entered);
         let first = first_volume(&entered_p);
         let mut missing = None;
-        let start = if first != entered_p && !first.exists() {
+        let missing_start = first != entered_p && !first.exists();
+        let start = if missing_start {
             missing = wpath_of(&first);
             entered_p.clone()
         } else {
@@ -219,6 +229,8 @@ pub(crate) fn open_set(
             headers_encrypted: false,
             check_values: false,
             encrypted: Vec::new(),
+            solid: false,
+            missing_start,
         })
     })
 }
@@ -325,6 +337,7 @@ pub(crate) fn open_listed(
         })
     });
     set.headers_encrypted = headers_encrypted;
+    set.solid = set.archives.iter().any(rars::Archive::is_solid);
     set.encrypted = members.iter().map(|m| m.meta.is_encrypted).collect();
     Ok((set, members, incomplete))
 }
@@ -556,6 +569,25 @@ mod tests {
         assert_eq!(kind("b/copy.txt"), RawKind::HardLink("c/target.txt".into()));
         assert!(matches!(kind("a/sym.txt"), RawKind::Symlink(_)));
         assert_eq!(kind("c/target.txt"), RawKind::File);
+    }
+
+    #[test]
+    fn solid_set_missing_its_start_reports_the_volume() {
+        let set = |solid, missing_start| RarSet {
+            volumes: Vec::new(),
+            archives: Vec::new(),
+            missing: WPath::parse(r"C:\x\s.part1.rar"),
+            names: Vec::new(),
+            headers_encrypted: false,
+            check_values: false,
+            encrypted: Vec::new(),
+            solid,
+            missing_start,
+        };
+        let damage = rars::Error::TooShort;
+        assert_eq!(map_err_for(&damage, &set(true, true), false), E_VOLUME_MISSING);
+        assert_eq!(map_err_for(&damage, &set(false, true), false), E_DAMAGED);
+        assert_eq!(map_err_for(&damage, &set(true, false), false), E_DAMAGED);
     }
 
     #[test]

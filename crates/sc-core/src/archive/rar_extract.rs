@@ -662,6 +662,44 @@ mod tests {
     }
 
     #[test]
+    fn solid_set_without_its_first_volume_says_so() {
+        // A solid set built here: five files, the later ones starting in later volumes.
+        let t = TempDir::new("rx-solid-nofirst");
+        let mut b = rars::Builder::new(rars::ArchiveVersion::Rar50)
+            .solid(true)
+            .volume_size(Some(8 << 10));
+        let mut x: u32 = 0x9e37_79b9;
+        for i in 0..5u8 {
+            // Noise, so it does not compress into one volume.
+            let data: Vec<u8> = (0..6000)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    x as u8
+                })
+                .collect();
+            b.add_bytes(format!("f{i}.bin").into_bytes(), data, None, None)
+                .unwrap();
+        }
+        let volumes = b.build_volumes(None).unwrap();
+        assert!(volumes.len() >= 3, "{} volumes", volumes.len());
+        for (k, v) in volumes.iter().enumerate().skip(1) {
+            std::fs::write(t.file(&format!("s.part{}.rar", k + 1)), v).unwrap();
+        }
+        let p = t.file("s.part2.rar");
+        let ix = index(&p, None);
+        assert!(ix.missing_volume.is_some());
+        // A file still listed either decodes (verified) or reports the missing first
+        // volume; never "damaged".
+        for e in ix.list(&[]).unwrap().iter().filter(|e| !e.entry.is_dir()) {
+            let name = String::from_utf16_lossy(&e.entry.name);
+            let r = extract(&p, &name, &t.file(&format!("o-{name}")), None);
+            assert!(matches!(r, Ok(_) | Err(E_VOLUME_MISSING)), "{name}: {r:?}");
+        }
+    }
+
+    #[test]
     fn missing_volume_member_reports_it() {
         let t = copies("rx-missing", &SOLID_MULTIVOL[..2]);
         assert_eq!(
