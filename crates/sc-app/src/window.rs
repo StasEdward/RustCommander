@@ -205,6 +205,26 @@ struct Extracted {
     name: Vec<u16>,
 }
 
+/// The cancel flag of a tab's archive listing: a new listing (or closing the tab) cancels
+/// the read still running for the previous one, so an abandoned index build of a big
+/// tar.xz on a share does not keep reading.
+#[derive(Default)]
+struct ListingCancel(Arc<std::sync::atomic::AtomicBool>);
+
+impl ListingCancel {
+    fn renew(&mut self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.0.store(true, Ordering::SeqCst);
+        self.0 = Arc::default();
+        self.0.clone()
+    }
+}
+
+impl Drop for ListingCancel {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 /// The open-from-archive request a panel is waiting for (one at a time).
 struct Opening {
     token: u64,
@@ -266,6 +286,7 @@ struct TabState {
     sizing: bool,
     /// The tab shows the inside of an archive (read-only; no watcher).
     archive: Option<ArchiveLoc>,
+    listing_cancel: ListingCancel,
 }
 
 impl TabState {
@@ -295,6 +316,7 @@ impl TabState {
             dir_sizes: HashMap::new(),
             sizing: false,
             archive: None,
+            listing_cancel: ListingCancel::default(),
         }
     }
 
@@ -1928,16 +1950,18 @@ impl MainWindow {
             st.error = None;
             st.refresh_again = false;
             st.sizing = false; // a new generation stops a running size calculation
-            ListRequest {
+            let cancel = st.listing_cancel.renew();
+            (cancel, ListRequest {
                 tag: idx,
                 generation: st.generation,
                 path,
                 current: st.current.clone(),
-            }
+            })
         };
+        let (cancel, request) = request;
         let hwnd_raw = self.hwnd().0 as isize;
         match archive {
-            Some(loc) => spawn_archive_listing(request, loc, self.tx.clone(), hwnd_raw),
+            Some(loc) => spawn_archive_listing(request, loc, cancel, self.tx.clone(), hwnd_raw),
             None => spawn_listing(request, self.tx.clone(), move || {
                 post(hwnd_raw, WM_APP_LISTING, 0, 0);
             }),
@@ -5428,6 +5452,7 @@ fn read_only_text() -> String {
 fn spawn_archive_listing(
     req: ListRequest,
     loc: ArchiveLoc,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
     tx: std::sync::mpsc::Sender<ListEvent>,
     hwnd_raw: isize,
 ) {
@@ -5440,7 +5465,6 @@ fn spawn_archive_listing(
     let spawned = std::thread::Builder::new()
         .name("sc-archive-list".into())
         .spawn(move || {
-            let cancel = std::sync::atomic::AtomicBool::new(false);
             let events = match sc_core::archive::index_for(&loc.archive, &cancel) {
                 Ok(index) => match index.list(&loc.inner) {
                     Some(list) => vec![
@@ -5818,4 +5842,20 @@ fn setting_name(lparam: LPARAM) -> Option<String> {
     }
     // SAFETY: for WM_SETTINGCHANGE a non-zero lParam is a NUL-terminated UTF-16 string.
     unsafe { PCWSTR(lparam.0 as *const u16).to_string().ok() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listing_cancel_stops_the_previous_read() {
+        let mut lc = ListingCancel::default();
+        let first = lc.renew();
+        let second = lc.renew();
+        assert!(first.load(Ordering::SeqCst), "a new listing cancels the old one");
+        assert!(!second.load(Ordering::SeqCst));
+        drop(lc);
+        assert!(second.load(Ordering::SeqCst), "closing the tab cancels it too");
+    }
 }
