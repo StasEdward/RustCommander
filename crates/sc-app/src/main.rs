@@ -2,6 +2,8 @@
 #![windows_subsystem = "windows"]
 
 #[cfg(windows)]
+mod archive_temp;
+#[cfg(windows)]
 mod cmdbar;
 #[cfg(windows)]
 mod copy_dialog;

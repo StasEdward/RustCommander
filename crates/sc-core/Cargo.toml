@@ -8,6 +8,18 @@ publish.workspace = true
 
 [dependencies]
 memchr = "2"
+# Archives (read-only browsing). Pure Rust: deflate via miniz_oxide, bzip2 via libbz2-rs,
+# lzma/xz via lzma-rust2.
+bzip2 = "0.6"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz"] }
+sevenz-rust2 = { version = "=0.25", default-features = false, features = ["bzip2", "deflate"] }
+tar = { version = "0.4", default-features = false }
+zip = { version = "9", default-features = false, features = ["deflate-flate2", "deflate64", "bzip2", "lzma", "xz"] }
+
+[dev-dependencies]
+lzma-rust2 = { version = "0.25", features = ["encoder"] }
+sevenz-rust2 = { version = "=0.25", default-features = false, features = ["compress"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
@@ -17,6 +29,7 @@ windows = { workspace = true, features = [
     "Win32_System_IO",
     "Win32_System_Ioctl",
     "Win32_System_Threading",
+    "Win32_System_Time",
 ] }
 
 [lints]

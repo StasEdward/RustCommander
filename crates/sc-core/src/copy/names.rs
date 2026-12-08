@@ -76,6 +76,17 @@ pub fn resolve_target(
 /// Returns `name (2).ext`, `name (3).ext`, ... until `exists` says the name is free.
 /// Folders (and files without an extension) get the counter appended to the whole name.
 pub fn auto_rename(name: &[u16], is_dir: bool, exists: &dyn Fn(&[u16]) -> bool) -> Vec<u16> {
+    auto_rename_from(name, is_dir, 2, exists).0
+}
+
+/// `auto_rename` starting at counter `start`; also returns the counter it used, so a
+/// caller naming many duplicates can go on from there instead of probing from 2 again.
+pub fn auto_rename_from(
+    name: &[u16],
+    is_dir: bool,
+    start: u32,
+    exists: &dyn Fn(&[u16]) -> bool,
+) -> (Vec<u16>, u32) {
     let dot = b'.' as u16;
     let split = if is_dir {
         name.len()
@@ -86,13 +97,13 @@ pub fn auto_rename(name: &[u16], is_dir: bool, exists: &dyn Fn(&[u16]) -> bool) 
         }
     };
     let (stem, ext) = name.split_at(split);
-    let mut n = 2u32;
+    let mut n = start.max(2);
     loop {
         let mut candidate = stem.to_vec();
         candidate.extend(format!(" ({n})").encode_utf16());
         candidate.extend_from_slice(ext);
         if !exists(&candidate) {
-            return candidate;
+            return (candidate, n);
         }
         n += 1;
     }

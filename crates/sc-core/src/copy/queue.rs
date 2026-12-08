@@ -151,6 +151,7 @@ mod tests {
         JobSpec {
             kind: Kind::Copy,
             sources: vec![wp(src)],
+            source_archive: None,
             target: Target::Into(wp(into)),
             mask: MaskSet::parse("*.*"),
             mode: OverwriteMode::Ask,

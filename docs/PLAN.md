@@ -205,6 +205,13 @@ Each milestone ends with a release build, size measurement, and the acceptance c
 - Settings UI (fonts, colors, hotkeys, theme mode); the file itself exists since M0.
 - Optional MFT/USN index via elevated helper.
 
+### Archives as folders
+- Step 1, done (2026-12-08): read-only browsing of zip, 7z, tar, tar.gz, tar.bz2 and tar.xz
+  in the panel with pure Rust crates; open/view/edit from a temp copy, F5 extracts through the
+  copy engine. Design: `docs/superpowers/specs/2026-12-08-archive-browse-design.md`.
+- Step 2, later: save an edited file back into a zip (repack), then copy/delete inside zips.
+- RAR, later: needs UnRAR (separate DLL or 7-Zip); not started.
+
 ---
 
 ## 6. Measurement and quality gates

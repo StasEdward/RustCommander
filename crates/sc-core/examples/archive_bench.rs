@@ -1,0 +1,114 @@
+//! Archive listing benchmark: time to build the index (what entering an archive waits for)
+//! of a 10,000-entry zip and of a ~1 GiB tar.gz.
+//!
+//! Usage: cargo run --release -p sc-core --example archive_bench
+//! The archives are written to %TEMP%\sc-bench-archive and removed at the end.
+
+use sc_core::archive::build_index;
+use sc_core::path::WPath;
+use std::io::Write;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+const RUNS: usize = 3;
+
+fn main() {
+    let dir = std::env::temp_dir().join("sc-bench-archive");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create dir");
+
+    let zip_path = dir.join("10k.zip");
+    let t = Instant::now();
+    make_zip(&zip_path, 10_000);
+    println!(
+        "wrote {} ({} bytes) in {:?}",
+        zip_path.display(),
+        size(&zip_path),
+        t.elapsed()
+    );
+    report("10,000-entry zip", &zip_path);
+
+    let tgz_path = dir.join("1g.tar.gz");
+    let t = Instant::now();
+    make_tgz(&tgz_path, 1024, 1 << 20);
+    println!(
+        "wrote {} ({} bytes, 1 GiB uncompressed) in {:?}",
+        tgz_path.display(),
+        size(&tgz_path),
+        t.elapsed()
+    );
+    report("1 GiB tar.gz (1,024 x 1 MiB)", &tgz_path);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn size(p: &std::path::Path) -> u64 {
+    std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+}
+
+fn report(what: &str, p: &std::path::Path) {
+    let path = WPath::parse(&p.to_string_lossy()).expect("path");
+    let cancel = AtomicBool::new(false);
+    let mut times: Vec<Duration> = (0..RUNS)
+        .map(|_| {
+            let t = Instant::now();
+            let index = build_index(&path, &cancel).expect("index");
+            let e = t.elapsed();
+            assert!(index.list(&[]).is_some_and(|root| !root.is_empty()));
+            e
+        })
+        .collect();
+    let all = times.clone();
+    times.sort();
+    println!("{what}: median {:?} (runs {all:?})", times[RUNS / 2]);
+}
+
+/// `n` small files spread over 100 folders, deflated.
+fn make_zip(p: &std::path::Path, n: usize) {
+    let mut z = zip::ZipWriter::new(std::io::BufWriter::new(
+        std::fs::File::create(p).expect("create zip"),
+    ));
+    let o = zip::write::SimpleFileOptions::default();
+    for i in 0..n {
+        z.start_file(format!("dir_{:03}/file_{i:05}.txt", i % 100), o)
+            .expect("start file");
+        z.write_all(format!("content of file {i}\n").as_bytes())
+            .expect("write");
+    }
+    z.finish().expect("finish zip");
+}
+
+/// `files` files of `each` bytes of text-like data, gzip level 1.
+fn make_tgz(p: &std::path::Path, files: usize, each: usize) {
+    let out = std::io::BufWriter::new(std::fs::File::create(p).expect("create tgz"));
+    let gz = flate2::write::GzEncoder::new(out, flate2::Compression::fast());
+    let mut b = tar::Builder::new(gz);
+    let mut data = vec![0u8; each];
+    let mut x: u32 = 0x1234_5678;
+    for i in 0..files {
+        // Cheap PRNG over a small alphabet: compresses like text, not like zeros.
+        for byte in data.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *byte = b"abcdefghij klmnop\n"[(x % 18) as usize];
+        }
+        let mut h = tar::Header::new_ustar();
+        h.set_size(each as u64);
+        h.set_mode(0o644);
+        h.set_mtime(1_700_000_000);
+        h.set_cksum();
+        b.append_data(
+            &mut h,
+            format!("part_{:02}/blob_{i:04}.bin", i % 16),
+            &data[..],
+        )
+        .expect("append");
+    }
+    b.into_inner()
+        .expect("tar finish")
+        .finish()
+        .expect("gz finish")
+        .flush()
+        .expect("flush");
+}

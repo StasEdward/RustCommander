@@ -12,6 +12,7 @@
 //! that can re-enter. Handlers that run re-entrantly (list view notifications) use
 //! `try_borrow` and fall back to harmless defaults instead of panicking.
 
+use crate::archive_temp;
 use crate::cmdbar::{self, BUTTONS, BarAction};
 use crate::copy_dialog;
 use crate::copy_window;
@@ -83,8 +84,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SetFocus, TME_LEAVE, TRACKMOUSEEVENT, ToUnicode, TrackMouseEvent, VIRTUAL_KEY, VK_ADD, VK_APPS,
     VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6,
     VK_F7, VK_F8, VK_F10, VK_F11, VK_F12, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_MENU,
-    VK_MULTIPLY, VK_OEM_5, VK_OEM_COMMA, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU,
-    VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
+    VK_MULTIPLY, VK_NEXT, VK_OEM_5, VK_OEM_COMMA, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT,
+    VK_RMENU, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     DLLVERSIONINFO, DefSubclassProc, RemoveWindowSubclass, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC,
@@ -111,6 +112,8 @@ const WM_APP_DRIVEINFO: u32 = WM_APP + 7;
 const WM_APP_INLINE_END: u32 = WM_APP + 8;
 /// Copy job events are waiting in `job_rx`.
 const WM_APP_COPY_EVENT: u32 = WM_APP + 9;
+/// A file opened from an archive has been extracted (see `archive_temp`).
+const WM_APP_EXTRACTED: u32 = WM_APP + 10;
 /// List view timers (ids chosen not to clash with the control's own).
 const TIMER_LONG_PRESS: usize = 0x5C01;
 const TIMER_SLOW_CLICK: usize = 0x5C02;
@@ -170,10 +173,69 @@ struct NavOpts {
 /// an error leaves the user where they were).
 struct Pending {
     path: WPath,
+    /// Set when `path` points into an archive.
+    archive: Option<ArchiveLoc>,
     opts: NavOpts,
     /// Entries collected so far (quiet refresh only).
     entries: Vec<Entry>,
 }
+
+/// A place inside an archive: the archive file and the path inside it ("" = its root).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ArchiveLoc {
+    archive: WPath,
+    inner: Vec<u16>,
+}
+
+/// What to do with a file once it is extracted from an archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenKind {
+    Run,
+    View,
+    Edit,
+}
+
+/// A finished temp extraction: panel, what to do, the file (or HRESULT), the entry name.
+struct Extracted {
+    panel: usize,
+    /// Matches `Opening::token` while the request is still the panel's current one.
+    token: u64,
+    kind: OpenKind,
+    result: std::result::Result<WPath, i32>,
+    name: Vec<u16>,
+}
+
+/// The cancel flag of a tab's archive listing: a new listing (or closing the tab) cancels
+/// the read still running for the previous one, so an abandoned index build of a big
+/// tar.xz on a share does not keep reading.
+#[derive(Default)]
+struct ListingCancel(Arc<std::sync::atomic::AtomicBool>);
+
+impl ListingCancel {
+    fn renew(&mut self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.0.store(true, Ordering::SeqCst);
+        self.0 = Arc::default();
+        self.0.clone()
+    }
+}
+
+impl Drop for ListingCancel {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The open-from-archive request a panel is waiting for (one at a time).
+struct Opening {
+    token: u64,
+    /// The tab's listing generation when it started: a result for a tab that has moved
+    /// on since (navigated, refreshed) is dropped.
+    generation: u64,
+    ctl: Arc<sc_core::copy::file::Control>,
+}
+
+/// HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND): a folder the archive does not have.
+const E_PATH_NOT_FOUND: i32 = 0x8007_0003_u32 as i32;
 
 #[derive(Default, Clone, Copy)]
 struct PanelRects {
@@ -222,6 +284,9 @@ struct TabState {
     dir_sizes: HashMap<Box<[u16]>, u64>,
     /// Folder sizes are being calculated.
     sizing: bool,
+    /// The tab shows the inside of an archive (read-only; no watcher).
+    archive: Option<ArchiveLoc>,
+    listing_cancel: ListingCancel,
 }
 
 impl TabState {
@@ -250,6 +315,8 @@ impl TabState {
             filter_mode: false,
             dir_sizes: HashMap::new(),
             sizing: false,
+            archive: None,
+            listing_cancel: ListingCancel::default(),
         }
     }
 
@@ -411,6 +478,16 @@ struct MainWindow {
     /// Last frame of the window while neither minimized nor maximized (screen pixels):
     /// saved at exit so the next start opens at the same place.
     normal_rect: Cell<Option<RECT>>,
+    /// Archives entered so far (by extension or Ctrl+PgDn, or restored): paths below them
+    /// are archive locations without asking the disk.
+    known_archives: RefCell<Vec<WPath>>,
+    /// Archives of restored tabs: kept known for the whole session.
+    pinned_archives: RefCell<Vec<WPath>>,
+    /// Results of extracting files opened from archives (Enter, F3, F4).
+    extract_tx: std::sync::mpsc::Sender<Extracted>,
+    extract_rx: std::sync::mpsc::Receiver<Extracted>,
+    /// Per panel: the extraction Enter/F3/F4 inside an archive is waiting for.
+    opening: RefCell<[Option<Opening>; PANELS]>,
     /// Right button held on a list (TC-style: short press marks, drag marks a range,
     /// long press opens the context menu).
     right_press: Cell<Option<RightPress>>,
@@ -465,6 +542,10 @@ struct InlineRename {
 
 pub fn run() -> Result<()> {
     let _com = ComApartment::init_sta()?;
+    // Temp folders left by runs that crashed (files opened from archives).
+    let _ = std::thread::Builder::new()
+        .name("sc-temp-cleanup".into())
+        .spawn(archive_temp::cleanup_stale_at_start);
     init_common_controls();
 
     let settings_location = portable::resolve_for_current_process();
@@ -490,6 +571,7 @@ pub fn run() -> Result<()> {
     dark.set_app_dark(is_dark);
 
     let (tx, rx) = channel();
+    let (extract_tx, extract_rx) = channel();
     let (op_tx, op_rx) = channel();
     let (size_tx, size_rx) = channel();
     let (info_tx, info_rx) = channel();
@@ -536,6 +618,11 @@ pub fn run() -> Result<()> {
         pending_surrogate: Cell::new(None),
         swallow_char: Cell::new(None),
         normal_rect: Cell::new(None),
+        known_archives: RefCell::new(Vec::new()),
+        pinned_archives: RefCell::new(Vec::new()),
+        extract_tx,
+        extract_rx,
+        opening: RefCell::new([None, None]),
         right_press: Cell::new(None),
         slow_click: Cell::new(None),
         inline_rename: RefCell::new(None),
@@ -653,6 +740,7 @@ pub fn run() -> Result<()> {
     // SAFETY: the window is destroyed (WM_NCDESTROY cleared GWLP_USERDATA) and no
     // reference to the state remains; we own it again.
     drop(unsafe { Box::from_raw(state_ptr as *mut MainWindow) });
+    archive_temp::cleanup_on_exit();
     Ok(())
 }
 
@@ -1269,6 +1357,10 @@ impl MainWindow {
                 self.prewarm_context_menu();
                 LRESULT(0)
             }
+            WM_APP_EXTRACTED => {
+                self.on_extracted();
+                LRESULT(0)
+            }
             WM_APP_INLINE_END => {
                 self.end_inline_rename(wparam.0 == 1, Some(HWND(lparam.0 as _)));
                 LRESULT(0)
@@ -1837,6 +1929,8 @@ impl MainWindow {
     /// Starts listing `path` in panel `idx`. The current listing stays visible until the
     /// first result arrives (or, for a quiet refresh, until the listing is complete).
     fn navigate(&self, idx: usize, path: WPath, opts: NavOpts) {
+        self.cancel_opening(idx);
+        let archive = self.archive_location(&path);
         let request = {
             let hide = !self.settings.borrow().show_hidden;
             if let Some(letter) = drive_letter(&path) {
@@ -1851,6 +1945,7 @@ impl MainWindow {
             st.current.store(st.generation, Ordering::Release);
             st.pending = Some(Pending {
                 path: path.clone(),
+                archive: archive.clone(),
                 opts,
                 entries: Vec::new(),
             });
@@ -1858,18 +1953,192 @@ impl MainWindow {
             st.error = None;
             st.refresh_again = false;
             st.sizing = false; // a new generation stops a running size calculation
-            ListRequest {
-                tag: idx,
-                generation: st.generation,
-                path,
-                current: st.current.clone(),
-            }
+            let cancel = st.listing_cancel.renew();
+            (
+                cancel,
+                ListRequest {
+                    tag: idx,
+                    generation: st.generation,
+                    path,
+                    current: st.current.clone(),
+                },
+            )
         };
+        let (cancel, request) = request;
         let hwnd_raw = self.hwnd().0 as isize;
-        spawn_listing(request, self.tx.clone(), move || {
-            post(hwnd_raw, WM_APP_LISTING, 0, 0);
-        });
+        match archive {
+            Some(loc) => spawn_archive_listing(request, loc, cancel, self.tx.clone(), hwnd_raw),
+            None => spawn_listing(request, self.tx.clone(), move || {
+                post(hwnd_raw, WM_APP_LISTING, 0, 0);
+            }),
+        }
         self.invalidate_chrome(idx);
+    }
+
+    /// The archive location `path` points into, if any. Archives found by extension are
+    /// remembered, so later paths below them need no disk access.
+    fn archive_location(&self, path: &WPath) -> Option<ArchiveLoc> {
+        let known = self.known_archives.borrow().clone();
+        let is_file = |p: &WPath| {
+            let w = p.to_extended();
+            let os = String::from_utf16_lossy(&w[..w.len().saturating_sub(1)]);
+            std::fs::metadata(os).is_ok_and(|m| m.is_file())
+        };
+        let (archive, inner) = sc_core::archive::split_location(path, &known, &is_file)?;
+        self.remember_archive(&archive);
+        Some(ArchiveLoc { archive, inner })
+    }
+
+    /// Archives entered this session are known; the ones a tab shows, or a restored tab
+    /// will show, are never forgotten (their subfolders would read as disk paths).
+    fn remember_archive(&self, archive: &WPath) {
+        let mut in_use: Vec<WPath> = self.pinned_archives.borrow().clone();
+        for panel in &self.panels {
+            if let Ok(tabs) = panel.tabs.try_borrow() {
+                in_use.extend(
+                    tabs.iter()
+                        .filter_map(|t| t.archive.as_ref())
+                        .map(|l| l.archive.clone()),
+                );
+            }
+        }
+        let mut known = self.known_archives.borrow_mut();
+        remember_in(&mut known, archive, &|a| in_use.contains(a));
+    }
+
+    /// Shows "Archives are read-only" and returns true when panel `idx` is inside one.
+    fn refuse_in_archive(&self, idx: usize) -> bool {
+        if self.panels[idx].st().archive.is_none() {
+            return false;
+        }
+        self.set_error(idx, read_only_text());
+        true
+    }
+
+    /// Enter / F3 / F4 on a file inside an archive: extract it into the temp area on a
+    /// worker thread, then run, view or edit it (`on_extracted`).
+    fn open_from_archive(&self, idx: usize, kind: OpenKind) {
+        let Some(loc) = self.panels[idx].st().archive.clone() else {
+            return;
+        };
+        let Some((_, is_dir, name)) = self.cursor_entry(idx) else {
+            return;
+        };
+        if is_dir {
+            if kind == OpenKind::View {
+                self.set_error(idx, "Folder sizes are not available inside archives".into());
+            }
+            return;
+        }
+        let mut inner = loc.inner.clone();
+        if !inner.is_empty() {
+            inner.push(u16::from(b'\\'));
+        }
+        inner.extend_from_slice(&name);
+        // A new request replaces a waiting one (F3 pressed again, or on another file).
+        self.cancel_opening(idx);
+        self.set_error(
+            idx,
+            format!(
+                "Extracting {}... (Esc cancels)",
+                String::from_utf16_lossy(&name)
+            ),
+        );
+        let token = self.next_generation();
+        let ctl = Arc::new(sc_core::copy::file::Control::default());
+        self.opening.borrow_mut()[idx] = Some(Opening {
+            token,
+            generation: self.panels[idx].st().generation,
+            ctl: ctl.clone(),
+        });
+        let tx = self.extract_tx.clone();
+        let hwnd_raw = self.hwnd().0 as isize;
+        archive_temp::extract_for_open(loc.archive, inner, ctl, move |result| {
+            let _ = tx.send(Extracted {
+                panel: idx,
+                token,
+                kind,
+                result,
+                name,
+            });
+            post(hwnd_raw, WM_APP_EXTRACTED, 0, 0);
+        });
+    }
+
+    /// Cancels the panel's waiting open-from-archive, if any; true if there was one.
+    fn cancel_opening(&self, idx: usize) -> bool {
+        let Some(open) = self.opening.borrow_mut()[idx].take() else {
+            return false;
+        };
+        open.ctl.cancel();
+        self.panels[idx].st_mut().error = None;
+        self.invalidate_chrome(idx);
+        true
+    }
+
+    fn on_extracted(&self) {
+        while let Ok(done) = self.extract_rx.try_recv() {
+            let idx = done.panel;
+            // Only the panel's current request counts, and only while its tab is still
+            // where it was (a late viewer for a file the user has left is a surprise).
+            let current = {
+                let mut opening = self.opening.borrow_mut();
+                let matches = opening[idx].as_ref().is_some_and(|o| o.token == done.token);
+                matches.then(|| opening[idx].take()).flatten()
+            };
+            let Some(open) = current else {
+                continue;
+            };
+            self.panels[idx].st_mut().error = None;
+            self.invalidate_chrome(idx);
+            if open.generation != self.panels[idx].st().generation {
+                continue;
+            }
+            let shown = String::from_utf16_lossy(&done.name);
+            let path = match done.result {
+                Ok(path) => path,
+                Err(sc_core::copy::file::E_ABORTED) => continue,
+                Err(hr) => {
+                    let text = sc_core::archive::error_text(hr).map_or_else(
+                        || windows::core::Error::from_hresult(HRESULT(hr)).message(),
+                        str::to_string,
+                    );
+                    self.set_error(idx, format!("Cannot open {shown}: {}", text.trim_end()));
+                    continue;
+                }
+            };
+            let dir = path.parent().map(|(d, _)| d);
+            match done.kind {
+                OpenKind::Run => shell_open(path.clone(), dir.unwrap_or_else(|| path.clone())),
+                OpenKind::View => {
+                    let result = {
+                        let theme = self.theme.borrow();
+                        viewer::open(self.hwnd(), &path, &theme, &self.dark)
+                    };
+                    if let Err(msg) = result {
+                        self.set_error(idx, format!("Cannot view {shown}: {msg}"));
+                    }
+                }
+                OpenKind::Edit => {
+                    let editor = self.settings.borrow().editor.clone();
+                    run_program(editor, format!("\"{path}\""), dir);
+                    self.set_error(idx, "Edited copy is not saved into the archive".into());
+                }
+            }
+        }
+    }
+
+    /// Ctrl+PgDn: open the file under the cursor as an archive whatever its extension
+    /// (the listing reports "not an archive" when its content is not one).
+    fn enter_archive_by_content(&self, idx: usize) {
+        let Some((path, is_dir, _)) = self.cursor_entry(idx) else {
+            return;
+        };
+        if is_dir || self.panels[idx].st().archive.is_some() {
+            return;
+        }
+        self.remember_archive(&path);
+        self.go(idx, path);
     }
 
     fn go(&self, idx: usize, path: WPath) {
@@ -1940,7 +2209,10 @@ impl MainWindow {
                 }
             }
             ListEvent::Failed { hresult, .. } => {
-                let message = windows::core::Error::from_hresult(HRESULT(hresult)).message();
+                let message = sc_core::archive::error_text(hresult).map_or_else(
+                    || windows::core::Error::from_hresult(HRESULT(hresult)).message(),
+                    str::to_string,
+                );
                 let next = {
                     let mut st = panel.st_mut();
                     st.loading = false;
@@ -2021,10 +2293,15 @@ impl MainWindow {
         let old_cursor = listview::cursor(panel.list());
         let (count, rewatch) = {
             let mut st = panel.st_mut();
-            let rewatch = st
-                .watcher
-                .as_ref()
-                .is_none_or(|w| *w.path() != pending.path);
+            let rewatch = pending.archive.is_none()
+                && st
+                    .watcher
+                    .as_ref()
+                    .is_none_or(|w| *w.path() != pending.path);
+            if pending.archive.is_some() {
+                st.watcher = None;
+            }
+            st.archive = pending.archive.clone();
             if !quiet {
                 st.feed = None;
                 st.filter_mode = false;
@@ -2082,7 +2359,7 @@ impl MainWindow {
         self.next_watch_id.set(id);
         let path = {
             let mut st = self.panels[idx].st_mut();
-            if st.feed.is_some() {
+            if st.feed.is_some() || st.archive.is_some() {
                 st.watcher = None;
                 return;
             }
@@ -2153,7 +2430,9 @@ impl MainWindow {
         enum Action {
             Up,
             Enter(WPath),
+            EnterArchive(WPath),
             Open(WPath, WPath),
+            OpenArchived,
         }
         let panel = &self.panels[idx];
         let row = listview::cursor(panel.list());
@@ -2165,6 +2444,15 @@ impl MainWindow {
             match st.model.row(row) {
                 Some(Row::Parent) => Action::Up,
                 Some(Row::Entry(_, e)) if e.is_dir() => Action::Enter(base.join(&e.name)),
+                Some(Row::Entry(_, e)) if st.archive.is_some() && !e.is_dir() => {
+                    Action::OpenArchived
+                }
+                Some(Row::Entry(_, e))
+                    if st.archive.is_none()
+                        && sc_core::archive::detect_by_name(&e.name).is_some() =>
+                {
+                    Action::EnterArchive(base.join(&e.name))
+                }
                 Some(Row::Entry(_, e)) => Action::Open(base.join(&e.name), base.clone()),
                 None => return,
             }
@@ -2172,6 +2460,13 @@ impl MainWindow {
         match action {
             Action::Up => self.go_up(idx),
             Action::Enter(target) => self.go(idx, target),
+            Action::EnterArchive(archive) => {
+                // The row says it is a file: no need to ask the disk again (which can stall
+                // on a slow share) before listing it as an archive.
+                self.remember_archive(&archive);
+                self.go(idx, archive);
+            }
+            Action::OpenArchived => self.open_from_archive(idx, OpenKind::Run),
             Action::Open(file, base) => {
                 // In a search feed the name is relative: use the file's own folder.
                 let dir = file.parent().map_or(base, |(d, _)| d);
@@ -2504,12 +2799,16 @@ impl MainWindow {
                 self.focus_cmd_line();
                 cmdbar::show_dropdown(self.combo.get());
             }
+            VK_ESCAPE if plain && !shift && self.opening.borrow()[idx].is_some() => {
+                self.cancel_opening(idx);
+            }
             VK_ESCAPE if plain && !shift && !self.cmd_text().is_empty() => {
                 cmdbar::set_text(self.combo.get(), "")
             }
             VK_RETURN if !alt => self.open_cursor(idx),
             VK_BACK if !alt => self.go_up(idx),
             VK_PRIOR if ctrl => self.go_up(idx),
+            VK_NEXT if ctrl && !shift && !alt => self.enter_archive_by_content(idx),
             VK_OEM_5 if ctrl => self.go_root(idx),
             VK_F1 if alt => self.drive_menu(0),
             VK_F2 if alt => self.drive_menu(1),
@@ -2587,6 +2886,10 @@ impl MainWindow {
 
     /// F3: view a file; on a folder, calculate its size.
     fn view_cursor(&self, idx: usize) {
+        if self.panels[idx].st().archive.is_some() {
+            self.open_from_archive(idx, OpenKind::View);
+            return;
+        }
         let Some((path, is_dir, name)) = self.cursor_entry(idx) else {
             return;
         };
@@ -2605,6 +2908,10 @@ impl MainWindow {
 
     /// F4: open the file in the configured editor.
     fn edit_cursor(&self, idx: usize) {
+        if self.panels[idx].st().archive.is_some() {
+            self.open_from_archive(idx, OpenKind::Edit);
+            return;
+        }
         let Some((path, is_dir, _)) = self.cursor_entry(idx) else {
             return;
         };
@@ -3111,18 +3418,15 @@ impl MainWindow {
                 let Some(path) = WPath::parse(&t.path) else {
                     continue;
                 };
+                if let Some(archive) = t.archive.as_ref().and_then(|(a, _)| WPath::parse(a)) {
+                    self.pinned_archives.borrow_mut().push(archive.clone());
+                    self.remember_archive(&archive);
+                }
                 let mut tab = TabState::new();
                 tab.model = PanelModel::new(t.sort);
-                let focus = (!t.cursor.is_empty()).then(|| t.cursor.encode_utf16().collect());
-                tab.saved_cursor = focus.clone();
-                tab.lazy = Some((
-                    path,
-                    NavOpts {
-                        focus,
-                        scroll_top: Some(t.top),
-                        ..NavOpts::default()
-                    },
-                ));
+                let opts = restored_nav_opts(t);
+                tab.saved_cursor = opts.focus.clone();
+                tab.lazy = Some((path, opts));
                 states.push(tab);
             }
             if states.is_empty() {
@@ -3166,6 +3470,12 @@ impl MainWindow {
                         opts.and_then(|o| o.focus.clone()),
                     )
                 };
+                // Inside an archive (shown, or a restored tab not loaded yet): store it
+                // explicitly so Ctrl+PgDn archives with any extension come back too.
+                let known = self.known_archives.borrow();
+                let archive = WPath::parse(&path)
+                    .and_then(|p| sc_core::archive::split_location(&p, &known, &|_| false))
+                    .map(|(a, inner)| (a.to_string(), String::from_utf16_lossy(&inner)));
                 Some(TabSession {
                     path,
                     sort: t.model.sort(),
@@ -3173,6 +3483,7 @@ impl MainWindow {
                     cursor: name
                         .map(|n| String::from_utf16_lossy(&n))
                         .unwrap_or_default(),
+                    archive,
                 })
             })
             .collect();
@@ -3331,6 +3642,11 @@ impl MainWindow {
         if self.exiting.get() {
             return; // exit is waiting for the running jobs to stop
         }
+        let in_archive = self.panels[idx].st().archive.clone();
+        if is_move && in_archive.is_some() {
+            self.set_error(idx, read_only_text());
+            return;
+        }
         let Some((base, names)) = self.selection(idx) else {
             return;
         };
@@ -3387,6 +3703,16 @@ impl MainWindow {
                 return;
             }
         };
+        // Nothing is ever written into an archive (F5 into the other panel's archive, or a
+        // plain name for an item inside one).
+        let target_dir = match &target {
+            Target::Into(dir) => dir.clone(),
+            Target::As(path) => path.parent().map_or_else(|| path.clone(), |(d, _)| d),
+        };
+        if self.archive_location(&target_dir).is_some() {
+            self.set_error(idx, read_only_text());
+            return;
+        }
         // The resolved absolute target goes to the history, not the text as typed.
         self.remember_copy_target(&match &target {
             Target::Into(dir) => folder_text(&dir.to_string()),
@@ -3396,6 +3722,7 @@ impl MainWindow {
         let spec = JobSpec {
             kind: if is_move { Kind::Move } else { Kind::Copy },
             sources,
+            source_archive: in_archive.map(|l| l.archive),
             target,
             mask: MaskSet::parse(&choice.mask),
             mode: choice.mode,
@@ -3615,6 +3942,9 @@ impl MainWindow {
     /// cursor in place (TC style). The box covers the name and extension columns and
     /// starts with the name without its extension selected.
     fn rename(&self, idx: usize) {
+        if self.refuse_in_archive(idx) {
+            return;
+        }
         // Only one box at a time: a box still open elsewhere is accepted first.
         self.end_inline_rename(true, None);
         let panel = &self.panels[idx];
@@ -3921,11 +4251,10 @@ impl MainWindow {
         if (col != COL_NAME && col != COL_EXT) || listview::cursor(list) != Some(row) {
             return None;
         }
-        matches!(
-            self.panels[idx].try_st()?.model.row(row),
-            Some(Row::Entry(..))
-        )
-        .then_some(row)
+        let st = self.panels[idx].try_st()?;
+        // Inside an archive nothing can be renamed: the click just stays a click (no
+        // "read-only" message for something the user did not ask for).
+        (st.archive.is_none() && matches!(st.model.row(row), Some(Row::Entry(..)))).then_some(row)
     }
 
     /// Starts the rename only after the double-click time, so a double click still opens.
@@ -3967,6 +4296,9 @@ impl MainWindow {
 
     /// F7: new folder in the active panel.
     fn new_folder(&self, idx: usize) {
+        if self.refuse_in_archive(idx) {
+            return;
+        }
         let Some(base) = self.panels[idx].st().model.path().cloned() else {
             return;
         };
@@ -3988,6 +4320,9 @@ impl MainWindow {
     /// F8 / Del: to the Recycle Bin after our confirmation. Shift: permanently (the
     /// shell asks for confirmation itself).
     fn delete(&self, idx: usize, permanent: bool) {
+        if self.refuse_in_archive(idx) {
+            return;
+        }
         let Some((base, names)) = self.selection(idx) else {
             return;
         };
@@ -4068,6 +4403,9 @@ impl MainWindow {
     /// Explorer context menu for the marked items (if the row under the cursor is
     /// marked) or for the row under the cursor, at `pt` (screen coordinates).
     fn context_menu(&self, idx: usize, pt: POINT) {
+        if self.refuse_in_archive(idx) {
+            return;
+        }
         let panel = &self.panels[idx];
         let cursor = listview::cursor(panel.list());
         let paths: Vec<Vec<u16>> = {
@@ -4619,6 +4957,9 @@ impl MainWindow {
     /// Alt+Enter: the shell's Properties window for the entry under the cursor (or the
     /// first marked one).
     fn show_properties(&self, idx: usize) {
+        if self.refuse_in_archive(idx) {
+            return;
+        }
         use windows::Win32::UI::Shell::{SHOP_FILEPATH, SHObjectProperties};
         let Some((base, names)) = self.selection(idx) else {
             return;
@@ -4641,6 +4982,9 @@ impl MainWindow {
     /// Change Attributes: read-only/hidden/system/archive for the selection. Mixed
     /// states start as "leave unchanged".
     fn change_attributes(&self, idx: usize) {
+        if self.refuse_in_archive(idx) {
+            return;
+        }
         let Some((base, names)) = self.selection(idx) else {
             return;
         };
@@ -5110,6 +5454,68 @@ fn footer_text(st: &TabState, theme: &Theme) -> (String, COLORREF) {
     }
 }
 
+/// The status text for a writing command refused inside an archive.
+fn read_only_text() -> String {
+    sc_core::archive::error_text(sc_core::archive::E_READ_ONLY)
+        .unwrap_or("Archives are read-only")
+        .to_string()
+}
+
+/// Lists a folder inside an archive on a worker thread: the archive's index (cached) gives
+/// the entries, sent as one batch like a directory listing. Stale results are dropped by
+/// the generation check, like any listing; `cancel` stops an index build the tab left.
+fn spawn_archive_listing(
+    req: ListRequest,
+    loc: ArchiveLoc,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    tx: std::sync::mpsc::Sender<ListEvent>,
+    hwnd_raw: isize,
+) {
+    let ListRequest {
+        tag,
+        generation,
+        current,
+        ..
+    } = req;
+    let spawned = std::thread::Builder::new()
+        .name("sc-archive-list".into())
+        .spawn(move || {
+            let events = match sc_core::archive::index_for(&loc.archive, &cancel) {
+                Ok(index) => match index.list(&loc.inner) {
+                    Some(list) => vec![
+                        ListEvent::Batch {
+                            tag,
+                            generation,
+                            entries: list.iter().map(|e| e.entry.clone()).collect(),
+                        },
+                        ListEvent::Done { tag, generation },
+                    ],
+                    None => vec![ListEvent::Failed {
+                        tag,
+                        generation,
+                        hresult: E_PATH_NOT_FOUND,
+                    }],
+                },
+                Err(hresult) => vec![ListEvent::Failed {
+                    tag,
+                    generation,
+                    hresult,
+                }],
+            };
+            if current.load(Ordering::Acquire) != generation {
+                return;
+            }
+            for ev in events {
+                if tx.send(ev).is_ok() {
+                    post(hwnd_raw, WM_APP_LISTING, 0, 0);
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("failed to spawn archive listing thread: {e}");
+    }
+}
+
 /// PostMessageW from any thread with a window handle carried as isize.
 fn post(hwnd_raw: isize, msg: u32, wparam: usize, lparam: isize) {
     // SAFETY: PostMessageW is thread-safe; a stale HWND after shutdown just fails.
@@ -5124,6 +5530,34 @@ fn post(hwnd_raw: isize, msg: u32, wparam: usize, lparam: isize) {
 }
 
 /// HRESULTs meaning "this folder does not exist (any more)".
+/// How many archives `known_archives` holds.
+const MAX_KNOWN_ARCHIVES: usize = 64;
+
+/// Adds `archive` to `known`; when that is too many, drops the oldest one for which
+/// `keep` is false.
+fn remember_in(known: &mut Vec<WPath>, archive: &WPath, keep: &dyn Fn(&WPath) -> bool) {
+    if known.contains(archive) {
+        return;
+    }
+    known.push(archive.clone());
+    if known.len() > MAX_KNOWN_ARCHIVES
+        && let Some(i) = known.iter().position(|a| !keep(a))
+    {
+        known.remove(i);
+    }
+}
+
+/// How a saved tab is opened: cursor and scroll as saved. A tab inside an archive that
+/// is gone climbs to the nearest existing parent (the archive's folder), not the drive root.
+fn restored_nav_opts(t: &TabSession) -> NavOpts {
+    NavOpts {
+        focus: (!t.cursor.is_empty()).then(|| t.cursor.encode_utf16().collect()),
+        scroll_top: Some(t.top),
+        climb_on_fail: t.archive.is_some(),
+        ..NavOpts::default()
+    }
+}
+
 fn is_gone(hr: i32) -> bool {
     const GONE: [u32; 3] = [
         0x8007_0002, // ERROR_FILE_NOT_FOUND
@@ -5452,4 +5886,61 @@ fn setting_name(lparam: LPARAM) -> Option<String> {
     }
     // SAFETY: for WM_SETTINGCHANGE a non-zero lParam is a NUL-terminated UTF-16 string.
     unsafe { PCWSTR(lparam.0 as *const u16).to_string().ok() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restored_archive_tab_climbs_when_the_archive_is_gone() {
+        let in_archive = TabSession {
+            path: r"C:\x\a.zip\sub".into(),
+            archive: Some((r"C:\x\a.zip".into(), "sub".into())),
+            cursor: "f.txt".into(),
+            ..TabSession::default()
+        };
+        let opts = restored_nav_opts(&in_archive);
+        assert!(
+            opts.climb_on_fail,
+            "to the archive's folder, not the drive root"
+        );
+        assert_eq!(opts.focus, Some("f.txt".encode_utf16().collect()));
+        let plain = TabSession {
+            path: r"C:\x".into(),
+            ..TabSession::default()
+        };
+        assert!(!restored_nav_opts(&plain).climb_on_fail);
+    }
+
+    #[test]
+    fn known_archives_keep_the_ones_tabs_show() {
+        let a = |n: usize| WPath::parse(&format!(r"C:\a{n}.zip")).unwrap();
+        let mut known = Vec::new();
+        let shown = a(0);
+        for n in 0..=MAX_KNOWN_ARCHIVES + 5 {
+            remember_in(&mut known, &a(n), &|p| *p == shown);
+        }
+        assert_eq!(known.len(), MAX_KNOWN_ARCHIVES);
+        assert!(known.contains(&shown), "a tab still shows it");
+        assert!(!known.contains(&a(1)), "the oldest unused one goes");
+        assert!(known.contains(&a(MAX_KNOWN_ARCHIVES + 5)));
+    }
+
+    #[test]
+    fn listing_cancel_stops_the_previous_read() {
+        let mut lc = ListingCancel::default();
+        let first = lc.renew();
+        let second = lc.renew();
+        assert!(
+            first.load(Ordering::SeqCst),
+            "a new listing cancels the old one"
+        );
+        assert!(!second.load(Ordering::SeqCst));
+        drop(lc);
+        assert!(
+            second.load(Ordering::SeqCst),
+            "closing the tab cancels it too"
+        );
+    }
 }

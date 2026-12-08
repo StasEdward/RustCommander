@@ -13,7 +13,7 @@ mod moves;
 
 use super::file::{Control, Counters, copy_file};
 use super::names::{Decision, apply_answer, auto_rename, decide};
-use super::plan::{Plan, PlanFile, scan};
+use super::plan::{Plan, PlanFile, plan_from_archive, scan};
 use super::{ConflictAnswer, Kind, OverwriteMode, Target};
 use crate::mask::MaskSet;
 use crate::path::WPath;
@@ -40,6 +40,25 @@ use windows::core::PCWSTR;
 
 /// Files this large go to the large lane, one at a time.
 const LARGE_FROM: u64 = 64 << 20;
+/// HRESULT_FROM_WIN32(ERROR_DISK_FULL): an extraction that does not fit the target volume.
+pub const E_DISK_FULL: i32 = 0x8007_0070_u32 as i32;
+
+/// The folder the items go into.
+fn target_folder(target: &Target) -> WPath {
+    match target {
+        Target::Into(d) => d.clone(),
+        Target::As(p) => p.parent().map_or_else(|| p.clone(), |(d, _)| d),
+    }
+}
+
+/// Free-space check for an extraction; tests force a refusal with `__nospace__` in the path.
+fn free_space(dir: &WPath, needed: u64) -> Result<(), u64> {
+    #[cfg(test)]
+    if dir.to_string_lossy().contains("__nospace__") {
+        return Err(0);
+    }
+    crate::archive::extract::free_space_ok(dir, needed)
+}
 const MAX_LANES: usize = 8;
 
 const E_ACCESSDENIED: i32 = 0x8007_0005u32 as i32;
@@ -77,7 +96,12 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone)]
 pub struct JobSpec {
     pub kind: Kind,
+    /// Top-level items. With `source_archive` they are display paths inside the archive
+    /// (`C:\a.zip\sub\file`) and are extracted, not copied.
     pub sources: Vec<WPath>,
+    /// The archive the sources live in, for F5 from inside an archive (read-only: a move
+    /// is refused).
+    pub source_archive: Option<WPath>,
     pub target: Target,
     pub mask: MaskSet,
     pub mode: OverwriteMode,
@@ -200,6 +224,11 @@ struct Shared {
     answer_cv: Condvar,
     /// Held closed while a queued job waits for its turn.
     gate: Arc<Gate>,
+    /// Test hooks: one-pass extractions and single-entry extractions of archive sources.
+    #[cfg(test)]
+    archive_passes: AtomicUsize,
+    #[cfg(test)]
+    archive_singles: AtomicUsize,
 }
 
 impl Shared {
@@ -216,6 +245,10 @@ impl Shared {
             answer: Mutex::new(None),
             answer_cv: Condvar::new(),
             gate,
+            #[cfg(test)]
+            archive_passes: AtomicUsize::new(0),
+            #[cfg(test)]
+            archive_singles: AtomicUsize::new(0),
         }
     }
 }
@@ -483,8 +516,29 @@ fn run_job(
     } else {
         Vec::new()
     };
+    // Archive sources: read-only, planned from the archive's index.
+    let archive = match &spec.source_archive {
+        Some(a) if moving => {
+            summary.state = JobState::Failed;
+            summary
+                .failed
+                .push((a.clone(), crate::archive::E_READ_ONLY));
+            return summary;
+        }
+        Some(a) => match crate::archive::index_for(a, &sh.ctl.cancel) {
+            Ok(index) => Some((a.clone(), index)),
+            Err(hr) => {
+                summary.state = JobState::Failed;
+                summary.failed.push((a.clone(), hr));
+                return summary;
+            }
+        },
+        None => None,
+    };
     // What cannot be read is listed in the plan and reported as failed; the rest goes on.
-    let plan = if moving {
+    let plan = if let Some((a, index)) = &archive {
+        plan_from_archive(index, a, &spec.sources, &spec.target, &spec.mask)
+    } else if moving {
         scan_move(spec, &links, &sh.ctl.cancel)
     } else {
         scan(&spec.sources, &spec.target, &spec.mask, &sh.ctl.cancel)
@@ -498,10 +552,21 @@ fn run_job(
     sh.files_total
         .store(plan.files.len() as u64, Ordering::Relaxed);
     sh.bytes_total.store(plan.bytes, Ordering::Relaxed);
+    // Extraction: refuse up front what cannot fit, rather than fail halfway.
+    if archive.is_some()
+        && let Err(_available) = free_space(&target_folder(&spec.target), plan.bytes)
+    {
+        summary.state = JobState::Failed;
+        summary
+            .failed
+            .push((target_folder(&spec.target), E_DISK_FULL));
+        return summary;
+    }
     *lock(&sh.state) = JobState::Running;
 
     let mut job = Job::new(id, spec, sh, events, wake, &plan);
     job.link_item = links;
+    job.archive = archive;
     if job.ensure_root() {
         if moving {
             job.move_whole_folders();
@@ -608,6 +673,10 @@ struct Job<'a> {
     /// Set by "Use Windows copy".
     hand_over: AtomicBool,
     totals: Mutex<Totals>,
+    /// The archive the sources are extracted from, with its index.
+    archive: Option<(WPath, Arc<crate::archive::ArchiveIndex>)>,
+    /// Parsed zip directories of `archive`, shared by the lanes.
+    zips: crate::archive::extract::ZipPool,
 }
 
 impl<'a> Job<'a> {
@@ -687,6 +756,8 @@ impl<'a> Job<'a> {
             skip_all_errors: AtomicBool::new(false),
             hand_over: AtomicBool::new(false),
             totals: Mutex::new(Totals::default()),
+            archive: None,
+            zips: crate::archive::extract::ZipPool::default(),
         }
     }
 
@@ -809,6 +880,10 @@ impl<'a> Job<'a> {
         if todo.is_empty() {
             return;
         }
+        if self.archive_is_sequential() {
+            self.extract_in_one_pass(todo);
+            return;
+        }
         let n = self.lane_count(todo.len());
         {
             let mut q = lock(&self.queues);
@@ -831,11 +906,80 @@ impl<'a> Job<'a> {
         });
     }
 
+    /// Compressed tar and solid 7z can only be read front to back.
+    fn archive_is_sequential(&self) -> bool {
+        use crate::archive::Format;
+        self.archive.as_ref().is_some_and(|(_, ix)| {
+            matches!(
+                ix.format,
+                Format::SevenZ | Format::TarGz | Format::TarBz2 | Format::TarXz
+            )
+        })
+    }
+
+    /// One lane, one pass over the archive in its stored order, with one decoder. Entries
+    /// the pass does not deliver (hard links sharing another entry's data, or anything
+    /// left after a damaged stream) are then extracted one by one.
+    fn extract_in_one_pass(&self, todo: Vec<usize>) {
+        use crate::archive::Locator;
+        let Some((archive, index)) = &self.archive else {
+            return;
+        };
+        let lane = Arc::new(Lane::default());
+        *lock(&self.sh.lanes) = vec![lane.clone()];
+        let prefix = archive.as_wide().len() + 1;
+        let mut first: HashMap<Locator, usize> = HashMap::new();
+        let mut later = Vec::new();
+        for i in todo {
+            let inner = &self.plan.files[i].source.as_wide()[prefix..];
+            match index.get(inner).map(|e| e.locator) {
+                Some(loc @ (Locator::SevenZ(_) | Locator::Tar { .. }))
+                    if !first.contains_key(&loc) =>
+                {
+                    first.insert(loc, i);
+                }
+                _ => later.push(i),
+            }
+        }
+        let mut delivered = vec![false; self.plan.files.len()];
+        #[cfg(test)]
+        self.sh.archive_passes.fetch_add(1, Ordering::SeqCst);
+        // A failed pass is not reported here: what it did not deliver is retried below,
+        // and those single extractions report their own errors.
+        let _ = crate::archive::extract::for_each_in_order(
+            archive,
+            index,
+            &|l| first.get(l).copied(),
+            &|| !self.ctl().wait_if_paused() || self.ctl().is_cancelled(),
+            &mut |i, r| {
+                if !self.ctl().wait_if_paused() {
+                    return Ok(false);
+                }
+                delivered[i] = true;
+                self.process(0, &lane, i, Some(r));
+                Ok(!self.ctl().is_cancelled())
+            },
+        );
+        let mut rest: Vec<usize> = first.values().copied().filter(|&i| !delivered[i]).collect();
+        rest.extend(later);
+        rest.sort_unstable();
+        for i in rest {
+            if !self.ctl().wait_if_paused() || self.ctl().is_cancelled() {
+                break;
+            }
+            self.process(0, &lane, i, None);
+        }
+    }
+
     /// One large lane plus N-1 small ones, N = min(8, CPUs); one lane in all when the
     /// source or the target is on a disk with a seek penalty. Never more than `files`.
     fn lane_count(&self, files: usize) -> usize {
         let mut folders = vec![self.target_dir()];
-        for s in &self.spec.sources {
+        let sources: Vec<WPath> = match &self.archive {
+            Some((a, _)) => vec![a.clone()],
+            None => self.spec.sources.clone(),
+        };
+        for s in &sources {
             let folder = s.parent().map_or_else(|| s.clone(), |(d, _)| d);
             if !folders.contains(&folder) {
                 folders.push(folder);
@@ -874,11 +1018,11 @@ impl<'a> Job<'a> {
             let Some(i) = next else {
                 return;
             };
-            self.process(index, lane, i);
+            self.process(index, lane, i, None);
         }
     }
 
-    fn process(&self, index: usize, lane: &Lane, i: usize) {
+    fn process(&self, index: usize, lane: &Lane, i: usize, stream: Option<&mut dyn std::io::Read>) {
         let f = &self.plan.files[i];
         if f.dir_index
             .is_some_and(|d| self.dir_skipped[d].load(Ordering::Relaxed))
@@ -892,7 +1036,7 @@ impl<'a> Job<'a> {
         lane.counters.file_total.store(f.size, Ordering::Relaxed);
         lane.busy.store(true, Ordering::Relaxed);
         self.sh.last_lane.store(index, Ordering::Relaxed);
-        match self.copy_one(f, lane, self.method(self.file_top[i])) {
+        match self.copy_one(f, lane, self.method(self.file_top[i]), stream) {
             Outcome::Copied => {
                 lock(&self.totals).files_copied += 1;
                 self.sh.files_done.fetch_add(1, Ordering::Relaxed);
@@ -908,7 +1052,62 @@ impl<'a> Job<'a> {
         lane.busy.store(false, Ordering::Relaxed);
     }
 
-    fn copy_one(&self, f: &PlanFile, lane: &Lane, mut method: Method) -> Outcome {
+    /// Writes `f`'s data to `dst` (which must not exist): CopyFile2 for a file, extraction
+    /// for an archive entry. `stream` is the entry's data when an archive pass delivers it
+    /// (used once; a retry extracts the entry again by itself).
+    fn transfer(
+        &self,
+        f: &PlanFile,
+        dst: &WPath,
+        lane: &Lane,
+        stream: Option<&mut dyn std::io::Read>,
+    ) -> Result<(), i32> {
+        let Some((archive, index)) = &self.archive else {
+            return copy_file(
+                &f.source,
+                dst,
+                f.size,
+                f.is_link,
+                self.ctl(),
+                &lane.counters,
+            );
+        };
+        let inner = &f.source.as_wide()[archive.as_wide().len() + 1..];
+        match stream {
+            Some(r) => {
+                let entry = index.get(inner).ok_or(crate::archive::E_DAMAGED)?;
+                crate::archive::extract::write_entry(
+                    r,
+                    entry,
+                    archive,
+                    dst,
+                    self.ctl(),
+                    &lane.counters,
+                )
+            }
+            None => {
+                #[cfg(test)]
+                self.sh.archive_singles.fetch_add(1, Ordering::SeqCst);
+                crate::archive::extract::extract_entry_with(
+                    archive,
+                    index,
+                    inner,
+                    dst,
+                    self.ctl(),
+                    &lane.counters,
+                    &self.zips,
+                )
+            }
+        }
+    }
+
+    fn copy_one(
+        &self,
+        f: &PlanFile,
+        lane: &Lane,
+        mut method: Method,
+        mut stream: Option<&mut dyn std::io::Read>,
+    ) -> Outcome {
         // A target that appears between our look and the copy sends us back to decide
         // again; a few rounds at most, then it is reported as an error.
         let mut exists_rounds = 0;
@@ -919,17 +1118,11 @@ impl<'a> Job<'a> {
             let rename = method == Method::Rename;
             let res = match self.resolve(f) {
                 Action::Copy(dst) if rename => self.rename_to(f, &dst, lane),
-                Action::Copy(dst) => copy_file(
-                    &f.source,
-                    &dst,
-                    f.size,
-                    f.is_link,
-                    self.ctl(),
-                    &lane.counters,
-                )
-                .map_err(|hr| copy_fail(f, &dst, hr)),
+                Action::Copy(dst) => self
+                    .transfer(f, &dst, lane, stream.take())
+                    .map_err(|hr| copy_fail(f, &dst, hr)),
                 Action::Overwrite(old_attrs) if rename => self.rename_over(f, old_attrs, lane),
-                Action::Overwrite(old_attrs) => self.overwrite(f, old_attrs, lane),
+                Action::Overwrite(old_attrs) => self.overwrite(f, old_attrs, lane, stream.take()),
                 Action::Skip => {
                     lock(&self.totals).skipped.push(f.source.clone());
                     return Outcome::NotCopied;
@@ -1055,7 +1248,13 @@ impl<'a> Job<'a> {
 
     /// Copies to `~<name>.sc-tmp` next to the target, then swaps it in. The old target
     /// survives any failure or cancel, and no temporary file is left behind.
-    fn overwrite(&self, f: &PlanFile, old_attrs: u32, lane: &Lane) -> Result<(), Fail> {
+    fn overwrite(
+        &self,
+        f: &PlanFile,
+        old_attrs: u32,
+        lane: &Lane,
+        stream: Option<&mut dyn std::io::Read>,
+    ) -> Result<(), Fail> {
         let fail = |hr| Fail {
             path: f.target.clone(),
             hr,
@@ -1077,15 +1276,8 @@ impl<'a> Job<'a> {
             tmp_name = auto_rename(&tmp_name, false, &|n| stat(&dir.join(n)).is_some());
         }
         let tmp = dir.join(&tmp_name);
-        copy_file(
-            &f.source,
-            &tmp,
-            f.size,
-            f.is_link,
-            self.ctl(),
-            &lane.counters,
-        )
-        .map_err(|hr| copy_fail(f, &tmp, hr))?;
+        self.transfer(f, &tmp, lane, stream)
+            .map_err(|hr| copy_fail(f, &tmp, hr))?;
         // The copy is complete: swap it in even if a cancel came meanwhile.
         let blocking = old_attrs & BLOCKING_ATTRS;
         if blocking != 0 {
@@ -1131,6 +1323,7 @@ impl<'a> Job<'a> {
         }
         // Selected folder links are never handed over: some other unfinished item must be.
         let windows_copy_allowed = may_hand_over
+            && self.archive.is_none()
             && needs_admin
             && self.spec.mask.is_match_all()
             && (0..self.spec.sources.len()).any(|k| {
@@ -1527,6 +1720,7 @@ mod tests {
         JobSpec {
             kind: Kind::Copy,
             sources,
+            source_archive: None,
             target: Target::Into(into),
             mask: MaskSet::parse("*.*"),
             mode,
@@ -2233,6 +2427,7 @@ mod tests {
         JobSpec {
             kind: Kind::Move,
             sources,
+            source_archive: None,
             target: Target::Into(into),
             mask: MaskSet::parse(mask),
             mode,
@@ -3035,5 +3230,221 @@ mod tests {
         }
         assert!(t.path("src\\m\\big.bin").exists());
         assert_no_tmp(&other.0);
+    }
+
+    // ----- archive sources (F5 from inside an archive) -----
+
+    fn archive_spec(archive: &Path, items: &[&str], into: WPath, mode: OverwriteMode) -> JobSpec {
+        let a = wp(archive);
+        JobSpec {
+            kind: Kind::Copy,
+            sources: items
+                .iter()
+                .map(|i| WPath::parse(&format!("{}\\{i}", a.to_string_lossy())).unwrap())
+                .collect(),
+            source_archive: Some(a),
+            target: Target::Into(into),
+            mask: MaskSet::parse("*.*"),
+            mode,
+        }
+    }
+
+    fn test_zip(t: &Tmp) -> PathBuf {
+        let p = t.path("arc.zip");
+        crate::archive::index::tests::make_zip(&p);
+        p
+    }
+
+    #[test]
+    fn extracts_folder_subtree_from_zip() {
+        let t = Tmp::new("arc_tree");
+        let z = test_zip(&t);
+        t.dir("dst");
+        let out = run(
+            archive_spec(&z, &["a", "d.txt", "e"], t.w("dst"), OverwriteMode::Ask),
+            no_questions,
+        );
+        assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        assert_eq!(out.summary.files_copied, 2);
+        assert_eq!(
+            std::fs::read(t.path("dst\\a\\b\\c.txt")).unwrap(),
+            b"hello c"
+        );
+        assert_eq!(std::fs::read(t.path("dst\\d.txt")).unwrap(), b"dd");
+        assert!(t.path("dst\\e").is_dir());
+    }
+
+    #[test]
+    fn archive_conflict_uses_same_flow() {
+        let t = Tmp::new("arc_conf");
+        let z = test_zip(&t);
+        t.file("dst\\d.txt", b"mine");
+        let out = run(
+            archive_spec(&z, &["d.txt"], t.w("dst"), OverwriteMode::Ask),
+            |h, ev| {
+                if let JobEvent::Conflict(_) = ev {
+                    h.answer_conflict(ConflictAnswer::SkipAll);
+                }
+            },
+        );
+        assert_eq!(out.conflicts.len(), 1);
+        assert_eq!(std::fs::read(t.path("dst\\d.txt")).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn archive_overwrite_via_sc_tmp() {
+        let t = Tmp::new("arc_over");
+        let z = test_zip(&t);
+        t.file("dst\\d.txt", b"mine");
+        let out = run(
+            archive_spec(&z, &["d.txt"], t.w("dst"), OverwriteMode::OverwriteAll),
+            no_questions,
+        );
+        assert_eq!(out.summary.state, JobState::Done);
+        assert_eq!(std::fs::read(t.path("dst\\d.txt")).unwrap(), b"dd");
+        assert_no_tmp(&t.path("dst"));
+    }
+
+    #[test]
+    fn archive_cancel_no_partial() {
+        let t = Tmp::new("arc_cancel");
+        let z = test_zip(&t);
+        t.dir("dst");
+        let (h, rx) = launch(archive_spec(
+            &z,
+            &["a", "d.txt"],
+            t.w("dst"),
+            OverwriteMode::Ask,
+        ));
+        h.pause();
+        h.cancel();
+        let out = drive(&h, &rx, no_questions);
+        assert_eq!(out.summary.state, JobState::Cancelled);
+        assert!(!t.path("dst\\d.txt").exists());
+        assert!(!t.path("dst\\a\\b\\c.txt").exists());
+        assert_no_tmp(&t.path("dst"));
+    }
+
+    #[test]
+    fn solid_7z_single_lane_in_order() {
+        let t = Tmp::new("arc_7z");
+        let p = t.path("arc.7z");
+        crate::archive::index::tests::make_7z(&p);
+        t.dir("dst");
+        let (h, rx) = launch(archive_spec(
+            &p,
+            &["a", "d.txt"],
+            t.w("dst"),
+            OverwriteMode::Ask,
+        ));
+        let out = drive(&h, &rx, no_questions);
+        assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        assert_eq!(
+            std::fs::read(t.path("dst\\a\\b\\c.txt")).unwrap(),
+            b"hello c"
+        );
+        assert_eq!(std::fs::read(t.path("dst\\d.txt")).unwrap(), b"dd");
+        assert_eq!(
+            h.shared.archive_passes.load(Ordering::SeqCst),
+            1,
+            "one decoder pass"
+        );
+        assert_eq!(h.shared.archive_singles.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn archive_move_refused() {
+        let t = Tmp::new("arc_move");
+        let z = test_zip(&t);
+        t.dir("dst");
+        let mut s = archive_spec(&z, &["d.txt"], t.w("dst"), OverwriteMode::Ask);
+        s.kind = Kind::Move;
+        let out = run(s, no_questions);
+        assert_eq!(out.summary.state, JobState::Failed);
+        assert!(
+            out.summary
+                .failed
+                .iter()
+                .any(|(_, hr)| *hr == crate::archive::E_READ_ONLY),
+            "{:?}",
+            out.summary
+        );
+        assert!(!t.path("dst\\d.txt").exists());
+        assert!(z.exists());
+    }
+
+    #[test]
+    fn archive_free_space_refused() {
+        let t = Tmp::new("arc_space");
+        let z = test_zip(&t);
+        t.dir("dst__nospace__");
+        let out = run(
+            archive_spec(
+                &z,
+                &["a", "d.txt"],
+                t.w("dst__nospace__"),
+                OverwriteMode::Ask,
+            ),
+            no_questions,
+        );
+        assert_eq!(out.summary.state, JobState::Failed);
+        assert!(out.summary.failed.iter().any(|(_, hr)| *hr == E_DISK_FULL));
+        assert!(
+            std::fs::read_dir(t.path("dst__nospace__"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn windows_copy_never_offered_for_archive() {
+        let t = Tmp::new("arc_nowin");
+        let z = test_zip(&t);
+        let dst = t.dir("dst");
+        let Some(_deny) = DenyCreate::new(&dst) else {
+            eprintln!("skipped: icacls could not set a deny entry here");
+            return;
+        };
+        let out = run(
+            archive_spec(&z, &["d.txt"], t.w("dst"), OverwriteMode::Ask),
+            |h, ev| {
+                if let JobEvent::Error(_) = ev {
+                    h.answer_error(ErrorAnswer::Cancel);
+                }
+            },
+        );
+        assert!(!out.errors.is_empty());
+        assert!(
+            out.errors.iter().all(|e| !e.windows_copy_allowed),
+            "{:?}",
+            out.errors
+        );
+    }
+
+    #[test]
+    fn archive_symlink_reported_not_copied() {
+        let t = Tmp::new("arc_link");
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_ustar();
+        h.set_size(1);
+        h.set_cksum();
+        b.append_data(&mut h, "f.txt", &b"x"[..]).unwrap();
+        let mut h = tar::Header::new_ustar();
+        h.set_entry_type(tar::EntryType::Symlink);
+        h.set_size(0);
+        h.set_link_name("f.txt").unwrap();
+        h.set_cksum();
+        b.append_data(&mut h, "sym", &[][..]).unwrap();
+        let p = t.path("l.tar");
+        std::fs::write(&p, b.into_inner().unwrap()).unwrap();
+        t.dir("dst");
+        let out = run(
+            archive_spec(&p, &["f.txt", "sym"], t.w("dst"), OverwriteMode::Ask),
+            no_questions,
+        );
+        assert_eq!(out.summary.files_copied, 1);
+        assert_eq!(out.summary.links_not_copied.len(), 1, "{:?}", out.summary);
+        assert!(!t.path("dst\\sym").exists());
     }
 }

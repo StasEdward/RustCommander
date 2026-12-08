@@ -1,0 +1,351 @@
+//! Private temp folder for files opened from archives (Enter, F3, F4).
+//!
+//! Each extraction gets its own numbered folder under `%TEMP%\StasevCommander\<pid>`, so
+//! names never clash. The `<pid>` folder is removed at exit; folders left by runs that
+//! crashed are removed at the next start. A repeated F3 on the same entry of an unchanged
+//! archive reuses the file already extracted.
+
+use sc_core::copy::file::Control;
+use sc_core::path::WPath;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
+
+/// What must match for an earlier extraction to be reused: the archive (upper-cased path,
+/// size, mtime) and the entry (upper-cased inner path).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Key {
+    pub archive: String,
+    pub size: u64,
+    pub mtime: SystemTime,
+    pub inner: String,
+}
+
+/// Size and modified time of a temp file: a copy edited since (F4) is not reused.
+type FileStamp = (u64, SystemTime);
+
+fn stamp(file: &std::path::Path) -> Option<FileStamp> {
+    let md = std::fs::metadata(file).ok()?;
+    Some((md.len(), md.modified().ok()?))
+}
+
+pub struct TempArea {
+    root: PathBuf,
+    pid: u32,
+    next: AtomicU64,
+    /// Earlier extractions: the file and its size and mtime right after extraction.
+    reuse: Mutex<HashMap<Key, (PathBuf, FileStamp)>>,
+}
+
+impl TempArea {
+    pub fn new(root: PathBuf, pid: u32) -> Self {
+        TempArea {
+            root,
+            pid,
+            next: AtomicU64::new(1),
+            reuse: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The area for this process: `%TEMP%\StasevCommander\<pid>`.
+    pub fn global() -> &'static TempArea {
+        static AREA: std::sync::OnceLock<TempArea> = std::sync::OnceLock::new();
+        AREA.get_or_init(|| {
+            TempArea::new(
+                std::env::temp_dir().join("StasevCommander"),
+                std::process::id(),
+            )
+        })
+    }
+
+    fn own_dir(&self) -> PathBuf {
+        self.root.join(self.pid.to_string())
+    }
+
+    /// A new empty folder for one extraction.
+    pub fn fresh_dir(&self) -> std::io::Result<PathBuf> {
+        loop {
+            let n = self.next.fetch_add(1, Ordering::Relaxed);
+            let dir = self.own_dir().join(n.to_string());
+            if dir.exists() {
+                continue;
+            }
+            std::fs::create_dir_all(&dir)?;
+            return Ok(dir);
+        }
+    }
+
+    /// The file of an earlier extraction with the same key, if it is still there as it
+    /// was extracted.
+    pub fn cached(&self, key: &Key) -> Option<PathBuf> {
+        let reuse = self.reuse.lock().unwrap_or_else(|e| e.into_inner());
+        let (file, was) = reuse.get(key)?;
+        (stamp(file).as_ref() == Some(was)).then(|| file.clone())
+    }
+
+    pub fn remember(&self, key: Key, file: PathBuf) {
+        let Some(now) = stamp(&file) else {
+            return;
+        };
+        let mut reuse = self.reuse.lock().unwrap_or_else(|e| e.into_inner());
+        reuse.insert(key, (file, now));
+    }
+
+    /// Removes this process's folder (best effort: a file still open stays).
+    pub fn cleanup_own(&self) {
+        let _ = std::fs::remove_dir_all(self.own_dir());
+    }
+
+    /// Removes the folders of processes that are no longer running.
+    pub fn cleanup_stale(&self, is_alive: &dyn Fn(u32) -> bool) {
+        let Ok(entries) = std::fs::read_dir(&self.root) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+                continue;
+            };
+            if pid != self.pid && !is_alive(pid) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+}
+
+/// True if a process with this id is running.
+fn process_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: the handle is closed right after the query.
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut code).is_ok();
+        let _ = CloseHandle(h);
+        ok && code == STILL_ACTIVE.0 as u32
+    }
+}
+
+pub fn cleanup_on_exit() {
+    TempArea::global().cleanup_own();
+}
+
+pub fn cleanup_stale_at_start() {
+    TempArea::global().cleanup_stale(&process_alive);
+}
+
+/// HRESULT_FROM_WIN32(ERROR_DISK_FULL).
+const E_DISK_FULL: i32 = 0x8007_0070_u32 as i32;
+
+/// Extracts `inner` from `archive` into a fresh temp folder on a worker thread and calls
+/// `done` there with the file's path (or an HRESULT). `ctl.cancel()` stops it (E_ABORTED).
+pub fn extract_for_open(
+    archive: WPath,
+    inner: Vec<u16>,
+    ctl: std::sync::Arc<Control>,
+    done: impl FnOnce(Result<WPath, i32>) + Send + 'static,
+) {
+    let spawned = std::thread::Builder::new()
+        .name("sc-archive-open".into())
+        .spawn(move || done(extract_now_in(TempArea::global(), &archive, &inner, &ctl)));
+    if let Err(e) = spawned {
+        eprintln!("failed to spawn archive extraction thread: {e}");
+    }
+}
+
+fn extract_now_in(
+    area: &TempArea,
+    archive: &WPath,
+    inner: &[u16],
+    ctl: &Control,
+) -> Result<WPath, i32> {
+    use sc_core::archive::extract::{extract_entry, free_space_ok};
+    use sc_core::copy::file::{Counters, E_ABORTED};
+    if ctl.is_cancelled() {
+        return Err(E_ABORTED);
+    }
+    let index = sc_core::archive::index_for(archive, &ctl.cancel)?;
+    if ctl.is_cancelled() {
+        return Err(E_ABORTED);
+    }
+    let entry = index.get(inner).ok_or(0x8007_0002_u32 as i32)?;
+    let wide = archive.to_extended();
+    let md = std::fs::metadata(String::from_utf16_lossy(
+        &wide[..wide.len().saturating_sub(1)],
+    ))
+    .map_err(|e| {
+        e.raw_os_error()
+            .map_or(0x8000_4005_u32 as i32, |c| (0x8007_0000 | c as u32) as i32)
+    })?;
+    let key = Key {
+        archive: archive.to_string_lossy().to_uppercase(),
+        size: md.len(),
+        mtime: md.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+        inner: String::from_utf16_lossy(inner).to_uppercase(),
+    };
+    if let Some(file) = area.cached(&key) {
+        return WPath::parse(&file.to_string_lossy()).ok_or(0x8000_4005_u32 as i32);
+    }
+    let dir = area.fresh_dir().map_err(|e| {
+        e.raw_os_error()
+            .map_or(0x8000_4005_u32 as i32, |c| (0x8007_0000 | c as u32) as i32)
+    })?;
+    let dir_w = WPath::parse(&dir.to_string_lossy()).ok_or(0x8000_4005_u32 as i32)?;
+    if free_space_ok(&dir_w, entry.entry.size).is_err() {
+        return Err(E_DISK_FULL);
+    }
+    let dst = dir_w.join(&entry.entry.name);
+    extract_entry(archive, &index, inner, &dst, ctl, &Counters::default())?;
+    let file = PathBuf::from(dst.to_string_lossy());
+    make_writable(&file);
+    area.remember(key, file);
+    Ok(dst)
+}
+
+/// Clears the read-only attribute of a temp copy, so the editor (F4) can save it. The
+/// other attributes (hidden, system) stay. Best effort.
+fn make_writable(file: &std::path::Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_FLAGS_AND_ATTRIBUTES,
+        SetFileAttributesW,
+    };
+    let Ok(md) = std::fs::metadata(file) else {
+        return;
+    };
+    let attrs = md.file_attributes();
+    if attrs & FILE_ATTRIBUTE_READONLY.0 == 0 {
+        return;
+    }
+    let mut rest = attrs & !FILE_ATTRIBUTE_READONLY.0;
+    if rest == 0 {
+        rest = FILE_ATTRIBUTE_NORMAL.0; // "no attributes" must be said this way
+    }
+    let wide: Vec<u16> = file.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: wide is NUL-terminated and outlives the call.
+    let _ = unsafe {
+        SetFileAttributesW(
+            windows::core::PCWSTR(wide.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(rest),
+        )
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Root(PathBuf);
+    impl Root {
+        fn new(tag: &str) -> Root {
+            let p = std::env::temp_dir().join(format!("sc-tmparea-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Root(p)
+        }
+    }
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn key(mtime_secs: u64) -> Key {
+        Key {
+            archive: "C:\\X\\A.ZIP".into(),
+            size: 10,
+            mtime: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(mtime_secs),
+            inner: "SUB\\F.TXT".into(),
+        }
+    }
+
+    #[test]
+    fn temp_paths_unique_per_extraction() {
+        let r = Root::new("unique");
+        let area = TempArea::new(r.0.clone(), 4242);
+        let a = area.fresh_dir().unwrap();
+        let b = area.fresh_dir().unwrap();
+        assert_ne!(a, b);
+        assert!(a.is_dir() && b.is_dir());
+        assert!(a.starts_with(r.0.join("4242")));
+    }
+
+    #[test]
+    fn temp_reuse_requires_same_archive_state() {
+        let r = Root::new("reuse");
+        let area = TempArea::new(r.0.clone(), 4242);
+        let dir = area.fresh_dir().unwrap();
+        let file = dir.join("f.txt");
+        std::fs::write(&file, "x").unwrap();
+        area.remember(key(100), file.clone());
+        assert_eq!(area.cached(&key(100)), Some(file.clone()));
+        assert_eq!(
+            area.cached(&key(200)),
+            None,
+            "archive changed: extract again"
+        );
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(area.cached(&key(100)), None, "file gone: extract again");
+    }
+
+    #[test]
+    fn temp_reuse_refuses_an_edited_copy() {
+        // F4 edits the temp copy; a later F3 must not show those bytes as the archive's.
+        let r = Root::new("edited");
+        let area = TempArea::new(r.0.clone(), 4242);
+        let file = area.fresh_dir().unwrap().join("f.txt");
+        std::fs::write(&file, "from the archive").unwrap();
+        area.remember(key(100), file.clone());
+        assert_eq!(area.cached(&key(100)), Some(file.clone()));
+        std::fs::write(&file, "edited by the user").unwrap();
+        assert_eq!(area.cached(&key(100)), None);
+    }
+
+    #[test]
+    fn temp_copy_is_made_writable() {
+        // Entries stored read-only (Go module zips, 0444 tarballs) could not be saved in F4.
+        let r = Root::new("writable");
+        let file = r.0.join("ro.txt");
+        std::fs::write(&file, "x").unwrap();
+        let mut perm = std::fs::metadata(&file).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&file, perm).unwrap();
+        make_writable(&file);
+        assert!(!std::fs::metadata(&file).unwrap().permissions().readonly());
+    }
+
+    #[test]
+    fn cancelled_open_does_nothing() {
+        let r = Root::new("cancel");
+        let area = TempArea::new(r.0.clone(), 4242);
+        let ctl = Control::default();
+        ctl.cancel();
+        let archive = WPath::parse(&r.0.join("none.zip").to_string_lossy()).unwrap();
+        let got = extract_now_in(&area, &archive, &[u16::from(b'f')], &ctl);
+        assert_eq!(got, Err(sc_core::copy::file::E_ABORTED));
+        assert!(!r.0.join("4242").exists(), "no temp folder made");
+    }
+
+    #[test]
+    fn stale_pid_folders_removed() {
+        let r = Root::new("stale");
+        for d in ["111", "222", "4242", "notapid"] {
+            std::fs::create_dir_all(r.0.join(d).join("1")).unwrap();
+        }
+        let area = TempArea::new(r.0.clone(), 4242);
+        area.cleanup_stale(&|pid| pid == 222);
+        assert!(!r.0.join("111").exists(), "dead process: removed");
+        assert!(r.0.join("222").exists(), "running process: kept");
+        assert!(r.0.join("4242").exists(), "our own folder: kept");
+        assert!(r.0.join("notapid").exists(), "not ours: kept");
+        area.cleanup_own();
+        assert!(!r.0.join("4242").exists());
+    }
+}

@@ -35,6 +35,7 @@ fn main() {
         let spec = JobSpec {
             kind: Kind::Copy,
             sources: vec![WPath::parse(&src.to_string_lossy()).expect("source path")],
+            source_archive: None,
             target: Target::Into(WPath::parse(&dst_dir.to_string_lossy()).expect("dest path")),
             mask: MaskSet::parse("*.*"),
             mode: OverwriteMode::OverwriteAll,

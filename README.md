@@ -27,6 +27,13 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
   Overwrite all older, Rename, with an "all" variant for each. Errors can be retried or
   skipped. It is faster than Explorer's copy on many small files (see
   [docs/metrics.md](docs/metrics.md)).
+- **Archives as folders (read-only).** Enter on a `.zip`, `.7z`, `.tar`, `.tar.gz`/`.tgz`,
+  `.tar.bz2`/`.tbz2`/`.tbz` or `.tar.xz`/`.txz` opens it in the same tab like a folder;
+  Ctrl+PgDn opens any file whose content is one of these formats. Inside, Enter runs a file,
+  F3 views it and F4 edits it (from a private temp copy that is removed at exit, so edits are
+  not saved back), and F5 extracts to the other panel with the copy engine (progress, pause,
+  conflicts). Writing commands (F6, F7, F8, rename, attributes) are refused. RAR and
+  password-protected archives are not supported yet.
 - **Other file operations through the Windows shell** (`IFileOperation`): rename, delete to
   the Recycle Bin, new folder. Rename happens in place (Shift+F6, or click the name of the
   file under the cursor once more): Enter or clicking elsewhere applies it, Esc cancels.
@@ -125,6 +132,7 @@ Pull requests get the same checks and build, with the exe attached to the run as
 | Tab | Switch panel |
 | Enter | Open folder / file (runs the command line if it has text) |
 | Backspace, Ctrl+PgUp | Parent folder |
+| Ctrl+PgDn | Open the file under the cursor as an archive |
 | Ctrl+\ | Root of the drive |
 | Alt+Left / Alt+Right | Back / forward |
 | Alt+F1 / Alt+F2 | Drive menu for the left / right panel |
@@ -187,12 +195,14 @@ Done:
 - Quick filter and folder sizes.
 - Command line, menu bar, drive bar, button bar.
 - Dark theme.
+- Browsing zip, 7z and tar archives (read-only).
 
 Planned or not done yet:
 - NTFS MFT/USN-based instant search index.
 - Configurable fonts, colors and hotkeys.
 - Sorting by computed folder size.
-- Archives, FTP, multi-rename, file compare, checksums.
+- Saving edits back into zip archives; RAR archives.
+- FTP, multi-rename, file compare, checksums.
 
 ## License
 
