@@ -13,6 +13,10 @@ fn main() {
     let root = WPath::parse(args.get(1).map_or(r"C:\", |s| s)).expect("root must be a full path");
     let mask = args.get(2).cloned().unwrap_or_else(|| "*.dll".into());
     let threads: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+    println!(
+        "seek penalty (HDD) for {root}: {:?}",
+        sc_core::storage::has_seek_penalty(&root)
+    );
     let query = SearchQuery {
         roots: vec![root],
         masks: MaskSet::parse(&mask),

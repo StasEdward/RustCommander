@@ -62,20 +62,9 @@ impl MenuHandler {
     }
 }
 
-/// Shows the context menu for `paths` (full display paths of items in one folder) at the
-/// screen point `pt`, and runs the chosen command. `set_handler` is called with the
-/// IContextMenu2/3 before the menu opens and with `None` after it closes, so the owner
-/// window can forward menu messages. `extended` adds verbs normally shown with Shift.
-pub fn show(
-    owner: HWND,
-    paths: &[Vec<u16>],
-    pt: POINT,
-    extended: bool,
-    set_handler: &dyn Fn(Option<MenuHandler>),
-) -> Result<()> {
-    if paths.is_empty() {
-        return Ok(());
-    }
+/// IContextMenu for `paths` (items of one folder). The PIDLs are returned too and must
+/// outlive the menu's use.
+fn context_menu_of(owner: HWND, paths: &[Vec<u16>]) -> Result<(Pidls, IContextMenu)> {
     let mut pidls = Pidls(Vec::with_capacity(paths.len()));
     for p in paths {
         let wide: Vec<u16> = p.iter().copied().chain(Some(0)).collect();
@@ -97,9 +86,47 @@ pub fn show(
         }
         children.push(last);
     }
-    let folder = folder.expect("at least one item");
-    // SAFETY: children point into PIDLs that live until the end of this function.
+    let Some(folder) = folder else {
+        return Err(windows::Win32::Foundation::E_INVALIDARG.into());
+    };
+    // SAFETY: children point into PIDLs that live as long as the returned Pidls.
     let cm: IContextMenu = unsafe { folder.GetUIObjectOf(owner, &children, None) }?;
+    Ok((pidls, cm))
+}
+
+/// Builds and throws away the context menu for `paths`, so the shell extensions it uses
+/// are loaded before the user opens a menu: the first menu of a session otherwise spends
+/// about half a second loading them. Call it on a background thread inside an STA; the
+/// DLLs and their registration lookups stay cached for the whole process.
+pub fn prewarm(paths: &[Vec<u16>]) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let (_pidls, cm) = context_menu_of(HWND::default(), paths)?;
+    // SAFETY: the menu is destroyed right after; valid id range.
+    unsafe {
+        let menu = CreatePopupMenu()?;
+        let hr = cm.QueryContextMenu(menu, 0, ID_FIRST, ID_LAST, CMF_NORMAL);
+        let _ = DestroyMenu(menu);
+        hr.ok()
+    }
+}
+
+/// Shows the context menu for `paths` (full display paths of items in one folder) at the
+/// screen point `pt`, and runs the chosen command. `set_handler` is called with the
+/// IContextMenu2/3 before the menu opens and with `None` after it closes, so the owner
+/// window can forward menu messages. `extended` adds verbs normally shown with Shift.
+pub fn show(
+    owner: HWND,
+    paths: &[Vec<u16>],
+    pt: POINT,
+    extended: bool,
+    set_handler: &dyn Fn(Option<MenuHandler>),
+) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let (_pidls, cm) = context_menu_of(owner, paths)?;
 
     // SAFETY: menu is destroyed below on every path after creation.
     let menu = unsafe { CreatePopupMenu() }?;

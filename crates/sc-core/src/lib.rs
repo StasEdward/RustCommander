@@ -16,4 +16,5 @@ pub mod portable;
 pub mod search;
 pub mod settings;
 pub mod sort;
+pub mod storage;
 pub mod watcher;

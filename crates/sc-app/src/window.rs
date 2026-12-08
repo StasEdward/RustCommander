@@ -104,6 +104,10 @@ const WM_APP_INLINE_END: u32 = WM_APP + 8;
 /// List view timers (ids chosen not to clash with the control's own).
 const TIMER_LONG_PRESS: usize = 0x5C01;
 const TIMER_SLOW_CLICK: usize = 0x5C02;
+/// Main window timer: load the shell's context menu handlers in the background.
+const TIMER_PREWARM_MENU: usize = 0x5C03;
+/// After the first screen is up and the first listings had time to finish.
+const PREWARM_MENU_DELAY_MS: u32 = 600;
 /// Holding the right button this long opens the context menu instead of marking.
 const LONG_PRESS_MS: u32 = 500;
 /// WM_DEVICECHANGE events that add or remove a volume.
@@ -593,6 +597,7 @@ pub fn run() -> Result<()> {
             let _ = ShowWindow(hwnd, show);
             let _ = UpdateWindow(hwnd);
             let _ = SetFocus(Some(first));
+            SetTimer(Some(hwnd), TIMER_PREWARM_MENU, PREWARM_MENU_DELAY_MS, None);
         }
     }
 
@@ -1207,6 +1212,14 @@ impl MainWindow {
                 if let Some((idx, _)) = self.hot_top.replace(None) {
                     self.invalidate_top(idx);
                 }
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == TIMER_PREWARM_MENU => {
+                // SAFETY: valid HWND; one-shot.
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_PREWARM_MENU);
+                }
+                self.prewarm_context_menu();
                 LRESULT(0)
             }
             WM_APP_INLINE_END => {
@@ -3430,6 +3443,46 @@ impl MainWindow {
         let mut focus = r.name[..r.leaf_start].to_vec();
         focus.extend_from_slice(&new_w);
         self.run_op(r.panel, op, Some(focus), false);
+    }
+
+    /// Builds (and discards) the Explorer context menu for a file and a folder of the
+    /// active panel on a background thread, so the shell extensions are already loaded
+    /// when the user opens the first menu (about half a second saved on that menu).
+    fn prewarm_context_menu(&self) {
+        let idx = self.active.get();
+        let Some(st) = self.panels[idx].try_st() else {
+            return;
+        };
+        let Some(base) = st.model.path().cloned() else {
+            return;
+        };
+        let (mut file, mut dir) = (None, None);
+        for r in 0..st.model.row_count() {
+            if let Some(Row::Entry(_, e)) = st.model.row(r) {
+                let slot = if e.is_dir() { &mut dir } else { &mut file };
+                if slot.is_none() {
+                    *slot = Some(base.join(&e.name).as_wide().to_vec());
+                }
+            }
+            if file.is_some() && dir.is_some() {
+                break;
+            }
+        }
+        drop(st);
+        let items: Vec<Vec<u16>> = [file, dir].into_iter().flatten().collect();
+        if items.is_empty() {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("sc-menu-prewarm".into())
+            .spawn(move || {
+                let Ok(_com) = ComApartment::init_sta() else {
+                    return;
+                };
+                for item in items {
+                    let _ = contextmenu::prewarm(std::slice::from_ref(&item));
+                }
+            });
     }
 
     // ----- TC-style mouse: right button marks, slow click renames ---------------------

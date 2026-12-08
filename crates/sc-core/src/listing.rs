@@ -140,8 +140,155 @@ fn run_listing(req: ListRequest, tx: &Sender<ListEvent>, wake: &dyn Fn()) {
 
 /// Calls `f` for every entry except "." and "..". `f` returns false to stop early.
 /// Returns an HRESULT on failure.
+///
+/// Uses GetFileInformationByHandleEx(FileIdExtdDirectoryInfo) with a 64 KB buffer, the
+/// documented wrapper of NtQueryDirectoryFile: 8-10% faster than FindFirstFileExW for
+/// tree walks and ~6% for a 100,000-file folder (examples/enum_exp.rs, 2026-12-08;
+/// 256 KB buffers were slower). File systems or redirectors that do not support that
+/// class (and every open failure, so callers keep FindFirstFile's error codes) fall back
+/// to [`enumerate_find`].
 #[cfg(windows)]
 pub fn enumerate(path: &WPath, f: &mut dyn FnMut(Entry) -> bool) -> Result<(), i32> {
+    match enumerate_by_handle(path, f) {
+        Some(result) => result,
+        None => enumerate_find(path, f),
+    }
+}
+
+/// Bytes per GetFileInformationByHandleEx call (see `enumerate`).
+#[cfg(windows)]
+const DIR_BUFFER_BYTES: usize = 64 << 10;
+
+#[cfg(windows)]
+thread_local! {
+    /// One directory buffer per thread, reused across calls (a nested call, which no
+    /// caller makes today, just allocates its own).
+    static DIR_BUFFER: std::cell::Cell<Option<Box<[u64]>>> = const { std::cell::Cell::new(None) };
+}
+
+/// None: the directory could not be opened or the information class is not supported;
+/// the caller falls back to FindFirstFileExW.
+#[cfg(windows)]
+fn enumerate_by_handle(path: &WPath, f: &mut dyn FnMut(Entry) -> bool) -> Option<Result<(), i32>> {
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, GENERIC_ACCESS_RIGHTS,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_EXTD_DIR_INFO, FILE_LIST_DIRECTORY,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdExtdDirectoryInfo,
+        FileIdExtdDirectoryRestartInfo, GetFileInformationByHandleEx, OPEN_EXISTING,
+    };
+    use windows::core::PCWSTR;
+
+    let wide = path.to_wide_nul();
+    // SAFETY: wide is NUL-terminated and outlives the call; the handle is closed below.
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            GENERIC_ACCESS_RIGHTS(FILE_LIST_DIRECTORY.0).0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    }
+    .ok()?;
+    let mut buf = DIR_BUFFER
+        .take()
+        .unwrap_or_else(|| vec![0u64; DIR_BUFFER_BYTES / 8].into_boxed_slice());
+    let bytes = buf.len() * 8;
+    let header = std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileName);
+    let mut class = FileIdExtdDirectoryRestartInfo;
+    let mut result = Some(Ok(()));
+    'calls: loop {
+        // SAFETY: buf is `bytes` long and 8-byte aligned, as the records require.
+        let r = unsafe {
+            GetFileInformationByHandleEx(handle, class, buf.as_mut_ptr().cast(), bytes as u32)
+        };
+        if let Err(e) = r {
+            let code = e.code();
+            let first = class == FileIdExtdDirectoryRestartInfo;
+            result = if code == ERROR_NO_MORE_FILES.to_hresult() {
+                Some(Ok(()))
+            } else if first && code == ERROR_FILE_NOT_FOUND.to_hresult() {
+                // An empty drive root has no "." entry.
+                Some(Ok(()))
+            } else if first {
+                // Class not supported here (FAT, some redirectors): use FindFirstFile.
+                None
+            } else {
+                Some(Err(code.0))
+            };
+            break;
+        }
+        class = FileIdExtdDirectoryInfo;
+        let mut off = 0usize;
+        loop {
+            if off + header > bytes {
+                result = Some(Err(windows::Win32::Foundation::ERROR_INVALID_DATA
+                    .to_hresult()
+                    .0));
+                break 'calls;
+            }
+            // SAFETY: records start at 8-byte aligned offsets inside buf (checked above
+            // for the fixed part); the struct is plain data.
+            let info = unsafe {
+                &*(buf
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(off)
+                    .cast::<FILE_ID_EXTD_DIR_INFO>())
+            };
+            let name_len = info.FileNameLength as usize / 2;
+            if off + header + name_len * 2 > bytes {
+                result = Some(Err(windows::Win32::Foundation::ERROR_INVALID_DATA
+                    .to_hresult()
+                    .0));
+                break 'calls;
+            }
+            // SAFETY: the name lies inside buf (checked) and is u16-aligned (records are
+            // 8-byte aligned and FileName sits at an even offset).
+            let name = unsafe {
+                std::slice::from_raw_parts(
+                    buf.as_ptr().cast::<u8>().add(off + header).cast::<u16>(),
+                    name_len,
+                )
+            };
+            let is_dot = name == [b'.' as u16] || name == [b'.' as u16, b'.' as u16];
+            if !is_dot {
+                let attrs = info.FileAttributes;
+                let mut entry = Entry::new(
+                    name,
+                    info.EndOfFile as u64,
+                    info.LastWriteTime as u64,
+                    attrs,
+                );
+                if attrs & crate::entry::ATTR_REPARSE_POINT != 0 {
+                    entry.reparse_tag = info.ReparsePointTag;
+                }
+                if !f(entry) {
+                    break 'calls;
+                }
+            }
+            if info.NextEntryOffset == 0 {
+                break;
+            }
+            off += info.NextEntryOffset as usize;
+        }
+    }
+    DIR_BUFFER.set(Some(buf));
+    // SAFETY: handle came from CreateFileW and is closed exactly once.
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    result
+}
+
+/// FindFirstFileExW (FindExInfoBasic, LARGE_FETCH) listing: the fallback of
+/// [`enumerate`], public so examples/enum_exp.rs can compare the two.
+#[cfg(windows)]
+pub fn enumerate_find(path: &WPath, f: &mut dyn FnMut(Entry) -> bool) -> Result<(), i32> {
     use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES};
     use windows::Win32::Storage::FileSystem::{
         FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch,
@@ -230,6 +377,49 @@ mod tests {
 
     fn wpath(p: &std::path::Path) -> WPath {
         WPath::parse(&p.to_string_lossy()).unwrap()
+    }
+
+    /// The handle-based listing must report exactly what FindFirstFileExW reports.
+    #[test]
+    fn handle_listing_matches_find_first_file() {
+        let dir = temp_tree("same", 300);
+        std::fs::write(dir.join("big.bin"), vec![7u8; 123_457]).unwrap();
+        std::fs::create_dir(dir.join("empty")).unwrap();
+        // A junction, to compare reparse tags (mklink /J needs no admin rights).
+        let _ = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(dir.join("junction"))
+            .arg(dir.join("subdir"))
+            .output();
+        type Lister = fn(&WPath, &mut dyn FnMut(Entry) -> bool) -> Result<(), i32>;
+        let collect = |f: Lister, p: &std::path::Path| {
+            let mut v = Vec::new();
+            f(&wpath(p), &mut |e| {
+                v.push((e.name.to_vec(), e.size, e.mtime, e.attrs, e.reparse_tag));
+                true
+            })
+            .unwrap();
+            v.sort();
+            v
+        };
+        let new = collect(enumerate, &dir);
+        assert_eq!(new, collect(enumerate_find, &dir));
+        assert_eq!(
+            new.len(),
+            300 + 4 - usize::from(!dir.join("junction").exists())
+        );
+        assert!(collect(enumerate, &dir.join("empty")).is_empty());
+        // Stopping early works.
+        let mut n = 0;
+        enumerate(&wpath(&dir), &mut |_| {
+            n += 1;
+            n < 10
+        })
+        .unwrap();
+        assert_eq!(n, 10);
+        // Missing folder: an error, as before.
+        assert!(enumerate(&wpath(&dir.join("missing")), &mut |_| true).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

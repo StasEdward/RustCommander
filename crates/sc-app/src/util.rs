@@ -16,6 +16,32 @@ pub fn scale(value: i32, dpi: u32) -> i32 {
     ((value as i64 * dpi as i64 + 48) / 96) as i32
 }
 
+/// Asks Windows not to run this process in EcoQoS ("efficiency mode"). Windows 11 may
+/// otherwise slow down the threads of a window that is not in the foreground, for
+/// example a long search left running in a minimized window. Older systems ignore it.
+pub fn opt_out_of_power_throttling() {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+        ProcessPowerThrottling, SetProcessInformation,
+    };
+    // Control the execution-speed policy and turn it off (state bit clear).
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: the pseudo handle needs no closing; state is a valid struct of that size.
+    unsafe {
+        let _ = SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            &state as *const _ as *const _,
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
+}
+
 /// The application icon (resource 1 in app.rc) at the system's large and small icon sizes,
 /// for a window class's hIcon / hIconSm. The icons live for the whole process.
 pub fn app_icons(hinstance: HINSTANCE) -> (HICON, HICON) {

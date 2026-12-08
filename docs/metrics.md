@@ -75,3 +75,21 @@ Caveats: warm cache; names were created already in sorted order, so sorting is n
 - Bug found by the smoke test and fixed: DrawTextW with an empty string (empty info bar before the first space reading) crashed in user32 (0xC0000005) in the release build. Empty strings are no longer drawn.
 - Handled keys now drop only their own character (Num+ -> '+'), matched by value; the earlier "drop the next queued WM_CHAR" could eat a different typed character.
 - smoke_all.ps1 runs all UI smoke tests (bar, menu, drives, shells, m5): all pass.
+
+## Ideas from atlas-filemanager, measured (2026-12-08)
+Dev PC: 32 logical CPUs, all drives SSD (2× NVMe, 1× SATA), warm cache, release builds.
+
+- **Listing via GetFileInformationByHandleEx(FileIdExtdDirectoryInfo), 64 KB buffer** instead of FindFirstFileExW (FindExInfoBasic + LARGE_FETCH); FindFirstFileExW stays as the fallback (`examples/enum_exp.rs`, medians):
+
+| | FindFirstFileExW | new `enumerate` |
+|---|---|---|
+| 100,000-file folder, full | 22.4 ms | 20.4 ms |
+| Single-threaded walk of C:\Windows (54k dirs, 189k files) | 1,860 ms | 1,681 ms |
+| Search `*.dll` over C:\ (556k dirs, 2.41M files), 8 threads | 6.5 s | 5.9 s |
+
+  256 KB buffers were slower (2,009 ms for the walk). Same hit count before and after (237,235).
+- **First listing batch 256 instead of 1,000:** no change (first batch ~8 ms either way; the first directory call dominates). Not adopted.
+- **Context menu prewarm** (built and discarded on a background STA 600 ms after start): first long-press menu in a fresh process visible 968 → 635 ms after the press (median of 5; 500 ms of it is the long-press wait, so the shell's part went ~470 → ~135 ms). Cost: working set 25 → 55 MB once the shell extensions are loaded (they would load on the first menu anyway), idle CPU still 0 ms. Start-up to visible window unchanged (80-100 ms).
+- **EcoQoS opt-out** (`SetProcessInformation(ProcessPowerThrottling)`): read back from outside as control=1 state=0. No measurable effect on this desktop; it matters for background windows on battery / efficiency power modes.
+- **Seek-penalty detection** (`IOCTL_STORAGE_QUERY_PROPERTY`, no admin): reports false for all three SSDs here, None for network paths. On an HDD name search and folder sizes use 2 threads and content search 1. Not measured (no HDD on this PC).
+- Release exe: 912,384 bytes.
