@@ -951,6 +951,7 @@ impl<'a> Job<'a> {
             index,
             &|l| first.get(l).copied(),
             &|| !self.ctl().wait_if_paused() || self.ctl().is_cancelled(),
+            None,
             &mut |i, r| {
                 if !self.ctl().wait_if_paused() {
                     return Ok(false);
@@ -1096,6 +1097,7 @@ impl<'a> Job<'a> {
                     self.ctl(),
                     &lane.counters,
                     &self.zips,
+                    None,
                 )
             }
         }

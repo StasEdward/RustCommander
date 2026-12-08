@@ -4,8 +4,6 @@
 //! volume set is found from it here (`rars` parses volume names but does not look for
 //! files on disk).
 
-#[cfg(test)]
-use super::E_WRONG_PASSWORD_OR_DAMAGED;
 use super::index::{Locator, RawEntry, RawKind};
 use super::{
     E_DAMAGED, E_MEMORY_LIMIT, E_PASSWORD_REQUIRED, E_UNSUPPORTED, E_VOLUME_MISSING,
@@ -32,6 +30,12 @@ pub(crate) struct RarSet {
     pub archives: Vec<rars::Archive>,
     /// The first volume that should follow but is not there.
     pub missing: Option<WPath>,
+    /// Stored names of the members in index order (`Locator::Rar`), for matching the
+    /// entries a volume pass hands out.
+    pub names: Vec<Vec<u8>>,
+    /// A wrong password is told apart from damage: RAR5 with password check values, or
+    /// encrypted names (the headers fail to decrypt).
+    pub password_check: bool,
 }
 
 /// What the listing learned besides the entries.
@@ -53,6 +57,15 @@ pub(crate) fn read_options(password: Option<&Password>) -> rars::ArchiveReadOpti
         .with_max_rar50_dictionary_bytes(MAX_DICTIONARY);
     o.password = password.map(Password::bytes);
     o
+}
+
+/// `map_err` for extraction: where the format cannot tell a wrong password from damage
+/// (`conclusive` false), a bad password reads "wrong password or damaged".
+pub(crate) fn map_err_for(e: &rars::Error, conclusive: bool) -> i32 {
+    match map_err(e) {
+        E_WRONG_PASSWORD if !conclusive => super::E_WRONG_PASSWORD_OR_DAMAGED,
+        hr => hr,
+    }
 }
 
 /// A `rars` error as one of our HRESULTs.
@@ -172,6 +185,8 @@ pub(crate) fn open_set(
             volumes,
             archives,
             missing,
+            names: Vec::new(),
+            password_check: false,
         })
     })
 }
@@ -214,6 +229,16 @@ pub(crate) fn read_rar(
             encrypted: false,
         });
     }
+    set.names = members.iter().map(|m| m.meta.name.clone()).collect();
+    let headers_encrypted = set.archives[0].has_encrypted_headers();
+    let rar5_checks = set.archives.iter().all(|a| {
+        a.as_rar50().is_some_and(|a| {
+            a.files()
+                .filter_map(|f| f.encryption.as_ref())
+                .all(|e| e.check_value.is_some())
+        })
+    });
+    set.password_check = headers_encrypted || rar5_checks;
     let max_dictionary = set
         .archives
         .iter()
@@ -224,7 +249,7 @@ pub(crate) fn read_rar(
         .max()
         .unwrap_or(0);
     let info = RarInfo {
-        headers_encrypted: set.archives[0].has_encrypted_headers(),
+        headers_encrypted,
         solid: set.archives.iter().any(rars::Archive::is_solid),
         volumes: set.volumes.clone(),
         missing_volume: set.missing.clone(),
@@ -317,6 +342,7 @@ pub(crate) fn decode_oem(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::archive::E_WRONG_PASSWORD_OR_DAMAGED;
     use crate::archive::tests::rar_fixture;
     use std::sync::atomic::AtomicBool;
 

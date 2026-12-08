@@ -5,6 +5,7 @@ pub mod cache;
 pub mod extract;
 pub mod index;
 pub mod names;
+mod rar_extract;
 mod rar_reader;
 mod sevenz_reader;
 mod tar_reader;

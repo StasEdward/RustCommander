@@ -61,10 +61,34 @@ pub fn extract_entry(
         ctl,
         counters,
         &ZipPool::default(),
+        None,
     )
 }
 
-/// `extract_entry` reusing parsed zips from `zips` (one pool per archive).
+/// An archive HRESULT carried through `std::io::Error` by readers that feed `write_entry`
+/// (a RAR member's wrong password, a missing volume...), so it is reported as itself and
+/// not as plain damage.
+#[derive(Debug)]
+pub(crate) struct ArchiveHr(pub i32);
+
+impl std::fmt::Display for ArchiveHr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "archive error {:#x}", self.0)
+    }
+}
+
+impl std::error::Error for ArchiveHr {}
+
+/// The archive HRESULT an I/O error from an archive reader stands for, if it carries one.
+fn carried_hr(e: &std::io::Error) -> Option<i32> {
+    e.get_ref()
+        .and_then(|inner| inner.downcast_ref::<ArchiveHr>())
+        .map(|h| h.0)
+}
+
+/// `extract_entry` reusing parsed zips from `zips` (one pool per archive), with the
+/// archive's password if it has one (RAR only).
+#[allow(clippy::too_many_arguments)]
 pub fn extract_entry_with(
     archive: &WPath,
     index: &ArchiveIndex,
@@ -73,9 +97,10 @@ pub fn extract_entry_with(
     ctl: &Control,
     counters: &Counters,
     zips: &ZipPool,
+    password: Option<&super::Password>,
 ) -> Result<(), i32> {
     let entry = index.get(inner).ok_or(E_NOT_FOUND)?;
-    check_extractable(entry)?;
+    check_extractable(entry, index.format)?;
     check_unchanged(index)?;
     match entry.locator {
         Locator::Zip(i) => {
@@ -117,6 +142,7 @@ pub fn extract_entry_with(
                 index,
                 &|l| (*l == entry.locator).then_some(0),
                 &|| ctl.is_cancelled(),
+                None,
                 &mut |_, r| {
                     result = write_entry(r, entry, archive, dst, ctl, counters);
                     Ok(false)
@@ -127,8 +153,9 @@ pub fn extract_entry_with(
             }
             result
         }
-        // RAR extraction comes with its own module (rar_extract).
-        Locator::Rar(_) => Err(super::E_UNSUPPORTED),
+        Locator::Rar(i) => super::rar_extract::extract_member(
+            index, i, entry, archive, dst, ctl, counters, password,
+        ),
         Locator::NeedsVolume => Err(super::E_VOLUME_MISSING),
         Locator::Missing | Locator::Folder => Err(E_DAMAGED),
     }
@@ -147,12 +174,13 @@ fn check_unchanged(index: &ArchiveIndex) -> Result<(), i32> {
 /// HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND): no such entry in the archive.
 const E_NOT_FOUND: i32 = 0x8007_0002_u32 as i32;
 
-/// Refuses entries that are never written: folders, links, encrypted data.
-fn check_extractable(entry: &IndexEntry) -> Result<(), i32> {
+/// Refuses entries that are never written: folders, links, encrypted data (except RAR,
+/// where the password decides).
+fn check_extractable(entry: &IndexEntry, format: Format) -> Result<(), i32> {
     if matches!(entry.link, Some(LinkKind::Symlink(_))) {
         return Err(E_LINK_NOT_COPIED);
     }
-    if entry.encrypted {
+    if entry.encrypted && format != Format::Rar {
         return Err(E_ENCRYPTED);
     }
     if entry.entry.is_dir() || entry.locator == Locator::Missing {
@@ -318,7 +346,7 @@ fn stream(
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err(E_DAMAGED),
+            Err(e) => return Err(carried_hr(&e).unwrap_or(E_DAMAGED)),
         };
         // More data than declared: a damaged or hostile archive (bomb).
         if written + n as u64 > size {
@@ -400,10 +428,22 @@ pub fn for_each_in_order(
     index: &ArchiveIndex,
     wanted: &dyn Fn(&Locator) -> Option<usize>,
     stop: &dyn Fn() -> bool,
+    password: Option<&super::Password>,
     f: &mut dyn FnMut(usize, &mut dyn Read) -> Result<bool, i32>,
 ) -> Result<(), i32> {
     check_unchanged(index)?;
     match index.format {
+        Format::Rar => {
+            let set = index.rar.as_ref().ok_or(E_DAMAGED)?;
+            super::rar_extract::rar_pass(
+                set,
+                index.solid,
+                &|k| wanted(&Locator::Rar(k)),
+                stop,
+                password,
+                f,
+            )
+        }
         Format::SevenZ => for_each_7z(archive, wanted, stop, f),
         Format::Zip => {
             let file = open_read(archive).map_err(|e| io_hr(&e))?;
@@ -754,6 +794,7 @@ mod tests {
             &ix,
             &|l| pick.iter().position(|p| p == l),
             &|| false,
+            None,
             &mut |item, r| {
                 let mut s = String::new();
                 r.read_to_string(&mut s).unwrap();
@@ -811,6 +852,7 @@ mod tests {
             &ix,
             &|l| (*l == want).then_some(0),
             &|| false,
+            None,
             &mut |_, _| {
                 got += 1;
                 Ok(true)
@@ -836,6 +878,7 @@ mod tests {
             &ix,
             &|l| (*l == want).then_some(0),
             &|| false,
+            None,
             &mut |_, r| {
                 let mut v = Vec::new();
                 r.read_to_end(&mut v).unwrap();
@@ -866,6 +909,7 @@ mod tests {
             &ix,
             &|l| want.iter().position(|p| p == l),
             &|| cancelled.get(),
+            None,
             &mut |i, _| {
                 got.push(i);
                 cancelled.set(true); // the user presses Cancel during the first file
@@ -934,9 +978,14 @@ mod tests {
         );
         assert_eq!(r, Err(crate::archive::E_CHANGED));
         assert!(!dst.exists());
-        let r = for_each_in_order(&wpath(&gp), &gix, &|_| Some(0), &|| false, &mut |_, _| {
-            panic!("must not read a replaced archive")
-        });
+        let r = for_each_in_order(
+            &wpath(&gp),
+            &gix,
+            &|_| Some(0),
+            &|| false,
+            None,
+            &mut |_, _| panic!("must not read a replaced archive"),
+        );
         assert_eq!(r, Err(crate::archive::E_CHANGED));
     }
 
@@ -996,6 +1045,7 @@ mod tests {
                 &Control::default(),
                 &Counters::default(),
                 &pool,
+                None,
             )
             .unwrap();
         }
@@ -1018,6 +1068,7 @@ mod tests {
             &ix,
             &|l| want.iter().position(|p| p == l),
             &|| false,
+            None,
             &mut |i, r| {
                 let mut v = Vec::new();
                 r.read_to_end(&mut v).unwrap();

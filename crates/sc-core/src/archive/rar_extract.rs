@@ -1,0 +1,606 @@
+//! Extracting RAR members: plain members of a non-solid archive are read directly; solid
+//! archives and volume sets need an ordered pass, which `rars` drives by pushing bytes into
+//! writers, while our engine pulls from a `Read`. The bridge runs the pass on its own
+//! thread and hands the bytes over a bounded channel.
+
+use super::extract::{ArchiveHr, write_entry};
+use super::index::{ArchiveIndex, IndexEntry};
+use super::rar_reader::{RarSet, map_err_for, read_options};
+use super::{E_DAMAGED, Password};
+use crate::copy::file::{Control, Counters, E_ABORTED};
+use crate::path::WPath;
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::time::Duration;
+
+/// Bytes per message from the pass thread, and how many messages may wait.
+const CHUNK: usize = 256 << 10;
+const QUEUE: usize = 4;
+
+/// Extracts member `i` of a RAR archive to `dst` (see `extract::extract_entry_with`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extract_member(
+    index: &ArchiveIndex,
+    i: usize,
+    entry: &IndexEntry,
+    archive: &WPath,
+    dst: &WPath,
+    ctl: &Control,
+    counters: &Counters,
+    password: Option<&Password>,
+) -> Result<(), i32> {
+    let set = index.rar.as_ref().ok_or(E_DAMAGED)?;
+    if !index.solid && set.archives.len() == 1 {
+        if entry.entry.size == 0 {
+            return write_entry(&mut std::io::empty(), entry, archive, dst, ctl, counters);
+        }
+        let reader = set.archives[0]
+            .open_member(i, read_options(password))
+            .map_err(|e| map_err_for(&e, set.password_check))?;
+        let mut r = MemberRead {
+            inner: reader,
+            conclusive: set.password_check,
+        };
+        // Dropping the reader stops its decoder thread.
+        return write_entry(&mut r, entry, archive, dst, ctl, counters);
+    }
+    let mut result = Err(E_DAMAGED);
+    rar_pass(
+        set,
+        index.solid,
+        &|k| (k == i).then_some(0),
+        &|| ctl.is_cancelled(),
+        password,
+        &mut |_, r| {
+            result = write_entry(r, entry, archive, dst, ctl, counters);
+            Ok(false)
+        },
+    )?;
+    if ctl.is_cancelled() {
+        return Err(E_ABORTED);
+    }
+    result
+}
+
+/// A member read straight from a non-solid archive, with `rars` errors turned into ours.
+struct MemberRead {
+    inner: rars::MemberReader,
+    conclusive: bool,
+}
+
+impl Read for MemberRead {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf).map_err(|e| {
+            let hr = e
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<rars::Error>())
+                .map_or(E_DAMAGED, |re| map_err_for(re, self.conclusive));
+            std::io::Error::other(ArchiveHr(hr))
+        })
+    }
+}
+
+/// What the pass thread sends: a wanted member begins, its bytes, its end (verified, or
+/// failed with an HRESULT).
+enum Msg {
+    Start(usize),
+    Data(Vec<u8>),
+    End(Result<(), i32>),
+}
+
+/// The writer `rars` decodes a wanted member into: bytes go over the channel; `flush`
+/// (called only once the member is verified) ends it.
+struct ChannelWriter {
+    tx: SyncSender<Msg>,
+    buf: Vec<u8>,
+    open: Rc<Cell<bool>>,
+}
+
+impl ChannelWriter {
+    fn send(&self, msg: Msg) -> std::io::Result<()> {
+        self.tx
+            .send(msg)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+    }
+}
+
+impl Write for ChannelWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        if self.buf.len() >= CHUNK {
+            let full = std::mem::replace(&mut self.buf, Vec::with_capacity(CHUNK));
+            self.send(Msg::Data(full))?;
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.buf.is_empty() {
+            let rest = std::mem::take(&mut self.buf);
+            self.send(Msg::Data(rest))?;
+        }
+        self.open.set(false);
+        self.send(Msg::End(Ok(())))
+    }
+}
+
+/// The consumer side of one member: reads the bytes the pass sends until its end.
+struct PassRead<'a> {
+    rx: &'a Receiver<Msg>,
+    pending: Vec<u8>,
+    at: usize,
+    ended: bool,
+}
+
+impl PassRead<'_> {
+    /// Reads and drops what is left of the member (the consumer did not want it all).
+    fn finish(&mut self) {
+        let mut sink = [0u8; 8192];
+        while !self.ended {
+            if self.read(&mut sink).is_err() {
+                break;
+            }
+        }
+    }
+}
+
+impl Read for PassRead<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.at < self.pending.len() {
+                let n = buf.len().min(self.pending.len() - self.at);
+                buf[..n].copy_from_slice(&self.pending[self.at..self.at + n]);
+                self.at += n;
+                return Ok(n);
+            }
+            if self.ended {
+                return Ok(0);
+            }
+            match self.rx.recv() {
+                Ok(Msg::Data(d)) => {
+                    self.pending = d;
+                    self.at = 0;
+                }
+                Ok(Msg::End(Ok(()))) => {
+                    self.ended = true;
+                    return Ok(0);
+                }
+                Ok(Msg::End(Err(hr))) => {
+                    self.ended = true;
+                    return Err(std::io::Error::other(ArchiveHr(hr)));
+                }
+                Ok(Msg::Start(_)) | Err(_) => {
+                    self.ended = true;
+                    return Err(std::io::Error::other(ArchiveHr(E_DAMAGED)));
+                }
+            }
+        }
+    }
+}
+
+/// One ordered pass over a RAR archive or volume set: `wanted` picks members by index
+/// (`Locator::Rar`) and gives each an item number for `f`; `f` gets the member's verified
+/// bytes as a `Read` and returns false to stop. The pass stops after the last wanted
+/// member, when `f` says so, or when `stop` turns true; nothing is left running.
+pub(crate) fn rar_pass(
+    set: &Arc<RarSet>,
+    solid: bool,
+    wanted: &dyn Fn(usize) -> Option<usize>,
+    stop: &dyn Fn() -> bool,
+    password: Option<&Password>,
+    f: &mut dyn FnMut(usize, &mut dyn Read) -> Result<bool, i32>,
+) -> Result<(), i32> {
+    let items: Vec<Option<usize>> = (0..set.names.len()).map(wanted).collect();
+    if items.iter().all(Option::is_none) {
+        return Ok(());
+    }
+    let token = rars::ReadCancellation::new();
+    let (tx, rx) = sync_channel::<Msg>(QUEUE);
+    let producer = {
+        let set = set.clone();
+        let token = token.clone();
+        let password = password.cloned();
+        std::thread::Builder::new()
+            .name("sc-rar-pass".into())
+            .spawn(move || produce(&set, &items, solid, password.as_ref(), &token, tx))
+            .map_err(|_| E_DAMAGED)?
+    };
+    let mut consumer_result = Ok(());
+    let mut stopped = false;
+    loop {
+        let msg = match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(m) => m,
+            Err(RecvTimeoutError::Timeout) => {
+                if stop() {
+                    stopped = true;
+                    break;
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        let Msg::Start(item) = msg else {
+            continue;
+        };
+        if stop() {
+            stopped = true;
+            break;
+        }
+        let mut r = PassRead {
+            rx: &rx,
+            pending: Vec::new(),
+            at: 0,
+            ended: false,
+        };
+        let go = f(item, &mut r);
+        match go {
+            Ok(true) => r.finish(),
+            Ok(false) => {
+                stopped = true;
+                break;
+            }
+            Err(hr) => {
+                consumer_result = Err(hr);
+                stopped = true;
+                break;
+            }
+        }
+    }
+    if stopped {
+        token.cancel();
+    }
+    // Unblocks a pass waiting to send, then waits for it: no thread or handle outlives us.
+    drop(rx);
+    let produced = producer.join().unwrap_or(Err(E_DAMAGED));
+    consumer_result?;
+    if stopped { Ok(()) } else { produced }
+}
+
+/// The pass thread: decodes in archive order, wanted members into channel writers,
+/// unwanted solid data into a sink, and stops after the last wanted member.
+fn produce(
+    set: &RarSet,
+    items: &[Option<usize>],
+    solid: bool,
+    password: Option<&Password>,
+    token: &rars::ReadCancellation,
+    tx: SyncSender<Msg>,
+) -> Result<(), i32> {
+    let last_wanted = items.iter().rposition(Option::is_some).unwrap_or(0);
+    let open = Rc::new(Cell::new(false));
+    let delivered_all = Cell::new(false);
+    let writer = |item: usize| -> rars::Result<Box<dyn Write>> {
+        tx.send(Msg::Start(item))
+            .map_err(|_| rars::Error::Cancelled)?;
+        open.set(true);
+        Ok(Box::new(ChannelWriter {
+            tx: tx.clone(),
+            buf: Vec::with_capacity(CHUNK),
+            open: open.clone(),
+        }))
+    };
+    let opts = read_options(password).with_cancellation(token);
+    let result = if set.archives.len() == 1 {
+        let mut k = 0usize;
+        set.archives[0]
+            .extract_with_control(opts, |m| {
+                let i = k;
+                k += 1;
+                if i > last_wanted {
+                    delivered_all.set(true);
+                    return Ok(rars::ExtractionDecision::Stop);
+                }
+                match items.get(i).copied().flatten() {
+                    Some(item) if m.meta.has_payload() => {
+                        Ok(rars::ExtractionDecision::Extract(writer(item)?))
+                    }
+                    Some(item) => {
+                        // Nothing stored (an empty file): it ends at once.
+                        tx.send(Msg::Start(item))
+                            .map_err(|_| rars::Error::Cancelled)?;
+                        tx.send(Msg::End(Ok(())))
+                            .map_err(|_| rars::Error::Cancelled)?;
+                        Ok(rars::ExtractionDecision::Skip)
+                    }
+                    None if solid && m.meta.has_payload() => {
+                        Ok(rars::ExtractionDecision::Extract(Box::new(std::io::sink())))
+                    }
+                    None => Ok(rars::ExtractionDecision::Skip),
+                }
+            })
+            .map(|_| ())
+    } else {
+        // Members of a set are matched by stored name and occurrence.
+        let mut by_name: HashMap<(&[u8], usize), usize> = HashMap::new();
+        let mut seen: HashMap<&[u8], usize> = HashMap::new();
+        for (i, n) in set.names.iter().enumerate() {
+            let c = seen.entry(n).or_insert(0);
+            by_name.insert((n, *c), i);
+            *c += 1;
+        }
+        let mut seen: HashMap<Vec<u8>, usize> = HashMap::new();
+        rars::extract_volumes_to_with_options(&set.archives, opts, |meta| {
+            let c = seen.entry(meta.name.clone()).or_insert(0);
+            let k = by_name.get(&(&meta.name[..], *c)).copied();
+            *c += 1;
+            match k {
+                Some(i) if i > last_wanted => {
+                    delivered_all.set(true);
+                    Err(rars::Error::Cancelled)
+                }
+                Some(i) => match items.get(i).copied().flatten() {
+                    Some(item) => writer(item),
+                    None => Ok(Box::new(std::io::sink())),
+                },
+                None => Ok(Box::new(std::io::sink())),
+            }
+        })
+    };
+    let conclusive = set.password_check;
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) if delivered_all.get() && e.kind() == rars::ErrorKind::Cancelled => Ok(()),
+        Err(e) => {
+            let hr = map_err_for(&e, conclusive);
+            if open.get() {
+                let _ = tx.send(Msg::End(Err(hr)));
+            }
+            Err(hr)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::index::tests::{TempDir, w, wpath};
+    use crate::archive::tests::rar_fixture;
+    use crate::archive::{
+        E_PASSWORD_REQUIRED, E_VOLUME_MISSING, E_WRONG_PASSWORD, E_WRONG_PASSWORD_OR_DAMAGED,
+        Password, build_index,
+    };
+    use crate::copy::file::{Control, Counters, E_ABORTED};
+    use std::sync::atomic::AtomicBool;
+
+    fn crc(data: &[u8]) -> u32 {
+        let mut c = flate2::Crc::new();
+        c.update(data);
+        c.sum()
+    }
+
+    fn index(p: &std::path::Path, pw: Option<&Password>) -> crate::archive::ArchiveIndex {
+        build_index(&wpath(p), pw, &AtomicBool::new(false)).unwrap()
+    }
+
+    fn extract(
+        archive: &std::path::Path,
+        inner: &str,
+        dst: &std::path::Path,
+        pw: Option<&str>,
+    ) -> Result<Vec<u8>, i32> {
+        let pw = pw.map(Password::new);
+        let ix = index(archive, None);
+        crate::archive::extract::extract_entry_with(
+            &wpath(archive),
+            &ix,
+            &w(inner),
+            &wpath(dst),
+            &Control::default(),
+            &Counters::default(),
+            &crate::archive::extract::ZipPool::default(),
+            pw.as_ref(),
+        )?;
+        Ok(std::fs::read(dst).unwrap())
+    }
+
+    fn copies(tag: &str, names: &[&str]) -> TempDir {
+        let t = TempDir::new(tag);
+        for n in names {
+            std::fs::copy(rar_fixture(n), t.file(n)).unwrap();
+        }
+        t
+    }
+
+    const MULTIVOL: [&str; 3] = [
+        "multivol.part1.rar",
+        "multivol.part2.rar",
+        "multivol.part3.rar",
+    ];
+    const ENC_MULTIVOL: [&str; 4] = [
+        "encrypted_members_multivol.part1.rar",
+        "encrypted_members_multivol.part2.rar",
+        "encrypted_members_multivol.part3.rar",
+        "encrypted_members_multivol.part4.rar",
+    ];
+    const SOLID_MULTIVOL: [&str; 6] = [
+        "solid_multivol.part01.rar",
+        "solid_multivol.part02.rar",
+        "solid_multivol.part03.rar",
+        "solid_multivol.part04.rar",
+        "solid_multivol.part05.rar",
+        "solid_multivol.part06.rar",
+    ];
+
+    #[test]
+    fn extracts_plain_rar_members() {
+        let t = TempDir::new("rx-plain");
+        let data = extract(
+            &rar_fixture("compressed_text_rar300.rar"),
+            "text.txt",
+            &t.file("text.txt"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(crc(&data), 0x6a0d_746d);
+        let ix = index(&rar_fixture("stored.rar"), None);
+        for e in ix.list(&[]).unwrap() {
+            let name = String::from_utf16_lossy(&e.entry.name);
+            let data = extract(&rar_fixture("stored.rar"), &name, &t.file(&name), None).unwrap();
+            assert_eq!(data.len() as u64, e.entry.size, "{name}");
+        }
+    }
+
+    #[test]
+    fn solid_pass_stops_after_last_wanted() {
+        let t = copies("rx-solid", &SOLID_MULTIVOL);
+        let p = t.file("solid_multivol.part01.rar");
+        let ix = index(&p, None);
+        let set = ix.rar.clone().unwrap();
+        let want = match ix.get(&w("tiny.txt")).unwrap().locator {
+            crate::archive::Locator::Rar(i) => i,
+            l => panic!("{l:?}"),
+        };
+        let mut got = Vec::new();
+        let started = std::time::Instant::now();
+        rar_pass(
+            &set,
+            true,
+            &|k| (k == want).then_some(7),
+            &|| false,
+            None,
+            &mut |item, r| {
+                let mut v = Vec::new();
+                r.read_to_end(&mut v).unwrap();
+                got.push((item, v));
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(got, [(7, b"AAAAAAAA\n".to_vec())]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn split_member_streams_across_volumes() {
+        let t = copies("rx-split", &MULTIVOL);
+        let data = extract(
+            &t.file("multivol.part2.rar"),
+            "random_4k.bin",
+            &t.file("out.bin"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(data.len(), 4096);
+        // The whole solid set: the big file after the small one.
+        let s = copies("rx-split-solid", &SOLID_MULTIVOL);
+        let data = extract(
+            &s.file("solid_multivol.part03.rar"),
+            "bigtext_64k.bin",
+            &s.file("big.bin"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(crc(&data), 0xddc9_5682);
+    }
+
+    #[test]
+    fn encrypted_members_need_password() {
+        let t = copies("rx-enc", &ENC_MULTIVOL);
+        let p = t.file("encrypted_members_multivol.part1.rar");
+        assert_eq!(
+            extract(&p, "m2.bin", &t.file("a.bin"), None).err(),
+            Some(E_PASSWORD_REQUIRED)
+        );
+        assert!(!t.file("a.bin").exists());
+        assert_eq!(
+            extract(&p, "m2.bin", &t.file("b.bin"), Some("wrong")).err(),
+            Some(E_WRONG_PASSWORD)
+        );
+        assert!(!t.file("b.bin").exists());
+        let data = extract(&p, "m2.bin", &t.file("c.bin"), Some("password")).unwrap();
+        assert_eq!(crc(&data), 0x9ac9_e626);
+    }
+
+    #[test]
+    fn rar4_wrong_password_is_ambiguous() {
+        let t = TempDir::new("rx-rar4pw");
+        let p = rar_fixture("rar4_password.rar");
+        assert_eq!(
+            extract(&p, "file1.txt", &t.file("a.txt"), Some("wrong")).err(),
+            Some(E_WRONG_PASSWORD_OR_DAMAGED)
+        );
+        assert!(!t.file("a.txt").exists());
+        let data = extract(&p, "file1.txt", &t.file("b.txt"), Some("password")).unwrap();
+        assert_eq!(data, b"file1\n");
+    }
+
+    #[test]
+    fn missing_volume_member_reports_it() {
+        let t = copies("rx-missing", &SOLID_MULTIVOL[..2]);
+        assert_eq!(
+            extract(
+                &t.file("solid_multivol.part01.rar"),
+                "bigtext_64k.bin",
+                &t.file("big.bin"),
+                None
+            )
+            .err(),
+            Some(E_VOLUME_MISSING)
+        );
+    }
+
+    #[test]
+    fn cancel_mid_pass_cleans_up() {
+        let t = copies("rx-cancel", &SOLID_MULTIVOL);
+        let p = t.file("solid_multivol.part01.rar");
+        let ix = index(&p, None);
+        let ctl = Control::default();
+        let dst = t.file("big.bin");
+        let started = std::time::Instant::now();
+        let r = {
+            let counters = Counters::default();
+            let entry = ix.get(&w("bigtext_64k.bin")).unwrap();
+            let set = ix.rar.clone().unwrap();
+            let want = match entry.locator {
+                crate::archive::Locator::Rar(i) => i,
+                l => panic!("{l:?}"),
+            };
+            ctl.cancel();
+            let mut result = Ok(());
+            rar_pass(
+                &set,
+                true,
+                &|k| (k == want).then_some(0),
+                &|| ctl.is_cancelled(),
+                None,
+                &mut |_, r| {
+                    result = crate::archive::extract::write_entry(
+                        r,
+                        entry,
+                        &wpath(&p),
+                        &wpath(&dst),
+                        &ctl,
+                        &counters,
+                    );
+                    Ok(false)
+                },
+            )
+            .and(result)
+        };
+        assert!(matches!(r, Err(E_ABORTED) | Ok(())), "{r:?}");
+        assert!(!dst.exists());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        drop(ix);
+        for n in SOLID_MULTIVOL {
+            std::fs::remove_file(t.file(n)).expect("volumes are not held open");
+        }
+    }
+
+    #[test]
+    fn hard_link_and_copy_resolve() {
+        let t = TempDir::new("rx-links");
+        let p = rar_fixture("flat_links.rar");
+        for n in ["b\\hard.txt", "b\\copy.txt"] {
+            let dst = t.file(&n.replace('\\', "_"));
+            assert_eq!(extract(&p, n, &dst, None).unwrap(), b"target\n", "{n}");
+        }
+        assert_eq!(
+            extract(&p, "a\\sym.txt", &t.file("sym"), None).err(),
+            Some(crate::archive::extract::E_LINK_NOT_COPIED)
+        );
+    }
+}
