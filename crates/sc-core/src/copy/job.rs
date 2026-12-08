@@ -1052,10 +1052,9 @@ impl<'a> Job<'a> {
         lane.busy.store(false, Ordering::Relaxed);
     }
 
-    /// `stream`: the entry's data when an archive pass delivers it (used once; a retry
-    /// extracts the entry again by itself).
     /// Writes `f`'s data to `dst` (which must not exist): CopyFile2 for a file, extraction
-    /// for an archive entry (from `stream` when a pass delivers it).
+    /// for an archive entry. `stream` is the entry's data when an archive pass delivers it
+    /// (used once; a retry extracts the entry again by itself).
     fn transfer(
         &self,
         f: &PlanFile,

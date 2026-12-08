@@ -149,8 +149,6 @@ pub fn scan(sources: &[WPath], target: &Target, mask: &MaskSet, cancel: &AtomicB
     plan
 }
 
-/// Sets `has_files` up the tree and, unless everything is copied, drops folders with no
-/// planned file below them.
 /// The plan for extracting `items` (display paths `archive\inner`) from an archive: same
 /// shape and rules as [`scan`] (mask on files only, empty folders kept only with a
 /// match-all mask), built from the archive's index. Symbolic links inside the archive go
@@ -229,6 +227,8 @@ pub fn plan_from_archive(
     plan
 }
 
+/// Sets `has_files` up the tree and, unless everything is copied, drops folders with no
+/// planned file below them.
 fn finish(plan: &mut Plan, parents: &[Option<usize>], keep_empty: bool) {
     for f in &plan.files {
         let mut cur = f.dir_index;

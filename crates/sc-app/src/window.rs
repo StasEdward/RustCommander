@@ -5454,16 +5454,16 @@ fn footer_text(st: &TabState, theme: &Theme) -> (String, COLORREF) {
     }
 }
 
-/// PostMessageW from any thread with a window handle carried as isize.
-/// Lists a folder inside an archive on a worker thread: the archive's index (cached) gives
-/// the entries, sent as one batch like a directory listing. Stale results are dropped by
-/// the generation check, like any listing.
+/// The status text for a writing command refused inside an archive.
 fn read_only_text() -> String {
     sc_core::archive::error_text(sc_core::archive::E_READ_ONLY)
         .unwrap_or("Archives are read-only")
         .to_string()
 }
 
+/// Lists a folder inside an archive on a worker thread: the archive's index (cached) gives
+/// the entries, sent as one batch like a directory listing. Stale results are dropped by
+/// the generation check, like any listing; `cancel` stops an index build the tab left.
 fn spawn_archive_listing(
     req: ListRequest,
     loc: ArchiveLoc,
@@ -5516,6 +5516,7 @@ fn spawn_archive_listing(
     }
 }
 
+/// PostMessageW from any thread with a window handle carried as isize.
 fn post(hwnd_raw: isize, msg: u32, wparam: usize, lparam: isize) {
     // SAFETY: PostMessageW is thread-safe; a stale HWND after shutdown just fails.
     unsafe {
