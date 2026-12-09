@@ -170,7 +170,7 @@ pub fn launch(
             };
             let program = wide(&editor);
             let args = wide(&args);
-            let dir = dir.map(|d| d.to_wide_nul());
+            let dir = dir.map(|d| d.to_shell_display_nul());
             let mut info = SHELLEXECUTEINFOW {
                 cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
                 fMask: SEE_MASK_NOCLOSEPROCESS,

@@ -16,7 +16,8 @@ New-Item -ItemType File "$t\p\empty.txt" | Out-Null
 'log line' | Set-Content "$t\p\locked.log"
 [IO.File]::WriteAllText("$t\p\u16.txt", "utf16 text`r`nsecond", [Text.Encoding]::Unicode)
 $hadIni = Test-Path $ini
-if ($hadIni) { Copy-Item $ini "$ini.bak" -Force }
+if (Test-Path "$ini.bak") { throw "$ini.bak exists, left by an interrupted run: put it back as $ini or delete it, then run again" }
+if ($hadIni) { Copy-Item $ini "$ini.bak" }
 @"
 [Theme]
 Mode=system

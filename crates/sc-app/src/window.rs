@@ -3178,10 +3178,7 @@ impl MainWindow {
     /// Asks for the password of `archive` and keeps it; false on Cancel (and then the
     /// password, if any, is forgotten).
     fn ask_password(&self, archive: &WPath, wrong: bool) -> bool {
-        let name = archive.parent().map_or_else(
-            || archive.to_string(),
-            |(_, n)| String::from_utf16_lossy(&n),
-        );
+        let name = leaf_name(archive);
         match dialog::password(self.hwnd(), &self.dark, self.dialog_colors(), &name, wrong) {
             Some(password) => {
                 self.passwords.borrow_mut().set(archive.clone(), password);
@@ -3262,10 +3259,7 @@ impl MainWindow {
         let Some(loc) = pending.archive.clone() else {
             return false;
         };
-        let name = loc.archive.parent().map_or_else(
-            || loc.archive.to_string(),
-            |(_, n)| String::from_utf16_lossy(&n),
-        );
+        let name = leaf_name(&loc.archive);
         let wrong = hresult != E_PASSWORD_REQUIRED;
         match dialog::password(self.hwnd(), &self.dark, self.dialog_colors(), &name, wrong) {
             Some(password) => {
@@ -3403,10 +3397,7 @@ impl MainWindow {
                     continue;
                 }
                 Err(hr) => {
-                    let text = sc_core::archive::error_text(hr).map_or_else(
-                        || windows::core::Error::from_hresult(HRESULT(hr)).message(),
-                        str::to_string,
-                    );
+                    let text = hresult_text(hr);
                     self.set_error(idx, format!("Cannot open {shown}: {}", text.trim_end()));
                     continue;
                 }
@@ -3537,10 +3528,7 @@ impl MainWindow {
             }
             ListEvent::Failed { hresult, .. } if self.ask_listing_password(idx, hresult) => {}
             ListEvent::Failed { hresult, .. } => {
-                let message = sc_core::archive::error_text(hresult).map_or_else(
-                    || windows::core::Error::from_hresult(HRESULT(hresult)).message(),
-                    str::to_string,
-                );
+                let message = hresult_text(hresult);
                 let next = {
                     let mut st = panel.st_mut();
                     st.loading = false;
@@ -6081,10 +6069,7 @@ impl MainWindow {
             let Some((_, names)) = self.selection(idx) else {
                 return;
             };
-            let archive_name = loc.archive.parent().map_or_else(
-                || loc.archive.to_string(),
-                |(_, n)| String::from_utf16_lossy(&n),
-            );
+            let archive_name = leaf_name(&loc.archive);
             let text = wide(&format!(
                 "Delete {} from {archive_name}? It cannot be restored.",
                 Self::describe(&names)
@@ -6812,7 +6797,7 @@ impl MainWindow {
         let Some(first) = names.first() else {
             return;
         };
-        let path = base.join(first).to_wide_nul();
+        let path = base.join(first).to_shell_display_nul();
         // SAFETY: valid owner and NUL-terminated path; the shell shows the sheet modeless.
         unsafe {
             let _ = SHObjectProperties(
@@ -7640,7 +7625,7 @@ fn run_program(program: String, args: String, dir: Option<WPath>) {
             };
             let program = wide(&full);
             let args = wide(&args);
-            let dir = dir.map(|d| d.to_wide_nul());
+            let dir = dir.map(|d| d.to_shell_display_nul());
             // SAFETY: NUL-terminated strings that outlive the call.
             unsafe {
                 ShellExecuteW(
@@ -7663,8 +7648,8 @@ fn shell_open(file: WPath, dir: WPath) {
         .spawn(move || {
             // Shell handlers expect an STA. If COM fails we still try: many handlers work.
             let _com = ComApartment::init_sta();
-            let file = file.to_wide_nul();
-            let dir = dir.to_wide_nul();
+            let file = file.to_shell_display_nul();
+            let dir = dir.to_shell_display_nul();
             // SAFETY: NUL-terminated strings that outlive the call.
             unsafe {
                 ShellExecuteW(
@@ -7706,7 +7691,7 @@ fn measure_text(hwnd: HWND, theme: &Theme, text: &str) -> i32 {
 fn shell_execute(file: &str, params: &str, dir: &WPath, show_errors: bool) -> Result<()> {
     let file = wide(file);
     let params = wide(params);
-    let dir = dir.to_wide_nul();
+    let dir = dir.to_shell_display_nul();
     let mut mask = SEE_MASK_NOASYNC;
     if !show_errors {
         mask |= SEE_MASK_FLAG_NO_UI;
@@ -7901,6 +7886,28 @@ fn wpath_is_dir(path: &WPath) -> bool {
     attrs != INVALID_FILE_ATTRIBUTES && attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0
 }
 
+/// The last component of `path` (an archive's file name, say), or the whole path for a
+/// root.
+fn leaf_name(path: &WPath) -> String {
+    path.parent().map_or_else(
+        || path.to_string(),
+        |(_, name)| String::from_utf16_lossy(&name),
+    )
+}
+
+/// The words for an HRESULT: the archive code's own text, else Windows' message.
+fn hresult_text(hr: i32) -> String {
+    sc_core::archive::error_text(hr).map_or_else(
+        || {
+            windows::core::Error::from_hresult(HRESULT(hr))
+                .message()
+                .trim_end()
+                .to_string()
+        },
+        str::to_string,
+    )
+}
+
 /// Whether opening a file named `name` runs code (a program, a script, a shortcut or an
 /// installer) rather than showing a document.
 fn runs_code(name: &str) -> bool {
@@ -8090,6 +8097,21 @@ mod tests {
         // A plain navigation puts the cursor where it was asked to and marks nothing.
         let (focus, marks) = restore_after(Some(w("x")), false, true, Some(w("B")), set(&["A"]));
         assert_eq!((focus, marks), (Some(w("x")), None));
+    }
+
+    #[test]
+    fn shared_texts_for_names_and_errors() {
+        let p = |s: &str| WPath::parse(s).unwrap();
+        assert_eq!(leaf_name(&p(r"C:\x\a.zip")), "a.zip");
+        assert_eq!(leaf_name(&p(r"C:\")), r"C:\", "a root names itself");
+        // Archive errors have their own words; others come from Windows, without the
+        // line break it ends them with.
+        assert_eq!(
+            hresult_text(sc_core::archive::E_READ_ONLY),
+            sc_core::archive::error_text(sc_core::archive::E_READ_ONLY).unwrap()
+        );
+        let access = hresult_text(0x8007_0005_u32 as i32);
+        assert!(!access.is_empty() && !access.ends_with('\n'), "{access:?}");
     }
 
     #[test]

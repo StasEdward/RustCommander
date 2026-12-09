@@ -55,7 +55,8 @@ $bin = New-Object byte[] 256; for ($i = 0; $i -lt 256; $i++) { $bin[$i] = [byte]
 $bin[100] = 0xEE
 [IO.File]::WriteAllBytes("$t\B\bin.dat", $bin)
 $hadIni = Test-Path $ini
-if ($hadIni) { Copy-Item $ini "$ini.bak" -Force }
+if (Test-Path "$ini.bak") { throw "$ini.bak exists, left by an interrupted run: put it back as $ini or delete it, then run again" }
+if ($hadIni) { Copy-Item $ini "$ini.bak" }
 [IO.File]::WriteAllText($ini, "[Theme]`r`nMode=dark`r`n`r`n[LeftTabs]`r`nCount=1`r`nActive=0`r`nTab0=$t\A`r`n`r`n[RightTabs]`r`nCount=1`r`nActive=0`r`nTab0=$t\B`r`n")
 
 $script:fails = 0

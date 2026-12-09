@@ -51,7 +51,8 @@ $rnd = New-Object Random 11; $buf = New-Object byte[] (4MB); $rnd.NextBytes($buf
 for ($i = 0; $i -lt 50; $i++) { [IO.File]::WriteAllBytes("$t\src\a\f$i.bin", $buf) }
 $fs = [IO.File]::Create("$t\src\b\big.bin"); for ($i = 0; $i -lt 75; $i++) { $fs.Write($buf, 0, $buf.Length) }; $fs.Close()
 $hadIni = Test-Path $ini
-if ($hadIni) { Copy-Item $ini "$ini.bak" -Force }
+if (Test-Path "$ini.bak") { throw "$ini.bak exists, left by an interrupted run: put it back as $ini or delete it, then run again" }
+if ($hadIni) { Copy-Item $ini "$ini.bak" }
 function WriteIni($right) {
   [IO.File]::WriteAllText($ini, "[Theme]`r`nMode=dark`r`nUndocumentedDarkMode=1`r`n`r`n[LeftTabs]`r`nCount=1`r`nActive=0`r`nTab0=$t\src`r`n`r`n[RightTabs]`r`nCount=1`r`nActive=0`r`nTab0=$right`r`n`r`n[Window]`r`nLeft=100`r`nTop=100`r`nRight=1200`r`nBottom=800`r`nMaximized=0`r`n")
 }

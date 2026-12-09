@@ -3878,8 +3878,21 @@ mod tests {
         t.file("src\\big\\sub\\deep.txt", b"deep");
         t.dir("dst");
         let id = file_id(&t.w("src\\big\\sub\\deep.txt")).unwrap();
+        // A rename keeps every file's id; a copy would give each a new one. Checked on
+        // ids, not on time: an antivirus scanning the new files can make even renames
+        // slow, and a timing check failed at random (P-1 of the code review).
+        let rel: Vec<String> = (0..999)
+            .map(|i| format!("big\\f{i:04}.txt"))
+            .chain(Some("big\\sub\\deep.txt".to_string()))
+            .collect();
+        let ids_in = |root: &str| -> Vec<Option<(u32, u32, u32)>> {
+            rel.iter()
+                .map(|r| file_id(&t.w(&format!("{root}\\{r}"))))
+                .collect()
+        };
+        let before = ids_in("src");
+        assert!(before.iter().all(Option::is_some));
 
-        let started = Instant::now();
         let (h, rx) = launch(move_spec(
             vec![t.w("src\\big")],
             t.w("dst"),
@@ -3887,11 +3900,10 @@ mod tests {
             "*.*",
         ));
         let out = drive(&h, &rx, no_questions);
-        let took = started.elapsed();
 
         assert_eq!(out.summary.state, JobState::Done);
         assert_eq!(out.summary.files_copied, 1000);
-        assert!(took < Duration::from_millis(200), "took {took:?}");
+        assert_eq!(ids_in("dst"), before, "every file renamed, none copied");
         assert!(!t.path("src\\big").exists());
         let names = all_names(&t.path("dst\\big"));
         assert_eq!(names.len(), 1001, "1000 files and one folder");

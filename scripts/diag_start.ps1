@@ -8,7 +8,8 @@ $t = Join-Path $env:TEMP 'sc-diag'
 New-Item -ItemType Directory "$t\p\sub1", "$t\q" -Force | Out-Null
 'a' | Set-Content "$t\p\a.txt"; 'b' | Set-Content "$t\p\sub1\b.txt"
 $hadIni = Test-Path $ini
-if ($hadIni) { Copy-Item $ini "$ini.bak" -Force }
+if (Test-Path "$ini.bak") { throw "$ini.bak exists, left by an interrupted run: put it back as $ini or delete it, then run again" }
+if ($hadIni) { Copy-Item $ini "$ini.bak" }
 @"
 [Theme]
 Mode=$Mode

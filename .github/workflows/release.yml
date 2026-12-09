@@ -11,6 +11,15 @@
 #   With no tags yet, the Cargo.toml version is used as is (first release = v0.1.0).
 #   The version is written into Cargo.toml and resources/app.rc only inside the CI checkout,
 #   so the exe's About box and file properties show the released version.
+#
+# Security:
+#   - Every job reads only; the release job alone may write (tags, releases) and only runs
+#     for a push to main, after the checks passed.
+#   - Third-party actions are pinned by commit SHA (the tag is in the comment): a moved tag
+#     cannot change what runs with the release token. Update them by SHA in a PR.
+#   - The Rust release comes from rust-toolchain.toml.
+#   - The exe is not code-signed (no certificate); the release carries a SHA-256 file and a
+#     build provenance attestation: `gh attestation verify <zip> --repo StasEdward/RustCommander`.
 
 name: Build and release
 
@@ -22,7 +31,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   # Releases run one at a time and are never cancelled (two merges must get two versions).
@@ -31,30 +40,72 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_VERSION: 1.100.1 # keep equal to rust-toolchain.toml
 
 jobs:
-  build:
+  check:
     runs-on: windows-latest
+    permissions:
+      contents: read
     defaults:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          fetch-depth: 0 # tags are needed to compute the next version
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: ${{ env.RUST_VERSION }}
           targets: x86_64-pc-windows-msvc
-          components: clippy
+          components: clippy, rustfmt
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Format
+        run: cargo fmt --all -- --check
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Tests
         run: cargo test --workspace --locked
+
+      - name: Build release (pull requests)
+        if: github.event_name == 'pull_request'
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Upload exe (pull requests)
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: RustCommander-pr${{ github.event.number }}
+          path: target/x86_64-pc-windows-msvc/release/RustCommander.exe
+
+  release:
+    needs: check
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    permissions:
+      contents: write # the tag and the GitHub Release
+      id-token: write # the build provenance attestation
+      attestations: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0 # tags are needed to compute the next version
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Compute version
         id: version
@@ -86,7 +137,6 @@ jobs:
           "tag=v$next" >> $env:GITHUB_OUTPUT
 
       - name: Stamp version into Cargo.toml and app.rc (CI checkout only)
-        if: github.event_name != 'pull_request'
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
@@ -120,16 +170,9 @@ jobs:
           if ($text -match '(?i)vcruntime140') { throw 'The exe imports VCRUNTIME140.dll (static CRT expected)' }
           "{0:N0} bytes, file version {1}" -f (Get-Item $exe).Length, (Get-Item $exe).VersionInfo.FileVersion
 
-      - name: Upload exe (pull requests)
-        if: github.event_name == 'pull_request'
-        uses: actions/upload-artifact@v6
-        with:
-          name: RustCommander-pr${{ github.event.number }}
-          path: target/x86_64-pc-windows-msvc/release/RustCommander.exe
-
       - name: Package
         id: package
-        if: github.event_name != 'pull_request' && steps.version.outputs.exists != 'true'
+        if: steps.version.outputs.exists != 'true'
         env:
           TAG: ${{ steps.version.outputs.tag }}
         run: |
@@ -142,14 +185,23 @@ jobs:
           "$hash  $name.zip" | Out-File -Encoding ascii "dist/$name.zip.sha256"
           "zip=dist/$name.zip" >> $env:GITHUB_OUTPUT
 
+      - name: Attest build provenance
+        if: steps.version.outputs.exists != 'true'
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: |
+            ${{ steps.package.outputs.zip }}
+            target/x86_64-pc-windows-msvc/release/RustCommander.exe
+
       - name: Create tag and GitHub Release
-        if: github.event_name != 'pull_request' && steps.version.outputs.exists != 'true'
+        if: steps.version.outputs.exists != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
           ZIP: ${{ steps.package.outputs.zip }}
         run: |
           gh release create $env:TAG $env:ZIP "$env:ZIP.sha256" `
+            --repo $env:GITHUB_REPOSITORY `
             --target $env:GITHUB_SHA `
             --title "Rust Commander $env:TAG" `
             --generate-notes

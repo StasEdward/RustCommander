@@ -8,7 +8,8 @@ $t = Join-Path $env:TEMP 'sc-diag'
 New-Item -ItemType Directory "$t\p\sub1", "$t\q" -Force | Out-Null
 'a' | Set-Content "$t\p\a.txt"; 'b' | Set-Content "$t\p\sub1\b.txt"
 $hadIni = Test-Path $ini
-if ($hadIni) { Copy-Item $ini "$ini.bak" -Force }
+if (Test-Path "$ini.bak") { throw "$ini.bak exists, left by an interrupted run: put it back as $ini or delete it, then run again" }
+if ($hadIni) { Copy-Item $ini "$ini.bak" }
 "[Theme]`r`nMode=dark`r`n`r`n[LeftTabs]`r`nCount=1`r`nActive=0`r`nTab0=$t\p\sub1`r`n`r`n[RightTabs]`r`nCount=1`r`nActive=0`r`nTab0=$t\q" | Set-Content $ini
 $log = Join-Path $env:TEMP 'sc-crash.txt'
 Remove-Item $log -ErrorAction SilentlyContinue

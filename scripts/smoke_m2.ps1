@@ -1,6 +1,6 @@
 # M2 smoke test: works only inside %TEMP%\sc-smoke-m2. Restores the user's INI afterwards.
 $ErrorActionPreference = 'Stop'
-$root = 'c:\Users\edwards\source\repos\StasEdward\StasevCommander'
+$root = Split-Path $PSScriptRoot -Parent
 $exe = "$root\target\release\RustCommander.exe"
 $ini = "$root\target\release\RustCommander.ini"
 $t = Join-Path $env:TEMP 'sc-smoke-m2'
@@ -8,7 +8,9 @@ Remove-Item $t -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory "$t\left", "$t\right" | Out-Null
 'hello' | Set-Content "$t\left\a.txt"
 'world' | Set-Content "$t\left\b.txt"
-Copy-Item $ini "$ini.bak"
+if (Test-Path "$ini.bak") { throw "$ini.bak exists, left by an interrupted run: put it back as $ini or delete it, then run again" }
+$hadIni = Test-Path $ini
+if ($hadIni) { Copy-Item $ini "$ini.bak" }
 @"
 [Theme]
 Mode=system
@@ -72,7 +74,7 @@ try {
 } finally {
   if (-not $p.HasExited) { [void]$p.CloseMainWindow(); Start-Sleep 2 }
   $p.Refresh(); "exited: $($p.HasExited) code $($p.ExitCode)"
-  Move-Item "$ini.bak" $ini -Force
+  if ($hadIni) { Move-Item "$ini.bak" $ini -Force } else { Remove-Item $ini -Force -ErrorAction SilentlyContinue }
   Remove-Item $t -Recurse -Force -ErrorAction SilentlyContinue
   "ini restored; temp folder removed"
 }

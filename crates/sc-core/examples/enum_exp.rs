@@ -126,7 +126,7 @@ fn gfi(
     };
     use windows::core::PCWSTR;
 
-    let wide = path.to_wide_nul();
+    let wide = path.to_shell_display_nul();
     // SAFETY: NUL-terminated path; handle closed below.
     let h = unsafe {
         CreateFileW(

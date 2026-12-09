@@ -38,7 +38,8 @@ New-Item -ItemType Directory "$t\p\aaa", "$t\p\bbb", "$t\p\ccc", "$t\d" | Out-Nu
 [IO.File]::WriteAllBytes("$t\p\ccc\f.bin", (New-Object byte[] 10000))
 [IO.File]::WriteAllText("$t\p\z.txt", 'z')
 $hadIni = Test-Path $ini
-if ($hadIni) { Copy-Item $ini "$ini.bak" -Force }
+if (Test-Path "$ini.bak") { throw "$ini.bak exists, left by an interrupted run: put it back as $ini or delete it, then run again" }
+if ($hadIni) { Copy-Item $ini "$ini.bak" }
 [IO.File]::WriteAllText($ini, "[Theme]`r`nMode=dark`r`n`r`n[LeftTabs]`r`nCount=1`r`nActive=0`r`nTab0=$t\p`r`n`r`n[RightTabs]`r`nCount=1`r`nActive=0`r`nTab0=$t\d`r`n")
 
 $script:fails = 0

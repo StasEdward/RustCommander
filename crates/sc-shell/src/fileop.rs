@@ -158,6 +158,20 @@ fn items(sources: &[Vec<u16>]) -> windows::core::Result<(Vec<IShellItem>, Vec<Ve
     }
 }
 
+/// The `IFileOperation` flags for `op`. Deleting is where they matter most: to the Recycle
+/// Bin we confirmed in our own UI already, and the shell warns if an item cannot be
+/// recycled (it would be gone for good); a permanent delete has no undo and always gets
+/// the shell's own confirmation.
+fn flags_for(op: &FileOp) -> u32 {
+    match op {
+        FileOp::Delete { recycle: true, .. } => {
+            FOF_ALLOWUNDO.0 | FOFX_RECYCLEONDELETE.0 | FOF_NOCONFIRMATION.0 | FOF_WANTNUKEWARNING.0
+        }
+        FileOp::Delete { recycle: false, .. } => 0,
+        _ => FOF_ALLOWUNDO.0 | FOF_NOCONFIRMMKDIR.0,
+    }
+}
+
 /// Returns whether any part was aborted by the user, and the sources left out because
 /// the shell could not find them.
 fn perform(op: &FileOp, owner: HWND) -> windows::core::Result<(bool, Vec<Vec<u16>>)> {
@@ -169,15 +183,7 @@ fn perform(op: &FileOp, owner: HWND) -> windows::core::Result<(bool, Vec<Vec<u16
     let mut left_out = Vec::new();
     // SAFETY: COM is initialized on this thread (STA); FileOperation is a system CLSID.
     let fo: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) }?;
-    let flags = match op {
-        FileOp::Delete { recycle: true, .. } => {
-            // We confirmed in our own UI already; warn if an item cannot be recycled.
-            FOF_ALLOWUNDO.0 | FOFX_RECYCLEONDELETE.0 | FOF_NOCONFIRMATION.0 | FOF_WANTNUKEWARNING.0
-        }
-        // No undo flag: permanent. The shell shows its own confirmation.
-        FileOp::Delete { recycle: false, .. } => 0,
-        _ => FOF_ALLOWUNDO.0 | FOF_NOCONFIRMMKDIR.0,
-    };
+    let flags = flags_for(op);
     // SAFETY: all calls below are plain COM method calls on a live interface; string
     // arguments are NUL-terminated buffers that outlive each call.
     unsafe {
@@ -345,6 +351,35 @@ mod tests {
         assert_eq!(r, OpOutcome::Partial(vec![gone]));
         assert!(base.join(r"dst\a.txt").exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn delete_flags_recycle_or_ask() {
+        let has = |op: FileOp, flag: u32| flags_for(&op) & flag != 0;
+        let delete = |recycle| FileOp::Delete {
+            sources: vec![w(r"C:\x\a.txt")],
+            recycle,
+        };
+        // To the Recycle Bin: undo kept, our own confirmation already given, and a warning
+        // if an item cannot be recycled (it would be deleted for good).
+        assert!(has(delete(true), FOF_ALLOWUNDO.0));
+        assert!(has(delete(true), FOFX_RECYCLEONDELETE.0));
+        assert!(has(delete(true), FOF_NOCONFIRMATION.0));
+        assert!(has(delete(true), FOF_WANTNUKEWARNING.0));
+        // For good: no undo, and never without the shell's own confirmation.
+        assert_eq!(flags_for(&delete(false)), 0);
+        // Copies and moves keep undo and do not ask before creating folders.
+        let copy = FileOp::Copy {
+            sources: vec![w(r"C:\x\a.txt")],
+            dest: w(r"D:\y"),
+            new_name: None,
+        };
+        assert!(has(copy, FOF_ALLOWUNDO.0));
+        let rename = FileOp::Rename {
+            source: w(r"C:\x\a.txt"),
+            new_name: w("b.txt"),
+        };
+        assert!(!has(rename, FOF_NOCONFIRMATION.0));
     }
 
     #[test]
