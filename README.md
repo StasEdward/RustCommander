@@ -27,6 +27,13 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
   Overwrite all older, Rename, with an "all" variant for each. Errors can be retried or
   skipped. It is faster than Explorer's copy on many small files (see
   [docs/metrics.md](docs/metrics.md)).
+- **Drag and drop** with the left mouse button, as in Total Commander. Drag files and folders
+  between the panels, onto a folder row (it is highlighted), or in from Explorer and other
+  programs. A drop opens the F5 dialog with the target filled in, or F6 with Shift held. A
+  right-button drop from Explorer asks Copy here / Move here first. Dragged out to Explorer,
+  the desktop or another program, the items are handled by that program. Items inside an
+  archive can be dragged into the other panel only. Holding a drag over a taskbar button
+  brings that window forward, as everywhere in Windows.
 - **Archives as folders.** Enter on a `.zip`, `.7z`, `.tar`, `.tar.gz`/`.tgz`,
   `.tar.bz2`/`.tbz2`/`.tbz` or `.tar.xz`/`.txz` opens it in the same tab like a folder;
   Ctrl+PgDn opens any file whose content is one of these formats. Inside, Enter runs a file,

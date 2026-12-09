@@ -12,6 +12,8 @@
 //! that can re-enter. Handlers that run re-entrantly (list view notifications) use
 //! `try_borrow` and fall back to harmless defaults instead of panicking.
 
+mod drag;
+
 use crate::archive_temp;
 use crate::cmdbar::{self, BUTTONS, BarAction};
 use crate::copy_dialog;
@@ -49,9 +51,9 @@ use sc_core::settings::{
 };
 use sc_core::sort::{self, SortKey, SortSpec, starts_with_ignore_case};
 use sc_core::watcher::{self, Watcher};
-use sc_shell::ComApartment;
 use sc_shell::contextmenu::{self, MenuHandler};
 use sc_shell::fileop::{self, FileOp, OpOutcome};
+use sc_shell::{ComApartment, OleApartment};
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -73,9 +75,9 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Controls::{
     CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_NOTIFYITEMDRAW, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES,
     ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX,
-    InitCommonControlsEx, LVIF_IMAGE, LVIF_TEXT, LVITEMW, LVN_COLUMNCLICK, LVN_GETDISPINFOW,
-    LVN_ODFINDITEMW, NM_CUSTOMDRAW, NM_DBLCLK, NM_SETFOCUS, NMCUSTOMDRAW, NMHDR, NMLISTVIEW,
-    NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVFINDITEMW, TCN_SELCHANGE, WM_MOUSELEAVE,
+    InitCommonControlsEx, LVIF_IMAGE, LVIF_TEXT, LVITEMW, LVN_BEGINDRAG, LVN_COLUMNCLICK,
+    LVN_GETDISPINFOW, LVN_ODFINDITEMW, NM_CUSTOMDRAW, NM_DBLCLK, NM_SETFOCUS, NMCUSTOMDRAW, NMHDR,
+    NMLISTVIEW, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVFINDITEMW, TCN_SELCHANGE, WM_MOUSELEAVE,
 };
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, AreDpiAwarenessContextsEqual,
@@ -662,6 +664,14 @@ struct MainWindow {
     next_compare: Cell<u64>,
     cmp_tx: Sender<CmpMsg>,
     cmp_rx: Receiver<CmpMsg>,
+    /// Items being dragged out of a panel, while the drag runs.
+    drag_source: RefCell<Option<drag::DragItems>>,
+    /// The folder row a drag hovers over: (panel, row), highlighted.
+    drop_hover: Cell<Option<(usize, usize)>>,
+    /// A drop waiting for its WM_APP_DROP.
+    pending_drop: RefCell<Option<drag::PendingDrop>>,
+    /// Set when a left-button press turned into a drag (no slow-click rename then).
+    drag_began: Cell<bool>,
 }
 
 /// The panel status while Ctrl+Shift+F2 compares.
@@ -692,6 +702,41 @@ enum CmpMsg {
         token: u64,
         result: Option<TreeDiff>,
     },
+}
+
+/// What F5/F6 or a drop copies or moves.
+struct CopyItems {
+    /// Panel refreshed after the job, and unmarked if it still shows `base`.
+    panel: usize,
+    /// Folder the items are in: relative targets are taken from it.
+    base: WPath,
+    /// Names as shown and counted: relative to `base` for listed items, the leaf names of
+    /// dropped files.
+    names: Vec<Vec<u16>>,
+    sources: Vec<WPath>,
+    /// The archive the listed items are in.
+    archive: Option<ArchiveLoc>,
+    /// Items of `panel`'s listing (false: files dropped from another program).
+    listed: bool,
+}
+
+impl CopyItems {
+    fn listed(
+        panel: usize,
+        base: WPath,
+        names: Vec<Vec<u16>>,
+        archive: Option<ArchiveLoc>,
+    ) -> Self {
+        let sources = names.iter().map(|n| base.join(n)).collect();
+        Self {
+            panel,
+            base,
+            names,
+            sources,
+            archive,
+            listed: true,
+        }
+    }
 }
 
 /// A copy/move job: its progress window and what is needed once it has finished.
@@ -729,7 +774,8 @@ struct InlineRename {
 }
 
 pub fn run() -> Result<()> {
-    let _com = ComApartment::init_sta()?;
+    // OLE, not only COM: drag and drop needs it (an STA all the same).
+    let _ole = OleApartment::init()?;
     // Temp folders left by runs that crashed (files opened from archives).
     let _ = std::thread::Builder::new()
         .name("sc-temp-cleanup".into())
@@ -829,6 +875,10 @@ pub fn run() -> Result<()> {
         next_compare: Cell::new(1),
         cmp_tx,
         cmp_rx,
+        drag_source: RefCell::new(None),
+        drop_hover: Cell::new(None),
+        pending_drop: RefCell::new(None),
+        drag_began: Cell::new(false),
     });
 
     // SAFETY: no preconditions; NULL module name means the exe itself.
@@ -1139,9 +1189,12 @@ unsafe extern "system" fn list_subclass(
             }
             WM_LBUTTONDOWN => {
                 let candidate = app.slow_click_candidate(id, point_from_lparam(lparam));
-                // Returns once the button is released or a drag started.
+                app.drag_began.set(false);
+                // Returns once the button is released or a drag (LVN_BEGINDRAG) has ended.
                 let r = DefSubclassProc(hwnd, msg, wparam, lparam);
-                if let Some(row) = candidate {
+                if let Some(row) = candidate
+                    && !app.drag_began.get()
+                {
                     app.arm_slow_click(id, row);
                 }
                 return r;
@@ -1187,6 +1240,8 @@ unsafe extern "system" fn list_subclass(
                     return r;
                 }
             }
+            // Before the window goes: the drop target points at the window state.
+            WM_DESTROY => sc_shell::dnd::revoke_drop_target(hwnd),
             WM_NCDESTROY => {
                 let _ = RemoveWindowSubclass(hwnd, Some(list_subclass), id);
             }
@@ -1559,6 +1614,10 @@ impl MainWindow {
                 self.on_extracted();
                 LRESULT(0)
             }
+            drag::WM_APP_DROP => {
+                self.on_drop();
+                LRESULT(0)
+            }
             WM_APP_COMPARE => {
                 let msgs: Vec<CmpMsg> = self.cmp_rx.try_iter().collect();
                 for m in msgs {
@@ -1662,6 +1721,7 @@ impl MainWindow {
                     SetWindowSubclass(list, Some(list_subclass), i, self as *const Self as usize);
             }
             panel.list.set(list);
+            self.register_drop_target(i);
 
             let strip = tabs::create(self.hwnd(), TAB_ID_BASE + i, hinstance)?;
             send_font(strip, self.theme.borrow().font);
@@ -4826,11 +4886,6 @@ impl MainWindow {
         if self.exiting.get() {
             return; // exit is waiting for the running jobs to stop
         }
-        let in_archive = self.panels[idx].st().archive.clone();
-        if is_move && in_archive.is_some() && self.zip_panel(idx).is_none() {
-            self.set_error(idx, only_zip_text());
-            return;
-        }
         let Some((base, names)) = self.selection(idx) else {
             return;
         };
@@ -4840,8 +4895,40 @@ impl MainWindow {
             .path()
             .map(|p| folder_text(&p.to_string()))
             .unwrap_or_default();
+        let archive = self.panels[idx].st().archive.clone();
+        self.copy_or_move_items(
+            CopyItems::listed(idx, base, names, archive),
+            is_move,
+            &other,
+        );
+    }
+
+    /// The F5/F6 dialog for `items` with `default_target` filled in, then the job: shared by
+    /// the keys and by drops into a panel.
+    fn copy_or_move_items(&self, items: CopyItems, is_move: bool, default_target: &str) {
+        if self.exiting.get() {
+            return; // exit is waiting for the running jobs to stop
+        }
+        let CopyItems {
+            panel: idx,
+            base,
+            names,
+            sources,
+            archive: in_archive,
+            listed,
+        } = items;
+        if is_move && in_archive.is_some() && self.zip_panel(idx).is_none() {
+            self.set_error(idx, only_zip_text());
+            return;
+        }
+        let other = default_target;
         let verb = if is_move { "Move" } else { "Copy" };
-        let (files, folders) = self.count_kinds(idx, &names);
+        let (files, folders) = if listed {
+            self.count_kinds(idx, &names)
+        } else {
+            let folders = sources.iter().filter(|p| wpath_is_dir(p)).count();
+            (sources.len() - folders, folders)
+        };
         let single = match names.as_slice() {
             [one] => Some(String::from_utf16_lossy(one)),
             _ => None,
@@ -4857,7 +4944,7 @@ impl MainWindow {
             &copy_dialog::CopyDialogInit {
                 title: verb,
                 prompt: &prompt,
-                target: &other,
+                target: other,
                 history: &history,
                 mask: copy_dialog::DEFAULT_MASK,
                 mode: OverwriteMode::default(),
@@ -4870,7 +4957,10 @@ impl MainWindow {
         }
         // F6 to the same name in another case renames in place (TC); for F5 the copy would
         // be the file itself, so resolve_target refuses it below.
-        if is_move && let Some(new_name) = copy_dialog::case_only_rename(&choice.target, &names) {
+        if is_move
+            && listed
+            && let Some(new_name) = copy_dialog::case_only_rename(&choice.target, &names)
+        {
             let op = FileOp::Rename {
                 source: base.join(&names[0]).as_wide().to_vec(),
                 new_name: new_name.clone(),
@@ -4878,7 +4968,6 @@ impl MainWindow {
             self.run_op(idx, op, Some(new_name), false);
             return;
         }
-        let sources: Vec<WPath> = names.iter().map(|n| base.join(n)).collect();
         let input = copy_dialog::absolutize(&choice.target, &base);
         // A folder inside an archive counts as a folder (it is not one on disk).
         let is_dir = |p: &WPath| wpath_is_dir(p) || self.archive_dir_exists(p);
@@ -6444,6 +6533,14 @@ impl MainWindow {
                 self.set_sort_column(idx, nm.iSubItem.max(0) as usize);
             }
             NM_DBLCLK => self.open_cursor(idx),
+            LVN_BEGINDRAG => {
+                // SAFETY: code identifies an NMLISTVIEW.
+                let nm = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
+                if let Ok(row) = usize::try_from(nm.iItem) {
+                    self.drag_began.set(true);
+                    self.begin_drag(idx, row);
+                }
+            }
             NM_SETFOCUS => {
                 self.active.set(idx);
                 self.invalidate_chrome(0);
@@ -6516,7 +6613,11 @@ impl MainWindow {
                 Some(Row::Entry(_, e)) if e.is_hidden() => pal.text_dim,
                 _ => pal.list_text,
             };
-            cd.clrTextBk = pal.list_bg;
+            cd.clrTextBk = if self.drop_hover.get() == Some((idx, row)) {
+                pal.active_bg
+            } else {
+                pal.list_bg
+            };
         }
         LRESULT(CDRF_DEFAULT)
     }
