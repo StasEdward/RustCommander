@@ -3,7 +3,9 @@
 //! - Masks are separated by `;`. Masks after a `|` exclude names.
 //! - `*` matches any run of characters, `?` exactly one. Matching ignores case.
 //! - A mask without `*` or `?` matches as a substring (`report` = `*report*`), which is
-//!   what people expect from a search box.
+//!   what people expect from a search box. Where masks pick files to act on (F5/F6 "only
+//!   files of this type", selecting a group), `MaskSet::parse_names` takes such a mask as
+//!   the whole name instead: `log` must not pick `catalog.db`.
 //! - `*.*` matches every name, including names without a dot (TC behavior).
 //! - An empty include list matches everything.
 
@@ -19,14 +21,24 @@ pub struct Mask {
 }
 
 impl Mask {
+    /// A mask for searching: without `*` or `?` it matches as a substring.
     pub fn new(text: &str) -> Option<Mask> {
+        Mask::build(text, true)
+    }
+
+    /// A mask for picking names: without `*` or `?` it matches the whole name.
+    pub fn name(text: &str) -> Option<Mask> {
+        Mask::build(text, false)
+    }
+
+    fn build(text: &str, substring: bool) -> Option<Mask> {
         let text = text.trim();
         if text.is_empty() {
             return None;
         }
         let text = if text == "*.*" { "*" } else { text };
         let mut pat: Vec<u32> = text.encode_utf16().map(fold).collect();
-        if !pat.iter().any(|&c| c == STAR || c == QUESTION) {
+        if substring && !pat.iter().any(|&c| c == STAR || c == QUESTION) {
             pat.insert(0, STAR);
             pat.push(STAR);
         }
@@ -71,12 +83,22 @@ pub struct MaskSet {
 }
 
 impl MaskSet {
+    /// Masks for searching (a mask without wildcards is a substring).
     pub fn parse(text: &str) -> MaskSet {
+        MaskSet::parse_with(text, Mask::new)
+    }
+
+    /// Masks that pick names to act on (a mask without wildcards is the whole name).
+    pub fn parse_names(text: &str) -> MaskSet {
+        MaskSet::parse_with(text, Mask::name)
+    }
+
+    fn parse_with(text: &str, mask: fn(&str) -> Option<Mask>) -> MaskSet {
         let (inc, exc) = match text.split_once('|') {
             Some((a, b)) => (a, b),
             None => (text, ""),
         };
-        let list = |s: &str| s.split(';').filter_map(Mask::new).collect::<Vec<_>>();
+        let list = |s: &str| s.split(';').filter_map(mask).collect::<Vec<_>>();
         let mut include = list(inc);
         if include.iter().any(Mask::is_match_all) {
             include.clear();
@@ -126,6 +148,28 @@ mod tests {
     fn substring_without_wildcards() {
         assert!(m("port", "Report-2026.docx"));
         assert!(!m("port", "readme.md"));
+    }
+
+    #[test]
+    fn names_mode_takes_a_mask_without_wildcards_as_the_whole_name() {
+        // F5/F6 "only files of this type" and Num+ select by names, not substrings.
+        let n = |mask: &str, name: &str| MaskSet::parse_names(mask).matches(&w(name));
+        assert!(n("log", "LOG"));
+        assert!(!n("log", "catalog.db"));
+        assert!(!n("log", "dialog.rs"));
+        assert!(n("a.txt", "A.TXT"));
+        assert!(!n("a.txt", "data.txt"));
+        assert!(n("*.txt", "data.txt"));
+        assert!(n("a?.txt", "ab.txt"));
+        assert!(n("*.*", "Makefile"));
+        assert!(MaskSet::parse_names("*.*").is_match_all());
+        let set = MaskSet::parse_names("*.rs | main.rs");
+        assert!(set.matches(&w("lib.rs")));
+        assert!(!set.matches(&w("main.rs")));
+        assert!(
+            set.matches(&w("domain.rs")),
+            "the exclusion is a whole name too"
+        );
     }
 
     #[test]

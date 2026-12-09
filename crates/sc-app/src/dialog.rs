@@ -195,6 +195,15 @@ pub(crate) fn item_hwnd(dlg: HWND, id: i32) -> HWND {
 }
 
 unsafe extern "system" fn dlg_proc(dlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
+    // SAFETY: the arguments go on as Windows gave them. The guard keeps a panic from
+    // unwinding into Windows, which would end the process (see `crash`).
+    crate::crash::guard(0, || unsafe {
+        dlg_proc_unguarded(dlg, msg, wparam, lparam)
+    })
+}
+
+/// The body of `dlg_proc`, run under its panic guard.
+unsafe fn dlg_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
     // SAFETY: GWLP_USERDATA holds the State pointer set in WM_INITDIALOG; the State lives
     // on the stack of `input` for the whole modal loop. Single-threaded access.
     unsafe {
@@ -257,14 +266,16 @@ unsafe extern "system" fn dlg_proc(dlg: HWND, msg: u32, wparam: WPARAM, lparam: 
                     st.result = Some(String::from_utf16_lossy(&buf[..n]));
                     if st.masked {
                         // Leave no copy of a password in the control or our buffer.
-                        let _ = SetWindowTextW(edit, w!(""));
-                        buf.iter_mut().for_each(|c| *c = 0);
+                        wipe_edit(edit, n);
+                        zeroize::Zeroize::zeroize(&mut buf);
                     }
                     let _ = EndDialog(dlg, 1);
                     1
                 } else if id == IDCANCEL.0 {
                     if st.masked {
-                        let _ = SetWindowTextW(item_hwnd(dlg, ID_EDIT), w!(""));
+                        let edit = item_hwnd(dlg, ID_EDIT);
+                        let len = GetWindowTextLengthW(edit).max(0) as usize;
+                        wipe_edit(edit, len);
                     }
                     let _ = EndDialog(dlg, 0);
                     1
@@ -274,6 +285,23 @@ unsafe extern "system" fn dlg_proc(dlg: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             _ => 0,
         }
+    }
+}
+
+/// Empties the password box `edit`, which holds `len` characters. Emptying alone frees
+/// the control's buffer with the password still in it; text of the same length is set
+/// first, which the control writes into that same buffer.
+///
+/// # Safety
+/// `edit` is a live edit control of this thread.
+unsafe fn wipe_edit(edit: HWND, len: usize) {
+    let filler: Vec<u16> = std::iter::repeat_n(u16::from(b'*'), len)
+        .chain(Some(0))
+        .collect();
+    // SAFETY: valid HWND (caller); NUL-terminated strings.
+    unsafe {
+        let _ = SetWindowTextW(edit, PCWSTR(filler.as_ptr()));
+        let _ = SetWindowTextW(edit, w!(""));
     }
 }
 
@@ -447,6 +475,15 @@ unsafe extern "system" fn settings_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> isize {
+    // SAFETY: the arguments go on as Windows gave them. The guard keeps a panic from
+    // unwinding into Windows, which would end the process (see `crash`).
+    crate::crash::guard(0, || unsafe {
+        settings_proc_unguarded(dlg, msg, wparam, lparam)
+    })
+}
+
+/// The body of `settings_proc`, run under its panic guard.
+unsafe fn settings_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
     use sc_core::settings::ThemeMode;
     const MODES: [(ThemeMode, &str); 3] = [
         (ThemeMode::System, "Same as Windows"),
@@ -665,6 +702,15 @@ fn attr_template() -> Vec<u32> {
 }
 
 unsafe extern "system" fn attr_proc(dlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
+    // SAFETY: the arguments go on as Windows gave them. The guard keeps a panic from
+    // unwinding into Windows, which would end the process (see `crash`).
+    crate::crash::guard(0, || unsafe {
+        attr_proc_unguarded(dlg, msg, wparam, lparam)
+    })
+}
+
+/// The body of `attr_proc`, run under its panic guard.
+unsafe fn attr_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
     // SAFETY: GWLP_USERDATA holds the AttrState pointer set in WM_INITDIALOG; it lives on
     // the stack of `attributes` for the whole modal loop. Single-threaded access.
     unsafe {

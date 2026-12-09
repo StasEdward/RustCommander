@@ -4,6 +4,10 @@
 //! the folder anyway, so per-file details are not needed, and this API is simpler and
 //! cannot overflow a buffer. The handle is opened on the worker thread, so a slow or dead
 //! network share never blocks the UI.
+//!
+//! On volumes the user can unplug or eject the folder is polled instead (listed every
+//! [`POLL_INTERVAL`]): a change notification holds a handle to the folder, which makes
+//! "Safely remove" report the device as busy.
 
 use crate::path::WPath;
 use std::sync::Arc;
@@ -64,11 +68,37 @@ where
     })
 }
 
+/// How often a folder on a removable volume is listed again to look for changes.
+pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// True if the folder should be watched by polling: its volume can be unplugged or
+/// ejected (USB sticks, card readers, optical drives, external disks, hot-swap bays,
+/// mounted VHD and ISO files). A change notification keeps a handle to the folder open,
+/// and "Safely remove" then says the device is in use. Closing it when Windows asks to
+/// remove the device would need `RegisterDeviceNotification` on a window, which is
+/// window-level, so here no handle is held at all on such volumes. Internal disks and
+/// network shares keep the change notification.
+#[cfg(windows)]
+fn should_poll(facts: &crate::storage::VolumeFacts) -> bool {
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_CDROM: u32 = 5;
+    /// `STORAGE_BUS_TYPE` of disks outside the machine, which report "fixed": 1394, USB,
+    /// SD, MMC, and file-backed virtual disks (mounted VHD files).
+    const DETACHABLE_BUSES: [i32; 5] = [4, 7, 12, 13, 15];
+    !facts.remote
+        && (facts.drive_type == DRIVE_REMOVABLE
+            || facts.drive_type == DRIVE_CDROM
+            || facts.removable_media
+            || facts.bus.is_some_and(|b| DETACHABLE_BUSES.contains(&b)))
+}
+
 #[cfg(windows)]
 mod imp {
     use super::{DEBOUNCE, MAX_DELAY};
+    use crate::entry::Entry;
+    use crate::listing::enumerate;
     use crate::path::WPath;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows::Win32::Storage::FileSystem::{
         FILE_NOTIFY_CHANGE, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME,
@@ -76,7 +106,7 @@ mod imp {
         FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
     };
     use windows::Win32::System::Threading::{
-        CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects,
+        CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
     };
     use windows::core::PCWSTR;
 
@@ -101,6 +131,14 @@ mod imp {
             unsafe {
                 let _ = SetEvent(self.0);
             }
+        }
+
+        /// Waits up to `timeout` for the event; true if it was set (or the wait failed,
+        /// which ends a polling loop rather than spinning).
+        pub fn wait(&self, timeout: Duration) -> bool {
+            let ms = u32::try_from(timeout.as_millis()).unwrap_or(INFINITE - 1);
+            // SAFETY: the handle is valid until drop.
+            unsafe { WaitForSingleObject(self.0, ms) != WAIT_TIMEOUT }
         }
     }
 
@@ -134,7 +172,49 @@ mod imp {
         }
     }
 
+    /// Watches by listing the folder every `interval` and comparing a fingerprint of its
+    /// entries (names, sizes, times, attributes). A handle is open only while listing.
+    pub fn poll(path: &WPath, stop: &Event, notify: &dyn Fn(), interval: Duration) {
+        let Some(mut last) = fingerprint(path) else {
+            return; // not listable: no live updates, as when a notification fails
+        };
+        while !stop.wait(interval) {
+            match fingerprint(path) {
+                None => {
+                    notify(); // the folder is probably gone: let the UI find out
+                    break;
+                }
+                Some(now) if now != last => {
+                    last = now;
+                    notify();
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    /// A hash of what a listing shows, independent of the order of the entries.
+    fn fingerprint(path: &WPath) -> Option<u64> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut sum = 0u64;
+        let mut count = 0u64;
+        enumerate(path, &mut |e: Entry| {
+            // DefaultHasher::new() uses fixed keys: equal entries hash the same each time.
+            let mut h = DefaultHasher::new();
+            (&e.name, e.size, e.mtime, e.attrs).hash(&mut h);
+            sum = sum.wrapping_add(h.finish());
+            count += 1;
+            true
+        })
+        .ok()?;
+        Some(sum ^ count.rotate_left(32))
+    }
+
     pub fn run(path: &WPath, stop: &Event, notify: &dyn Fn()) {
+        // Asked here, on the worker thread: the volume query may be slow.
+        if super::should_poll(&crate::storage::volume_facts(path)) {
+            return poll(path, stop, notify, super::POLL_INTERVAL);
+        }
         let filter: FILE_NOTIFY_CHANGE = FILE_NOTIFY_CHANGE(
             FILE_NOTIFY_CHANGE_FILE_NAME.0
                 | FILE_NOTIFY_CHANGE_DIR_NAME.0
@@ -193,6 +273,7 @@ mod imp {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    use crate::storage::VolumeFacts;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
@@ -221,5 +302,109 @@ mod tests {
         std::thread::sleep(DEBOUNCE * 3);
         assert_eq!(hits.load(Ordering::SeqCst), before, "no events after drop");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+    const DRIVE_REMOTE: u32 = 4;
+    const DRIVE_CDROM: u32 = 5;
+
+    fn facts(drive_type: u32, bus: Option<i32>, removable_media: bool) -> VolumeFacts {
+        VolumeFacts {
+            remote: drive_type == DRIVE_REMOTE,
+            drive_type,
+            bus,
+            removable_media,
+        }
+    }
+
+    #[test]
+    fn polls_instead_of_holding_a_handle_on_volumes_the_user_can_remove() {
+        const SATA: i32 = 11;
+        const NVME: i32 = 17;
+        const USB: i32 = 7;
+        const SD: i32 = 12;
+        const VIRTUAL_FILE: i32 = 15;
+        // Internal disks keep the change notification.
+        assert!(!should_poll(&facts(DRIVE_FIXED, Some(SATA), false)));
+        assert!(!should_poll(&facts(DRIVE_FIXED, Some(NVME), false)));
+        assert!(!should_poll(&facts(DRIVE_FIXED, None, false)));
+        // So do network shares: a handle there does not stop a local device going away.
+        assert!(!should_poll(&facts(DRIVE_REMOTE, None, false)));
+        // USB sticks, card readers, optical drives, external disks (which say "fixed"),
+        // hot-swap bays and mounted VHD files can be ejected: no handle stays open.
+        assert!(should_poll(&facts(DRIVE_REMOVABLE, Some(USB), true)));
+        assert!(should_poll(&facts(DRIVE_REMOVABLE, None, false)));
+        assert!(should_poll(&facts(DRIVE_CDROM, None, true)));
+        assert!(should_poll(&facts(DRIVE_FIXED, Some(USB), false)));
+        assert!(should_poll(&facts(DRIVE_FIXED, Some(SD), false)));
+        assert!(should_poll(&facts(DRIVE_FIXED, Some(SATA), true)));
+        assert!(should_poll(&facts(DRIVE_FIXED, Some(VIRTUAL_FILE), false)));
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("sc-watch-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Runs the polling watcher on `dir` in a thread; returns (hits, stop, thread).
+    fn start_polling(
+        dir: &std::path::Path,
+    ) -> (
+        Arc<AtomicUsize>,
+        Arc<imp::Event>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(imp::Event::new().unwrap());
+        let path = WPath::parse(&dir.to_string_lossy()).unwrap();
+        let (h, s) = (hits.clone(), stop.clone());
+        let thread = std::thread::spawn(move || {
+            imp::poll(
+                &path,
+                &s,
+                &|| {
+                    h.fetch_add(1, Ordering::SeqCst);
+                },
+                Duration::from_millis(50),
+            )
+        });
+        (hits, stop, thread)
+    }
+
+    #[test]
+    fn polling_reports_changes_and_stops_at_once() {
+        let dir = temp_dir("poll");
+        std::fs::write(dir.join("a"), b"x").unwrap();
+        let (hits, stop, thread) = start_polling(&dir);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "nothing changed yet");
+        std::fs::write(dir.join("b"), b"x").unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "a new file");
+        std::fs::write(dir.join("a"), b"longer").unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "a file changed size");
+        let t = std::time::Instant::now();
+        stop.set();
+        thread.join().unwrap();
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            t.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn polling_reports_a_vanished_folder_once_and_ends() {
+        let dir = temp_dir("poll-gone");
+        let (hits, _stop, thread) = start_polling(&dir);
+        std::thread::sleep(Duration::from_millis(100));
+        std::fs::remove_dir_all(&dir).unwrap();
+        thread.join().unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }

@@ -34,7 +34,7 @@ pub(crate) fn extract_member(
     zips: &super::extract::ZipPool,
     password: Option<&Password>,
 ) -> Result<(), i32> {
-    let set = &zips.rar_set(archive, password, &ctl.cancel)?;
+    let set = &zips.rar_set(archive, password, &|| ctl.is_cancelled())?;
     if !index.solid && set.archives.len() == 1 {
         if entry.entry.size == 0 {
             return write_entry(&mut std::io::empty(), entry, archive, dst, ctl, counters);
@@ -495,7 +495,7 @@ mod tests {
         let p = t.file("solid_multivol.part01.rar");
         let ix = index(&p, None);
         let set = std::sync::Arc::new(
-            crate::archive::rar_reader::open_listed(&wpath(&p), None, &AtomicBool::new(false))
+            crate::archive::rar_reader::open_listed(&wpath(&p), None, &|| false)
                 .unwrap()
                 .0,
         );
@@ -666,7 +666,7 @@ mod tests {
         let t = TempDir::new("rx-pause-solid");
         let p = solid_big_then_small(&t);
         let set = Arc::new(
-            crate::archive::rar_reader::open_listed(&wpath(&p), None, &AtomicBool::new(false))
+            crate::archive::rar_reader::open_listed(&wpath(&p), None, &|| false)
                 .unwrap()
                 .0,
         );
@@ -707,7 +707,7 @@ mod tests {
         let t = TempDir::new("rx-esc-solid");
         let p = solid_big_then_small(&t);
         let set = Arc::new(
-            crate::archive::rar_reader::open_listed(&wpath(&p), None, &AtomicBool::new(false))
+            crate::archive::rar_reader::open_listed(&wpath(&p), None, &|| false)
                 .unwrap()
                 .0,
         );
@@ -743,7 +743,7 @@ mod tests {
         let p = solid_big_then_small(&t);
         let ix = index(&p, None);
         let set = Arc::new(
-            crate::archive::rar_reader::open_listed(&wpath(&p), None, &AtomicBool::new(false))
+            crate::archive::rar_reader::open_listed(&wpath(&p), None, &|| false)
                 .unwrap()
                 .0,
         );
@@ -904,7 +904,7 @@ mod tests {
             let counters = Counters::default();
             let entry = ix.get(&w("bigtext_64k.bin")).unwrap();
             let set = std::sync::Arc::new(
-                crate::archive::rar_reader::open_listed(&wpath(&p), None, &AtomicBool::new(false))
+                crate::archive::rar_reader::open_listed(&wpath(&p), None, &|| false)
                     .unwrap()
                     .0,
             );

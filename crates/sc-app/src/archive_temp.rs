@@ -14,13 +14,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 /// What must match for an earlier extraction to be reused: the archive (upper-cased path,
-/// and size and mtime of every file it was read from, all volumes of a set) and the entry
+/// and the stamp of every file it was read from, all volumes of a set) and the entry
 /// (upper-cased inner path). A decrypted copy of an encrypted
 /// entry is reused only for a request that has the password.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Key {
     pub archive: String,
-    pub stamp: Vec<(u64, SystemTime)>,
+    pub stamp: Vec<sc_core::archive::FileStamp>,
     pub inner: String,
     pub encrypted: bool,
 }
@@ -132,24 +132,6 @@ impl TempArea {
     }
 }
 
-/// True if a process with this id is running.
-fn process_alive(pid: u32) -> bool {
-    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-    use windows::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    // SAFETY: the handle is closed right after the query.
-    unsafe {
-        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return false;
-        };
-        let mut code = 0u32;
-        let ok = GetExitCodeProcess(h, &mut code).is_ok();
-        let _ = CloseHandle(h);
-        ok && code == STILL_ACTIVE.0 as u32
-    }
-}
-
 /// The password of `archive` was forgotten: its decrypted temp copies go.
 pub fn forget(archive: &WPath) {
     let set = sc_core::archive::set_key(archive);
@@ -175,11 +157,14 @@ pub fn cleanup_on_exit() {
     TempArea::global().cleanup_own();
 }
 
+/// Removes the folders of runs that ended. A process that cannot be opened (another
+/// user's, an elevated one) counts as running, so its open files stay.
 pub fn cleanup_stale_at_start() {
-    TempArea::global().cleanup_stale(&process_alive);
+    let alive = sc_core::archive::process_alive;
+    TempArea::global().cleanup_stale(&alive);
     // Folders left under the name used before the rename (StasevCommander).
     let legacy = std::env::temp_dir().join(sc_core::portable::LEGACY_APP_DIR_NAME);
-    TempArea::new(legacy.clone(), std::process::id()).cleanup_stale(&process_alive);
+    TempArea::new(legacy.clone(), std::process::id()).cleanup_stale(&alive);
     let _ = std::fs::remove_dir(legacy); // only when nothing is left in it
 }
 
@@ -195,19 +180,36 @@ pub fn extract_for_open(
     ctl: std::sync::Arc<Control>,
     done: impl FnOnce(Result<WPath, i32>) + Send + 'static,
 ) {
+    // Called once: on the thread, or here with an error if it cannot be started, so the
+    // panel never waits for an extraction that does not run.
+    type Done = Box<dyn FnOnce(Result<WPath, i32>) + Send>;
+    let slot: std::sync::Arc<std::sync::Mutex<Option<Done>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Some(Box::new(done))));
+    let take = |s: &std::sync::Mutex<Option<Done>>| {
+        s.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    };
+    let theirs = slot.clone();
     let spawned = std::thread::Builder::new()
         .name("sc-archive-open".into())
         .spawn(move || {
-            done(extract_now_in(
+            let result = extract_now_in(
                 TempArea::global(),
                 &archive,
                 &inner,
                 password.as_ref(),
                 &ctl,
-            ))
+            );
+            if let Some(done) = take(&theirs) {
+                done(result);
+            }
         });
-    if let Err(e) = spawned {
-        eprintln!("failed to spawn archive extraction thread: {e}");
+    if spawned.is_err()
+        && let Some(done) = take(&slot)
+    {
+        const E_OUTOFMEMORY: i32 = 0x8007_000E_u32 as i32;
+        done(Err(E_OUTOFMEMORY));
     }
 }
 
@@ -234,7 +236,7 @@ fn extract_now_in(
         archive: sc_core::archive::set_key(archive)
             .to_string_lossy()
             .to_uppercase(),
-        stamp: index.stamp.iter().map(|(_, size, t)| (*size, *t)).collect(),
+        stamp: index.stamp.iter().map(|(_, s)| *s).collect(),
         inner: String::from_utf16_lossy(inner).to_uppercase(),
         encrypted: entry.encrypted,
     };
@@ -318,10 +320,11 @@ mod tests {
     fn key(mtime_secs: u64) -> Key {
         Key {
             archive: "C:\\X\\A.ZIP".into(),
-            stamp: vec![(
-                10,
-                SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(mtime_secs),
-            )],
+            stamp: vec![sc_core::archive::FileStamp {
+                size: 10,
+                modified: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(mtime_secs),
+                changed: 0,
+            }],
             inner: "SUB\\F.TXT".into(),
             encrypted: false,
         }

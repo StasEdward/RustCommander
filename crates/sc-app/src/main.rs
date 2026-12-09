@@ -10,6 +10,8 @@ mod copy_dialog;
 #[cfg(windows)]
 mod copy_window;
 #[cfg(windows)]
+mod crash;
+#[cfg(windows)]
 mod darkmode;
 #[cfg(windows)]
 mod dialog;
@@ -29,6 +31,8 @@ mod inline_edit;
 mod listview;
 #[cfg(windows)]
 mod menu;
+#[cfg(windows)]
+mod programs;
 #[cfg(windows)]
 mod search;
 #[cfg(windows)]

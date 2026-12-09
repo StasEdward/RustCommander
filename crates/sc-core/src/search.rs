@@ -10,6 +10,10 @@
 //! - one coordinator collects hits every 100 ms (30 ms for the first batch), sends them
 //!   to the UI with progress counters, and sends `Done` after all workers have exited.
 //!
+//! `Done` always comes, from drop guards: a worker that panics gives back its share of
+//! the walk and its folder is reported as an error; a coordinator that panics, or a
+//! search whose threads cannot be started, ends at once with an error.
+//!
 //! Cancel sets an `AtomicBool` that workers check per entry and per 1 MB content chunk,
 //! so they stop within milliseconds unless a single OS call blocks (for example a
 //! directory listing on an unresponsive network share).
@@ -214,14 +218,107 @@ where
         error_count: AtomicU64::new(0),
         errors: Mutex::new(Vec::new()),
     });
-    let sh = shared.clone();
-    let spawned = std::thread::Builder::new()
-        .name("sc-search".into())
-        .spawn(move || coordinate(id, sh, threads, &tx, &wake));
+    let reporter = Reporter {
+        id,
+        sh: shared.clone(),
+        tx,
+        wake,
+        started: Instant::now(),
+        completed: false,
+    };
+    let refuse = test_hook(&shared.query.roots, "__nospawn__");
+    // If the thread cannot start, the closure is dropped unrun and `reporter` sends
+    // `Done` with an error right away.
+    let spawned = spawn_thread("sc-search".into(), refuse, move || {
+        coordinate(reporter, threads)
+    });
     if let Err(e) = spawned {
         eprintln!("failed to spawn search thread: {e}");
     }
     SearchHandle { shared }
+}
+
+/// E_FAIL: the HRESULT reported for a search that broke inside (a panic, a thread that
+/// could not start).
+const E_FAIL: i32 = 0x8000_4005u32 as i32;
+
+/// The coordinator's line to the owner. Dropping it sends `Done`, so the owner always
+/// hears the end: also when the coordinator panics or no thread could be started for it
+/// or its workers. Such a search ends with an E_FAIL error, never as "cancelled".
+struct Reporter<W: Fn()> {
+    id: u64,
+    sh: Arc<Shared>,
+    tx: Sender<SearchEvent>,
+    wake: W,
+    started: Instant,
+    /// Set when the search ran to its end (finished, cancelled or limited).
+    completed: bool,
+}
+
+impl<W: Fn()> Reporter<W> {
+    fn send(&self, ev: SearchEvent) {
+        if self.tx.send(ev).is_ok() {
+            (self.wake)();
+        }
+    }
+
+    /// (cancelled, limited) as `Done` reports them.
+    fn outcome(&self) -> (bool, bool) {
+        let limited = self.completed && self.sh.limited.load(Ordering::Acquire);
+        let cancelled = self.completed && self.sh.cancel.load(Ordering::Acquire) && !limited;
+        (cancelled, limited)
+    }
+}
+
+impl<W: Fn()> Drop for Reporter<W> {
+    fn drop(&mut self) {
+        let sh = &*self.sh;
+        if !self.completed {
+            // Stop the workers that did start: nobody collects their hits any more.
+            sh.cancel.store(true, Ordering::Release);
+            sh.cv.notify_all();
+            report_failure(sh, None);
+        }
+        let (cancelled, limited) = self.outcome();
+        let errors = std::mem::take(&mut *sh.errors.lock().unwrap_or_else(|e| e.into_inner()));
+        self.send(SearchEvent::Done {
+            id: self.id,
+            stats: stats(sh),
+            cancelled,
+            limited,
+            errors,
+            elapsed: self.started.elapsed(),
+        });
+    }
+}
+
+/// Records a failure inside the search as an E_FAIL error at `path`, or at the first
+/// root when there is no better place.
+fn report_failure(sh: &Shared, path: Option<WPath>) {
+    match path.or_else(|| sh.query.roots.first().cloned()) {
+        Some(p) => report_error(sh, p, E_FAIL),
+        None => {
+            sh.error_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Test builds only: true if a root's path contains `tag`.
+fn test_hook(roots: &[WPath], tag: &str) -> bool {
+    cfg!(test) && roots.iter().any(|r| r.to_string_lossy().contains(tag))
+}
+
+/// Starts a named thread running `f`. With `refuse` (a test hook) no thread is started
+/// and `f` is dropped unrun, as when the OS cannot create one.
+fn spawn_thread<F>(name: String, refuse: bool, f: F) -> std::io::Result<JoinHandle<()>>
+where
+    F: FnOnce() + Send + 'static,
+{
+    if refuse {
+        drop(f);
+        return Err(std::io::Error::other("test hook: no thread"));
+    }
+    std::thread::Builder::new().name(name).spawn(f)
 }
 
 fn stats(sh: &Shared) -> SearchStats {
@@ -233,25 +330,21 @@ fn stats(sh: &Shared) -> SearchStats {
     }
 }
 
-fn coordinate(id: u64, sh: Arc<Shared>, threads: usize, tx: &Sender<SearchEvent>, wake: &dyn Fn()) {
-    let started = Instant::now();
+/// Runs the search; `Done` is sent when `r` is dropped at the end.
+fn coordinate<W: Fn()>(mut r: Reporter<W>, threads: usize) {
+    let sh = r.sh.clone();
+    if test_hook(&sh.query.roots, "__coordinator_panic__") {
+        panic!("test hook: search coordinator panics");
+    }
     let workers: Vec<JoinHandle<()>> = (0..threads)
         .filter_map(|i| {
             let sh = sh.clone();
-            std::thread::Builder::new()
-                .name(format!("sc-search-{i}"))
-                .spawn(move || worker(&sh))
-                .ok()
+            spawn_thread(format!("sc-search-{i}"), false, move || worker(&sh)).ok()
         })
         .collect();
     if workers.is_empty() {
-        sh.cancel.store(true, Ordering::Release);
+        return; // not one worker could start: `Done` with an error
     }
-    let send = |ev: SearchEvent| {
-        if tx.send(ev).is_ok() {
-            wake();
-        }
-    };
     let mut first = true;
     let mut last_stats = SearchStats::default();
     loop {
@@ -272,8 +365,8 @@ fn coordinate(id: u64, sh: Arc<Shared>, threads: usize, tx: &Sender<SearchEvent>
         if !hits.is_empty() || st != last_stats {
             first = false;
             last_stats = st.clone();
-            send(SearchEvent::Batch {
-                id,
+            r.send(SearchEvent::Batch {
+                id: r.id,
                 hits,
                 stats: st,
             });
@@ -287,24 +380,15 @@ fn coordinate(id: u64, sh: Arc<Shared>, threads: usize, tx: &Sender<SearchEvent>
     }
     // Hits found between the last drain and the workers' exit.
     let hits = std::mem::take(&mut *sh.hits.lock().unwrap_or_else(|e| e.into_inner()));
-    let limited = sh.limited.load(Ordering::Acquire);
-    let cancelled = sh.cancel.load(Ordering::Acquire) && !limited;
+    r.completed = true;
+    let (cancelled, _) = r.outcome();
     if !hits.is_empty() && !cancelled {
-        send(SearchEvent::Batch {
-            id,
+        r.send(SearchEvent::Batch {
+            id: r.id,
             hits,
             stats: stats(&sh),
         });
     }
-    let errors = std::mem::take(&mut *sh.errors.lock().unwrap_or_else(|e| e.into_inner()));
-    send(SearchEvent::Done {
-        id,
-        stats: stats(&sh),
-        cancelled,
-        limited,
-        errors,
-        elapsed: started.elapsed(),
-    });
 }
 
 fn report_error(sh: &Shared, path: WPath, hresult: i32) {
@@ -362,7 +446,38 @@ fn share_or_release(sh: &Shared, local: &mut Vec<(Arc<WPath>, u32)>) {
     }
 }
 
+/// A worker's place in the walk. If the worker panics, dropping this gives back its busy
+/// slot (the other workers would otherwise wait for it forever and `Done` would never
+/// come) and records the folder it was in as an error; the subfolders it still held are
+/// not searched.
+struct WorkerGuard<'a> {
+    sh: &'a Shared,
+    /// The folder being searched.
+    dir: Option<Arc<WPath>>,
+    /// The worker holds a busy slot in the queue.
+    busy: bool,
+}
+
+impl Drop for WorkerGuard<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        report_failure(self.sh, self.dir.as_deref().cloned());
+        if self.busy {
+            let mut queue = self.sh.queue.lock().unwrap_or_else(|e| e.into_inner());
+            queue.busy = queue.busy.saturating_sub(1);
+        }
+        self.sh.cv.notify_all();
+    }
+}
+
 fn worker(sh: &Shared) {
+    let mut guard = WorkerGuard {
+        sh,
+        dir: None,
+        busy: false,
+    };
     let q = &sh.query;
     let mut scratch = Scratch::default();
     let mut subdirs: Vec<(Arc<WPath>, u32)> = Vec::new();
@@ -378,6 +493,11 @@ fn worker(sh: &Shared) {
         let Some((dir, depth)) = local.pop().or_else(|| next_dir(sh)) else {
             break;
         };
+        guard.busy = true;
+        guard.dir = Some(dir.clone());
+        if test_hook(std::slice::from_ref(&dir), "__panic__") {
+            panic!("test hook: search worker panics");
+        }
         sh.dirs.fetch_add(1, Ordering::Relaxed);
         let descend = q.max_depth.is_none_or(|m| depth < m);
         let mut files = 0u64;
@@ -470,7 +590,8 @@ fn worker(sh: &Shared) {
             }
         }
         if local.is_empty() {
-            share_or_release(sh, &mut local);
+            share_or_release(sh, &mut local); // gives back the busy slot
+            guard.busy = false;
         }
     }
 }
@@ -513,7 +634,7 @@ fn file_contains(
 fn io_hresult(e: std::io::Error) -> i32 {
     match e.raw_os_error() {
         Some(c) if c > 0 => (0x8007_0000u32 | (c as u32 & 0xFFFF)) as i32,
-        _ => 0x8000_4005u32 as i32,
+        _ => E_FAIL,
     }
 }
 
@@ -740,6 +861,85 @@ mod walk_tests {
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].hresult as u32, 0x8007_0020, "sharing violation");
         drop(_lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Events of one search until `Done`: (hit names, the `Done` event). Fails if `Done`
+    /// does not come within 10 s.
+    fn until_done(rx: &std::sync::mpsc::Receiver<SearchEvent>) -> (Vec<String>, SearchEvent) {
+        let mut names = Vec::new();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(SearchEvent::Batch { hits, .. }) => {
+                    names.extend(hits.iter().map(|h| String::from_utf16_lossy(&h.entry.name)))
+                }
+                Ok(done) => {
+                    names.sort();
+                    return (names, done);
+                }
+                Err(e) => panic!("no Done: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_panicking_worker_still_ends_the_search_with_an_error() {
+        let dir = tree("panic");
+        std::fs::create_dir_all(dir.join("sub/__panic__")).unwrap();
+        std::fs::write(dir.join("sub/__panic__/lost.txt"), "x").unwrap();
+        let mut query = q(&dir);
+        query.masks = MaskSet::parse("*.txt");
+        query.threads = 2;
+        let (tx, rx) = channel();
+        let _h = start(7, query, tx, || {});
+        let (names, done) = until_done(&rx);
+        let SearchEvent::Done {
+            errors, cancelled, ..
+        } = done
+        else {
+            unreachable!()
+        };
+        assert!(!cancelled);
+        // The root's own hits are handed over before any subfolder is walked.
+        assert!(names.contains(&"a.txt".to_string()), "{names:?}");
+        assert!(!names.contains(&"lost.txt".to_string()), "{names:?}");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].hresult, E_FAIL);
+        assert!(errors[0].path.to_string_lossy().ends_with("__panic__"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_panicking_coordinator_still_sends_done_with_an_error() {
+        let dir = tree("__coordinator_panic__");
+        let (tx, rx) = channel();
+        let _h = start(8, q(&dir), tx, || {});
+        let (_, done) = until_done(&rx);
+        let SearchEvent::Done { id, errors, .. } = done else {
+            unreachable!()
+        };
+        assert_eq!(id, 8);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].hresult, E_FAIL);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_search_whose_thread_cannot_start_sends_done_at_once() {
+        let dir = tree("__nospawn__");
+        let (tx, rx) = channel();
+        let _h = start(9, q(&dir), tx, || {});
+        // Sent before `start` returned: no thread is left to send it later.
+        let done = rx.try_recv().expect("Done is already there");
+        let SearchEvent::Done {
+            id, errors, stats, ..
+        } = done
+        else {
+            panic!("expected Done, got {done:?}")
+        };
+        assert_eq!(id, 9);
+        assert_eq!(stats.errors, 1);
+        assert_eq!(errors.len(), 1, "{errors:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

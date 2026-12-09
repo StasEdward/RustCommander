@@ -31,12 +31,12 @@ pub struct ZipPool {
 }
 
 impl ZipPool {
-    /// The RAR set of `archive`, opened on first use.
+    /// The RAR set of `archive`, opened on first use (given up once `stop` says so).
     pub(crate) fn rar_set(
         &self,
         archive: &WPath,
         password: Option<&super::Password>,
-        cancel: &std::sync::atomic::AtomicBool,
+        stop: &dyn Fn() -> bool,
     ) -> Result<std::sync::Arc<super::rar_reader::RarSet>, i32> {
         let mut slot = self
             .rar
@@ -45,7 +45,7 @@ impl ZipPool {
         if let Some(set) = slot.as_ref() {
             return Ok(set.clone());
         }
-        let (set, _, _) = super::rar_reader::open_listed(archive, password, cancel)?;
+        let (set, _, _) = super::rar_reader::open_listed(archive, password, stop)?;
         let set = std::sync::Arc::new(set);
         *slot = Some(set.clone());
         Ok(set)
@@ -109,10 +109,31 @@ fn carried_hr(e: &std::io::Error) -> Option<i32> {
         .map(|h| h.0)
 }
 
+/// Whether a read error from an archive's data is damage (what extraction reports as
+/// `E_DAMAGED`): not a wrong password or a missing volume, which another try can fix.
+pub(crate) fn is_damage(e: &std::io::Error) -> bool {
+    e.kind() != std::io::ErrorKind::Interrupted && carried_hr(e).unwrap_or(E_DAMAGED) == E_DAMAGED
+}
+
 /// `extract_entry` reusing parsed zips from `zips` (one pool per archive), with the
-/// archive's password if it has one (RAR only).
+/// archive's password if it has one (RAR only). A panic in a decoder (a bug a hostile
+/// archive can reach) is reported as damage, with no file left behind.
 #[allow(clippy::too_many_arguments)]
 pub fn extract_entry_with(
+    archive: &WPath,
+    index: &ArchiveIndex,
+    inner: &[u16],
+    dst: &WPath,
+    ctl: &Control,
+    counters: &Counters,
+    zips: &ZipPool,
+    password: Option<&super::Password>,
+) -> Result<(), i32> {
+    super::guarded(|| extract_unguarded(archive, index, inner, dst, ctl, counters, zips, password))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_unguarded(
     archive: &WPath,
     index: &ArchiveIndex,
     inner: &[u16],
@@ -143,7 +164,12 @@ pub fn extract_entry_with(
             zips.give(za);
             result
         }
-        Locator::Tar { data_offset, .. } if index.format == Format::Tar => {
+        // One byte range in a plain tar (a sparse file is not: it goes the long way below).
+        Locator::Tar {
+            data_offset,
+            sparse: false,
+            ..
+        } if index.format == Format::Tar => {
             let mut file = BufReader::new(open_read(archive).map_err(|e| io_hr(&e))?);
             file.seek(SeekFrom::Start(data_offset))
                 .map_err(|e| io_hr(&e))?;
@@ -157,8 +183,8 @@ pub fn extract_entry_with(
             )
         }
         Locator::Tar { .. } | Locator::SevenZ(_) => {
-            // Compressed tar and 7z can only be read front to back: one pass that stops at
-            // this entry (or at Cancel).
+            // Compressed tar, 7z and sparse files can only be read front to back: one pass
+            // that stops at this entry (or at Cancel).
             let mut result = Err(E_DAMAGED);
             for_each_in_order(
                 archive,
@@ -177,11 +203,9 @@ pub fn extract_entry_with(
             }
             result
         }
-        Locator::Rar(i) => super::guarded(|| {
-            super::rar_extract::extract_member(
-                index, i, entry, archive, dst, ctl, counters, zips, password,
-            )
-        }),
+        Locator::Rar(i) => super::rar_extract::extract_member(
+            index, i, entry, archive, dst, ctl, counters, zips, password,
+        ),
         Locator::NeedsVolume => Err(super::E_VOLUME_MISSING),
         Locator::Missing | Locator::Folder => Err(E_DAMAGED),
     }
@@ -193,7 +217,7 @@ pub(crate) fn check_unchanged(index: &ArchiveIndex) -> Result<(), i32> {
     let same = index
         .stamp
         .iter()
-        .all(|(path, size, mtime)| super::file_stamp(path).is_ok_and(|now| now == (*size, *mtime)));
+        .all(|(path, stamp)| super::file_stamp(path).is_ok_and(|now| now == *stamp));
     if same { Ok(()) } else { Err(super::E_CHANGED) }
 }
 
@@ -344,14 +368,35 @@ pub fn write_entry(
         .create_new(true)
         .open(&dst_str)
         .map_err(|e| io_hr(&e))?;
+    // From here until it is complete the file is ours to remove: on an error and on a
+    // panic in the decoder alike, nothing truncated stays under the final name.
+    let mut partial = PartialFile {
+        path: Some(&dst_str),
+        counters,
+    };
     let result =
         stream(src, out, size, ctl, counters).and_then(|out| finish(out, entry, archive, &dst_str));
-    if result.is_err() {
-        let done = counters.file_done.swap(0, Ordering::Relaxed);
-        counters.bytes_done.fetch_sub(done, Ordering::Relaxed);
-        let _ = std::fs::remove_file(&dst_str);
+    if result.is_ok() {
+        partial.path = None;
     }
     result
+}
+
+/// A target file being written: removed when dropped still armed, with its bytes taken
+/// back out of the progress.
+struct PartialFile<'a> {
+    path: Option<&'a str>,
+    counters: &'a Counters,
+}
+
+impl Drop for PartialFile<'_> {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let done = self.counters.file_done.swap(0, Ordering::Relaxed);
+            self.counters.bytes_done.fetch_sub(done, Ordering::Relaxed);
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 /// Copies exactly `size` bytes from `src` into `out` in chunks, honouring pause and cancel.
@@ -392,10 +437,8 @@ fn stream(
 /// Date, Mark of the Web (where the volume can hold it) and attributes, in an order that leaves a read-only file
 /// writable until its last step.
 fn finish(out: std::fs::File, entry: &IndexEntry, archive: &WPath, dst: &str) -> Result<(), i32> {
-    let mtime = entry.entry.mtime;
-    if mtime > 0 {
-        out.set_modified(filetime_to_system(mtime))
-            .map_err(|e| io_hr(&e))?;
+    if let Some(mtime) = filetime_to_system(entry.entry.mtime) {
+        out.set_modified(mtime).map_err(|e| io_hr(&e))?;
     }
     out.sync_data().ok();
     drop(out);
@@ -408,7 +451,8 @@ fn finish(out: std::fs::File, entry: &IndexEntry, archive: &WPath, dst: &str) ->
             stream
         };
         // Best effort, as in Explorer: volumes without streams (FAT32, exFAT, some shares)
-        // cannot hold it, and failing every file there would make extraction useless.
+        // cannot hold it, and failing every file there would make extraction useless. A
+        // caller that opens or runs the file checks with `mark_of_the_web`.
         let _ = std::fs::write(stream, zone);
     }
     let keep = entry.entry.attrs & (ATTR_READONLY | ATTR_HIDDEN | ATTR_SYSTEM);
@@ -418,16 +462,47 @@ fn finish(out: std::fs::File, entry: &IndexEntry, archive: &WPath, dst: &str) ->
     Ok(())
 }
 
-fn filetime_to_system(ft: u64) -> std::time::SystemTime {
+/// Whether a file extracted from an archive carries the archive's Mark of the Web.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkOfTheWeb {
+    /// The archive has no mark, so the file needs none.
+    NotNeeded,
+    /// The file has the archive's mark.
+    Copied,
+    /// The archive has a mark and the file does not have it: writing it failed (a volume
+    /// without streams, say). Opening or running the file would skip the checks the mark
+    /// asks for (SmartScreen, Office's Protected View).
+    Missing,
+}
+
+/// Checks the Mark of the Web of `file`, extracted from `archive`. Extraction writes the
+/// mark as best it can and goes on without it (a copy to a FAT stick must not fail on
+/// every file); a caller about to open or run the file asks here first.
+pub fn mark_of_the_web(archive: &WPath, file: &WPath) -> MarkOfTheWeb {
+    let stream = |p: &WPath| format!("{}:Zone.Identifier", os_path(p));
+    let Ok(zone) = std::fs::read(stream(archive)) else {
+        return MarkOfTheWeb::NotNeeded;
+    };
+    match std::fs::read(stream(file)) {
+        Ok(mark) if mark == zone => MarkOfTheWeb::Copied,
+        _ => MarkOfTheWeb::Missing,
+    }
+}
+
+/// The time of an entry's FILETIME; None for 0 (unknown) and for values a file cannot
+/// carry (past the largest valid FILETIME): the date comes from the archive, and a
+/// hostile one must neither overflow nor fail the extraction.
+fn filetime_to_system(ft: u64) -> Option<std::time::SystemTime> {
     const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+    if ft == 0 || ft > i64::MAX as u64 {
+        return None;
+    }
     let unix = std::time::UNIX_EPOCH;
+    let span = |t: u64| std::time::Duration::new(t / 10_000_000, (t % 10_000_000) as u32 * 100);
     if ft >= EPOCH_DIFF_100NS {
-        unix + std::time::Duration::from_nanos((ft - EPOCH_DIFF_100NS) * 100)
+        unix.checked_add(span(ft - EPOCH_DIFF_100NS))
     } else {
-        unix.checked_sub(std::time::Duration::from_nanos(
-            (EPOCH_DIFF_100NS - ft) * 100,
-        ))
-        .unwrap_or(unix)
+        unix.checked_sub(span(EPOCH_DIFF_100NS - ft))
     }
 }
 
@@ -455,7 +530,20 @@ pub(crate) fn tests_set_attributes(path: &std::path::Path, attrs: u32) {
 /// One pass over the archive in its stored order, for formats that can only be read
 /// front to back (compressed tar, solid 7z). `wanted` picks the entries to hand to `f`
 /// (by locator); `f` gets the item number and the entry's data, and returns false to stop.
+/// A panic in a decoder ends the pass as damage (`E_DAMAGED`).
 pub fn for_each_in_order(
+    archive: &WPath,
+    index: &ArchiveIndex,
+    wanted: &dyn Fn(&Locator) -> Option<usize>,
+    stop: &dyn Fn() -> bool,
+    pause: &dyn Fn() -> bool,
+    password: Option<&super::Password>,
+    f: &mut dyn FnMut(usize, &mut dyn Read) -> Result<bool, i32>,
+) -> Result<(), i32> {
+    super::guarded(|| pass_unguarded(archive, index, wanted, stop, pause, password, f))
+}
+
+fn pass_unguarded(
     archive: &WPath,
     index: &ArchiveIndex,
     wanted: &dyn Fn(&Locator) -> Option<usize>,
@@ -467,24 +555,19 @@ pub fn for_each_in_order(
     check_unchanged(index)?;
     match index.format {
         Format::Rar => {
-            // Its own set for this pass, closed when the pass ends.
+            // Its own set for this pass, closed when the pass ends; opening it stops with
+            // the pass.
             let pool = ZipPool::default();
-            let set = pool.rar_set(
-                archive,
+            let set = pool.rar_set(archive, password, stop)?;
+            super::rar_extract::rar_pass(
+                &set,
+                index.solid,
+                &|k| wanted(&Locator::Rar(k)),
+                stop,
+                pause,
                 password,
-                &std::sync::atomic::AtomicBool::new(false),
-            )?;
-            super::guarded(|| {
-                super::rar_extract::rar_pass(
-                    &set,
-                    index.solid,
-                    &|k| wanted(&Locator::Rar(k)),
-                    stop,
-                    pause,
-                    password,
-                    f,
-                )
-            })
+                f,
+            )
         }
         Format::SevenZ => for_each_7z(archive, wanted, stop, f),
         Format::Zip => {
@@ -519,10 +602,7 @@ pub fn for_each_in_order(
                 #[cfg(test)]
                 ENTRIES_SEEN.with(|n| n.set(n.get() + 1));
                 let mut e = e.map_err(|_| E_DAMAGED)?;
-                let locator = Locator::Tar {
-                    ordinal: ordinal as u64,
-                    data_offset: e.raw_file_position(),
-                };
+                let locator = tar_reader::locator(ordinal, &e);
                 match wanted(&locator) {
                     Some(item) => {
                         remaining -= 1;
@@ -649,6 +729,124 @@ mod tests {
         }
     }
 
+    /// A plain tar holding a GNU sparse file (`holes.bin`: 512 × 'a', a 3 KiB hole, 512 ×
+    /// 'b'; 1 KiB stored) and then `after.txt`. The tar crate cannot write sparse entries,
+    /// so the header is made by hand.
+    fn sparse_tar() -> (Vec<u8>, Vec<u8>) {
+        let mut h = tar::Header::new_gnu();
+        h.set_path("holes.bin").unwrap();
+        h.set_entry_type(tar::EntryType::GNUSparse);
+        h.set_mode(0o644);
+        h.set_size(1024);
+        {
+            let g = h.as_gnu_mut().unwrap();
+            g.sparse[0].set_offset(0);
+            g.sparse[0].set_length(512);
+            g.sparse[1].set_offset(3584);
+            g.sparse[1].set_length(512);
+            g.set_real_size(4096);
+        }
+        h.set_cksum();
+        let mut tar = h.as_bytes().to_vec();
+        tar.extend(std::iter::repeat_n(b'a', 512));
+        tar.extend(std::iter::repeat_n(b'b', 512));
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_ustar();
+        h.set_size(5);
+        h.set_cksum();
+        b.append_data(&mut h, "after.txt", &b"after"[..]).unwrap();
+        tar.extend(b.into_inner().unwrap());
+        let mut expanded = vec![b'a'; 512];
+        expanded.extend(vec![0u8; 3072]);
+        expanded.extend(vec![b'b'; 512]);
+        (tar, expanded)
+    }
+
+    /// Gives `good` bytes, then panics: a decoder bug part way through an entry.
+    struct PanicsPartWay {
+        good: usize,
+    }
+
+    impl Read for PanicsPartWay {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.good == 0 {
+                panic!("a decoder bug");
+            }
+            let n = self.good.min(buf.len());
+            buf[..n].fill(b'x');
+            self.good -= n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn a_panic_while_writing_leaves_no_partial_file() {
+        let t = TempDir::new("x-panic-write");
+        let zp = t.file("t.zip");
+        make_zip(&zp);
+        let ix = index_of(&zp);
+        let mut entry = ix.get(&w("d.txt")).unwrap().clone();
+        entry.entry.size = 1 << 20;
+        let dst = t.file("half.bin");
+        let counters = Counters::default();
+        let hit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            write_entry(
+                &mut PanicsPartWay { good: 1000 },
+                &entry,
+                &wpath(&zp),
+                &wpath(&dst),
+                &Control::default(),
+                &counters,
+            )
+        }));
+        assert!(hit.is_err());
+        assert!(!dst.exists(), "no truncated file under the final name");
+        assert_eq!(counters.bytes_done.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_panic_in_a_pass_is_an_error() {
+        let t = TempDir::new("x-panic-pass");
+        let gp = t.file("t.tgz");
+        {
+            let mut e = flate2::write::GzEncoder::new(
+                std::fs::File::create(&gp).unwrap(),
+                flate2::Compression::default(),
+            );
+            e.write_all(&tar_tree()).unwrap();
+            e.finish().unwrap();
+        }
+        let ix = index_of(&gp);
+        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for_each_in_order(
+                &wpath(&gp),
+                &ix,
+                &|_| Some(0),
+                &|| false,
+                &|| false,
+                None,
+                &mut |_, _| panic!("a decoder bug"),
+            )
+        }));
+        assert_eq!(got.ok(), Some(Err(E_DAMAGED)));
+    }
+
+    #[test]
+    fn sparse_file_in_a_plain_tar_extracts_expanded() {
+        let t = TempDir::new("x-sparse");
+        let (tar, expanded) = sparse_tar();
+        let p = t.file("s.tar");
+        std::fs::write(&p, &tar).unwrap();
+        let ix = index_of(&p);
+        assert_eq!(ix.get(&w("holes.bin")).unwrap().entry.size, 4096);
+        let dst = t.file("holes.bin");
+        extract(&p, "holes.bin", &dst).unwrap();
+        assert!(std::fs::read(&dst).unwrap() == expanded, "holes in place");
+        let dst = t.file("after.txt");
+        extract(&p, "after.txt", &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"after");
+    }
+
     #[test]
     fn extracts_entry_with_metadata() {
         use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
@@ -703,6 +901,29 @@ mod tests {
         );
         assert_eq!(r, Err(E_DAMAGED));
         assert!(!dst.exists());
+    }
+
+    #[test]
+    fn a_hostile_date_extracts_without_one() {
+        let t = TempDir::new("x-hostile-date");
+        let zp = t.file("t.zip");
+        make_zip(&zp);
+        let ix = index_of(&zp);
+        for mtime in [u64::MAX, i64::MAX as u64 + 1, 0x7FFF_FFFF_FFFF_FFFF] {
+            let mut entry = ix.get(&w("d.txt")).unwrap().clone();
+            entry.entry.mtime = mtime;
+            let dst = t.file(&format!("{mtime}.txt"));
+            let r = write_entry(
+                &mut std::io::Cursor::new(b"dd".to_vec()),
+                &entry,
+                &wpath(&zp),
+                &wpath(&dst),
+                &Control::default(),
+                &Counters::default(),
+            );
+            assert_eq!(r, Ok(()), "{mtime:#x}");
+            assert_eq!(std::fs::read(&dst).unwrap(), b"dd");
+        }
     }
 
     #[test]
@@ -801,6 +1022,42 @@ mod tests {
         FAIL_MOTW.with(|f| f.set(false));
         assert_eq!(r, Ok(()));
         assert_eq!(std::fs::read(&dst).unwrap(), b"dd");
+    }
+
+    #[test]
+    fn a_missing_mark_of_the_web_can_be_told() {
+        let t = TempDir::new("x-motw-check");
+        let zp = t.file("dl.zip");
+        make_zip(&zp);
+        std::fs::write(
+            format!("{}:Zone.Identifier", zp.display()),
+            "[ZoneTransfer]\r\nZoneId=3\r\n",
+        )
+        .unwrap();
+        let marked = t.file("marked.txt");
+        extract(&zp, "d.txt", &marked).unwrap();
+        assert_eq!(
+            mark_of_the_web(&wpath(&zp), &wpath(&marked)),
+            MarkOfTheWeb::Copied
+        );
+        let unmarked = t.file("unmarked.txt");
+        FAIL_MOTW.with(|f| f.set(true));
+        let r = extract(&zp, "d.txt", &unmarked);
+        FAIL_MOTW.with(|f| f.set(false));
+        assert_eq!(r, Ok(()), "a copy still extracts it");
+        assert_eq!(
+            mark_of_the_web(&wpath(&zp), &wpath(&unmarked)),
+            MarkOfTheWeb::Missing,
+            "but whoever runs it can tell"
+        );
+        let plain = t.file("plain.zip");
+        make_zip(&plain);
+        let from_plain = t.file("from_plain.txt");
+        extract(&plain, "d.txt", &from_plain).unwrap();
+        assert_eq!(
+            mark_of_the_web(&wpath(&plain), &wpath(&from_plain)),
+            MarkOfTheWeb::NotNeeded
+        );
     }
 
     #[test]

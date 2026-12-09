@@ -124,23 +124,39 @@ fn wpath_of(p: &Path) -> Option<WPath> {
     WPath::parse(&p.to_string_lossy())
 }
 
-/// Runs `f` with a `rars` cancellation token that follows our cancel flag.
-fn with_cancel<T>(cancel: &AtomicBool, f: impl FnOnce(&rars::ReadCancellation) -> T) -> T {
+/// Runs `f` with a `rars` cancellation token that is cancelled once `stop` says so (the
+/// job's own cancel, read on the calling thread). `f` runs on a worker thread while this
+/// one watches; the worker's channel closes however it ends, so a panic in `f` is noticed
+/// at once and goes on here (for `guarded` to catch) instead of leaving a watcher waiting.
+fn with_cancel<T: Send>(
+    stop: &dyn Fn() -> bool,
+    f: impl FnOnce(&rars::ReadCancellation) -> T + Send,
+) -> T {
+    use std::sync::mpsc::RecvTimeoutError;
     let token = rars::ReadCancellation::new();
-    let done = AtomicBool::new(false);
     std::thread::scope(|s| {
-        s.spawn(|| {
-            while !done.load(Ordering::Relaxed) {
-                if cancel.load(Ordering::Relaxed) {
-                    token.cancel();
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let token = &token;
+        let worker = s.spawn(move || {
+            let _ = tx.send(f(token));
         });
-        let result = f(&token);
-        done.store(true, Ordering::Relaxed);
-        result
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(result) => return result,
+                Err(RecvTimeoutError::Timeout) => {
+                    if stop() {
+                        token.cancel();
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    let payload: Box<dyn std::any::Any + Send> = match worker.join() {
+                        Err(p) => p,
+                        Ok(()) => Box::new("the archive reader ended without a result"),
+                    };
+                    std::panic::resume_unwind(payload);
+                }
+            }
+        }
     })
 }
 
@@ -165,13 +181,14 @@ pub(crate) fn first_volume(entered: &Path) -> PathBuf {
 }
 
 /// Opens the archive or volume set `entered` belongs to. Volumes are read in order until
-/// the set ends or a volume is missing (later volumes are not looked for).
+/// the set ends or a volume is missing (later volumes are not looked for). Reading stops
+/// (`E_ABORTED`) once `stop` says so.
 pub(crate) fn open_set(
     entered: &WPath,
     password: Option<&Password>,
-    cancel: &AtomicBool,
+    stop: &dyn Fn() -> bool,
 ) -> Result<RarSet, i32> {
-    with_cancel(cancel, |token| {
+    with_cancel(stop, |token| {
         // The password only for encrypted names: rars also checks it against encrypted
         // files while parsing, and a wrong one must not hide a listing it is not needed for
         // (it is checked again when a file is extracted).
@@ -241,7 +258,8 @@ pub(crate) fn read_rar(
     password: Option<&Password>,
     cancel: &AtomicBool,
 ) -> Result<(Vec<RawEntry>, RarInfo, RarSet), i32> {
-    let (set, members, incomplete) = open_listed(path, password, cancel)?;
+    let stop = || cancel.load(Ordering::Relaxed);
+    let (set, members, incomplete) = open_listed(path, password, &stop)?;
     let mut raw: Vec<RawEntry> = members
         .iter()
         .enumerate()
@@ -291,7 +309,7 @@ pub(crate) fn read_rar(
 pub(crate) fn open_listed(
     path: &WPath,
     password: Option<&Password>,
-    cancel: &AtomicBool,
+    stop: &dyn Fn() -> bool,
 ) -> Result<
     (
         RarSet,
@@ -300,7 +318,7 @@ pub(crate) fn open_listed(
     ),
     i32,
 > {
-    let mut set = open_set(path, password, cancel)?;
+    let mut set = open_set(path, password, stop)?;
     // Members split into a missing volume (or starting in one) cannot be read: list them
     // apart and let the rest be read normally.
     let incomplete = if set.missing.is_some() {
@@ -322,7 +340,7 @@ pub(crate) fn open_listed(
     } else {
         set.archives[0].members().collect()
     };
-    if cancel.load(Ordering::Relaxed) {
+    if stop() {
         return Err(E_ABORTED);
     }
     set.names = members.iter().map(|m| m.meta.name.clone()).collect();
@@ -370,10 +388,9 @@ fn entry(i: usize, m: &rars::ArchiveMember) -> RawEntry {
     } else {
         RawKind::File
     };
-    let mtime = meta.modification_time().map_or(0, |t| {
-        let secs = t.unix_seconds().saturating_add(11_644_473_600).max(0) as u64;
-        secs * 10_000_000 + u64::from(t.nanoseconds() / 100)
-    });
+    let mtime = meta
+        .modification_time()
+        .map_or(0, |t| member_filetime(t.unix_seconds(), t.nanoseconds()));
     let attrs = match meta.attr_source() {
         rars::AttrSource::Dos => {
             (meta.file_attr as u32) & (ATTR_READONLY | ATTR_HIDDEN | ATTR_SYSTEM | ATTR_ARCHIVE)
@@ -390,6 +407,19 @@ fn entry(i: usize, m: &rars::ArchiveMember) -> RawEntry {
         locator: Locator::Rar(i),
         encrypted: meta.is_encrypted,
     }
+}
+
+/// FILETIME (UTC) of a member's Unix time; 0 (no date) before 1601 or past what a
+/// FILETIME holds. The values come from the archive: a hostile one must not overflow.
+fn member_filetime(unix_seconds: i64, nanoseconds: u32) -> u64 {
+    const EPOCH_DIFF: i64 = 11_644_473_600;
+    unix_seconds
+        .checked_add(EPOCH_DIFF)
+        .and_then(|s| u64::try_from(s).ok())
+        .and_then(|s| s.checked_mul(10_000_000))
+        .and_then(|t| t.checked_add(u64::from(nanoseconds / 100)))
+        .filter(|&t| t <= i64::MAX as u64)
+        .unwrap_or(0)
 }
 
 /// A stored name whose encoding is not recorded: UTF-8 if it is valid, else OEM.
@@ -432,6 +462,58 @@ mod tests {
 
     fn fx(name: &str) -> WPath {
         WPath::parse(&rar_fixture(name).to_string_lossy()).unwrap()
+    }
+
+    #[test]
+    fn hostile_dates_give_no_date_instead_of_overflowing() {
+        assert_eq!(member_filetime(0, 0), 116_444_736_000_000_000);
+        assert_eq!(member_filetime(1, 500), 116_444_736_010_000_005);
+        assert_eq!(member_filetime(-11_644_473_601, 0), 0, "before 1601");
+        assert_eq!(member_filetime(i64::MAX, 999_999_999), 0);
+        assert_eq!(member_filetime(i64::MIN, 0), 0);
+        assert_eq!(member_filetime(1_844_674_407_370, 0), 0, "past what fits");
+    }
+
+    /// Runs `f` on a thread of its own and gives its result, or None if it is still
+    /// running after 10 s (a hang).
+    fn within_10s<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10)).ok()
+    }
+
+    #[test]
+    fn with_cancel_returns_when_the_reader_panics() {
+        let got = within_10s(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_cancel(&|| false, |_| -> u32 { panic!("a decoder bug") })
+            }))
+            .is_err()
+        });
+        assert_eq!(got, Some(true), "the panic comes through, nothing hangs");
+    }
+
+    #[test]
+    fn with_cancel_cancels_the_reader_when_told_to_stop() {
+        let got = within_10s(|| {
+            let asked = std::sync::atomic::AtomicUsize::new(0);
+            // The job's stop, read on the calling thread: true from its second look on.
+            let stop = || asked.fetch_add(1, Ordering::Relaxed) >= 1;
+            with_cancel(&stop, |token| {
+                while !token.is_cancelled() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                "cancelled"
+            })
+        });
+        assert_eq!(got, Some("cancelled"));
+    }
+
+    #[test]
+    fn with_cancel_gives_the_result() {
+        assert_eq!(with_cancel(&|| false, |_| 7), 7);
     }
 
     fn list(name: &str, pw: Option<&str>) -> Result<(Vec<RawEntry>, RarInfo), i32> {

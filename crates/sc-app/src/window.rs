@@ -16,8 +16,9 @@ mod drag;
 
 use crate::archive_temp;
 use crate::cmdbar::{self, BUTTONS, BarAction};
-use crate::copy_dialog;
+use crate::copy_dialog::{self, folder_text};
 use crate::copy_window;
+use crate::crash;
 use crate::darkmode::{self, DarkMode, TitleBarStatus, UndocStatus};
 use crate::dialog::{self, DialogColors};
 use crate::drivebar::{self, Drive, DriveInfo, DriveSlot, IconCache, InfoButton};
@@ -27,13 +28,17 @@ use crate::icons::Icons;
 use crate::inline_edit;
 use crate::listview::{self, COL_ATTR, COL_DATE, COL_EXT, COL_NAME, COL_SIZE};
 use crate::menu::{self, Cmd};
+use crate::programs;
 use crate::search::{self, Feed, WM_APP_SEARCH_FEED, WM_APP_SEARCH_GOTO};
 use crate::tabs;
 use crate::theme::Theme;
-use crate::util::{app_icons, copy_str, copy_text, format_filetime, hiword, loword, scale, wide};
+use crate::util::{
+    app_icons, copy_str, copy_text, format_filetime, hiword, loword, scale, shell_path_problem,
+    wide,
+};
 use crate::viewer;
 use sc_core::command::{self, Command};
-use sc_core::compare::{CmpState, TreeDiff, compare_level, diff_tree, dirs_same, name_key};
+use sc_core::compare::{CmpState, TreeDiff, compare_level, diff_tree, dirs_same, pending_pairs};
 use sc_core::copy::{
     self as copy, JobEvent, JobQueue, JobSpec, JobState, Kind, OverwriteMode, Summary, Target,
     names,
@@ -72,12 +77,14 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::UI::Controls::{
     CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_NOTIFYITEMDRAW, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES,
     ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX,
     InitCommonControlsEx, LVIF_IMAGE, LVIF_TEXT, LVITEMW, LVN_BEGINDRAG, LVN_COLUMNCLICK,
     LVN_GETDISPINFOW, LVN_ODFINDITEMW, NM_CUSTOMDRAW, NM_DBLCLK, NM_SETFOCUS, NMCUSTOMDRAW, NMHDR,
-    NMLISTVIEW, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVFINDITEMW, TCN_SELCHANGE, WM_MOUSELEAVE,
+    NMITEMACTIVATE, NMLISTVIEW, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVFINDITEMW, TCN_SELCHANGE,
+    WM_MOUSELEAVE,
 };
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, AreDpiAwarenessContextsEqual,
@@ -107,6 +114,8 @@ const WM_APP_LISTING: u32 = WM_APP + 2;
 const WM_APP_RETHEME: u32 = WM_APP + 3;
 /// Posted when a file operation has finished: drain the operation channel.
 const WM_APP_FILEOP_DONE: u32 = WM_APP + 4;
+/// The files of a search results tab were checked again (see `refresh_feed`).
+const WM_APP_FEED_RESTAT: u32 = WM_APP + 14;
 /// Posted by a directory watcher: wparam = panel, lparam = watcher id.
 const WM_APP_DIRCHANGED: u32 = WM_APP + 5;
 /// Folder size results are waiting in `size_rx`.
@@ -164,8 +173,6 @@ const CDRF_DEFAULT: isize = 0;
 struct NavOpts {
     /// Put the cursor on this name once it shows up.
     focus: Option<Vec<u16>>,
-    /// Re-apply marks by name (refresh).
-    marks: Option<HashSet<Box<[u16]>>>,
     /// Refresh of the folder already shown: swap only when complete, keep scroll.
     quiet: bool,
     /// If the folder no longer exists, go to the nearest existing parent.
@@ -176,6 +183,9 @@ struct NavOpts {
     history_index: Option<usize>,
     /// First visible row to restore when the load is done (session restore).
     scroll_top: Option<usize>,
+    /// Refresh: restore the marks and the cursor's name as they are when the new listing
+    /// is swapped in, not as they were when the refresh started (see `restore_after`).
+    keep_live: bool,
 }
 
 /// A navigation that has been requested but has not produced its first result yet.
@@ -474,6 +484,17 @@ impl TabState {
             .or_else(|| self.lazy.as_ref().map(|(p, _)| p))
     }
 
+    /// The folder on disk for starting programs and consoles: the shown folder, or for a
+    /// folder inside an archive the folder holding the archive.
+    fn disk_folder(&self) -> Option<WPath> {
+        let archive = self
+            .archive
+            .as_ref()
+            .or_else(|| self.pending.as_ref().and_then(|p| p.archive.as_ref()))
+            .map(|l| &l.archive);
+        self.shown_path().map(|p| working_folder(p, archive))
+    }
+
     /// Tab caption: last folder name, or the root itself.
     fn title(&self) -> String {
         if let Some(t) = &self.feed {
@@ -568,6 +589,9 @@ struct OpDone {
     panel: usize,
     focus: Option<Vec<u16>>,
     unmark: bool,
+    /// The folder the panel showed when the operation started: its marks are cleared only
+    /// if it still shows it.
+    base: Option<WPath>,
     outcome: OpOutcome,
 }
 
@@ -575,7 +599,8 @@ struct MainWindow {
     hwnd: Cell<HWND>,
     settings: RefCell<Settings>,
     settings_location: Option<SettingsLocation>,
-    settings_error: Option<String>,
+    /// What went wrong reading or saving the settings, for the About box.
+    settings_error: RefCell<Option<String>>,
     dark: DarkMode,
     theme: RefCell<Theme>,
     dpi_awareness_v2: bool,
@@ -587,6 +612,10 @@ struct MainWindow {
     rx: Receiver<ListEvent>,
     op_tx: Sender<OpDone>,
     op_rx: Receiver<OpDone>,
+    restat_tx: Sender<Restat>,
+    restat_rx: Receiver<Restat>,
+    /// Per panel: the latest check of a search results tab; older results are dropped.
+    restat_token: [Cell<u64>; PANELS],
     size_tx: Sender<SizeEvent>,
     size_rx: Receiver<SizeEvent>,
     info_tx: Sender<(usize, Option<DriveInfo>)>,
@@ -655,6 +684,9 @@ struct MainWindow {
     queue: JobQueue,
     /// Exit is waiting for the cancelled jobs to finish.
     exiting: Cell<bool>,
+    /// Shell operations (`IFileOperation`: F8, rename, F7, copies handed to Windows) not
+    /// finished yet. They run on their own threads, which end with the process.
+    shell_ops: Cell<usize>,
     /// Files edited (F4) from zip archives, to be offered for saving back.
     edit_sessions: RefCell<Vec<Session>>,
     next_edit: Cell<u64>,
@@ -682,6 +714,8 @@ const SYNC_STATUS: &str = "Comparing the folders... (Esc cancels)";
 
 /// A folder present on both sides: its name in the left and in the right panel.
 type NamePair = (Box<[u16]>, Box<[u16]>);
+/// Names of a folder's entries, as marks are kept.
+type NameSet = HashSet<Box<[u16]>>;
 
 /// A folder comparison: the two folders, its token and its cancel flag.
 struct CompareRun {
@@ -779,6 +813,9 @@ struct InlineRename {
     name: Vec<u16>,
     leaf_start: usize,
     old: String,
+    /// The panel showed a zip when the box opened: the rename is an archive edit. Kept so
+    /// that a box ending after a tab switch never renames in another place.
+    in_zip: bool,
 }
 
 pub fn run() -> Result<()> {
@@ -791,11 +828,31 @@ pub fn run() -> Result<()> {
     init_common_controls();
 
     let settings_location = portable::resolve_for_current_process();
+    // Panics are written next to the settings (or to the temp folder) for a bug report.
+    crash::install(
+        settings_location
+            .as_ref()
+            .and_then(|l| l.file.parent().map(|d| d.join("crash.log")))
+            .unwrap_or_else(|| std::env::temp_dir().join("RustCommander-crash.log")),
+    );
     let (settings, settings_error) = match &settings_location {
-        Some(loc) => match Settings::load_or_create(&loc.file) {
-            Ok(s) => (s, None),
-            Err(e) => (Settings::default(), Some(e.to_string())),
-        },
+        // A file that cannot be read is set aside, never saved over, and the user is told.
+        Some(loc) => {
+            let (s, note) = Settings::load_or_set_aside(&loc.file);
+            if let Some(note) = &note {
+                let text = wide(note);
+                // SAFETY: NUL-terminated strings that outlive the call; no window yet.
+                unsafe {
+                    MessageBoxW(
+                        None,
+                        PCWSTR(text.as_ptr()),
+                        APP_TITLE,
+                        MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
+                    );
+                }
+            }
+            (s, note)
+        }
         None => (
             Settings::default(),
             Some("no writable settings location".to_string()),
@@ -815,6 +872,7 @@ pub fn run() -> Result<()> {
     let (tx, rx) = channel();
     let (extract_tx, extract_rx) = channel();
     let (op_tx, op_rx) = channel();
+    let (restat_tx, restat_rx) = channel();
     let (size_tx, size_rx) = channel();
     let (cmp_tx, cmp_rx) = channel();
     let (info_tx, info_rx) = channel();
@@ -823,7 +881,7 @@ pub fn run() -> Result<()> {
         hwnd: Cell::new(HWND::default()),
         settings: RefCell::new(settings),
         settings_location,
-        settings_error,
+        settings_error: RefCell::new(settings_error),
         dark,
         theme: RefCell::new(Theme::new(is_dark, system_dpi)),
         dpi_awareness_v2: is_per_monitor_v2(),
@@ -835,6 +893,9 @@ pub fn run() -> Result<()> {
         rx,
         op_tx,
         op_rx,
+        restat_tx,
+        restat_rx,
+        restat_token: [Cell::new(0), Cell::new(0)],
         size_tx,
         size_rx,
         info_tx,
@@ -875,6 +936,7 @@ pub fn run() -> Result<()> {
         job_rx,
         queue: JobQueue::new(),
         exiting: Cell::new(false),
+        shell_ops: Cell::new(0),
         edit_sessions: RefCell::new(Vec::new()),
         next_edit: Cell::new(1),
         exit_after_saves: Cell::new(false),
@@ -924,7 +986,10 @@ pub fn run() -> Result<()> {
         )
     };
     let hwnd = match created {
-        Ok(hwnd) => hwnd,
+        Ok(hwnd) => {
+            crash::set_main_window(hwnd);
+            hwnd
+        }
         Err(e) => {
             // SAFETY: window creation failed, so the window no longer references the state.
             drop(unsafe { Box::from_raw(state_ptr as *mut MainWindow) });
@@ -1133,6 +1198,13 @@ fn comctl_version() -> Option<(u32, u32)> {
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: the arguments go on as Windows gave them. The guard keeps a panic from
+    // unwinding into Windows, which would end the process (see `crash`).
+    crate::crash::guard(LRESULT(0), || wndproc_unguarded(hwnd, msg, wparam, lparam))
+}
+
+/// The body of `wndproc`, run under its panic guard.
+fn wndproc_unguarded(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // SAFETY: GWLP_USERDATA is either 0 or the MainWindow pointer stored in WM_NCCREATE,
     // which stays valid until WM_NCDESTROY clears it. Only shared references are created,
     // so re-entrant calls are sound. All calls happen on the UI thread.
@@ -1159,6 +1231,22 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
 /// Subclass procedure of both list views: TC-style keys and dark header text.
 /// `id` is the panel index, `refdata` the MainWindow pointer.
 unsafe extern "system" fn list_subclass(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    refdata: usize,
+) -> LRESULT {
+    // SAFETY: the arguments go on as Windows gave them. The guard keeps a panic from
+    // unwinding into Windows, which would end the process (see `crash`).
+    crate::crash::guard(LRESULT(0), || unsafe {
+        list_subclass_unguarded(hwnd, msg, wparam, lparam, id, refdata)
+    })
+}
+
+/// The body of `list_subclass`, run under its panic guard.
+unsafe fn list_subclass_unguarded(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -1209,7 +1297,9 @@ unsafe extern "system" fn list_subclass(
             }
             WM_LBUTTONDBLCLK => app.disarm_slow_click(),
             // The box does not follow the rows: finish the rename before they move.
-            WM_MOUSEWHEEL | WM_VSCROLL | WM_HSCROLL => app.end_inline_rename(true, None),
+            // The rows move under the box: it closes without renaming (Enter or leaving
+            // the box renames).
+            WM_MOUSEWHEEL | WM_VSCROLL | WM_HSCROLL => app.end_inline_rename(false, None),
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 app.disarm_slow_click();
                 // F10 arrives as WM_SYSKEYDOWN without Alt, so check the Alt state: the
@@ -1269,6 +1359,22 @@ unsafe extern "system" fn cmd_edit_subclass(
     id: usize,
     refdata: usize,
 ) -> LRESULT {
+    // SAFETY: the arguments go on as Windows gave them. The guard keeps a panic from
+    // unwinding into Windows, which would end the process (see `crash`).
+    crate::crash::guard(LRESULT(0), || unsafe {
+        cmd_edit_subclass_unguarded(hwnd, msg, wparam, lparam, id, refdata)
+    })
+}
+
+/// The body of `cmd_edit_subclass`, run under its panic guard.
+unsafe fn cmd_edit_subclass_unguarded(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    refdata: usize,
+) -> LRESULT {
     // SAFETY: same contract as list_subclass: shared reference to the live MainWindow,
     // UI thread only.
     unsafe {
@@ -1293,6 +1399,22 @@ unsafe extern "system" fn cmd_edit_subclass(
 
 /// Subclass procedure of the tab strips: custom painting and middle-click close.
 unsafe extern "system" fn tab_subclass(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    refdata: usize,
+) -> LRESULT {
+    // SAFETY: the arguments go on as Windows gave them. The guard keeps a panic from
+    // unwinding into Windows, which would end the process (see `crash`).
+    crate::crash::guard(LRESULT(0), || unsafe {
+        tab_subclass_unguarded(hwnd, msg, wparam, lparam, id, refdata)
+    })
+}
+
+/// The body of `tab_subclass`, run under its panic guard.
+unsafe fn tab_subclass_unguarded(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -1515,6 +1637,13 @@ impl MainWindow {
                 }
                 LRESULT(0)
             }
+            WM_APP_FEED_RESTAT => {
+                let done: Vec<Restat> = self.restat_rx.try_iter().collect();
+                for r in done {
+                    self.on_feed_restat(r);
+                }
+                LRESULT(0)
+            }
             WM_APP_FILEOP_DONE => {
                 let done: Vec<OpDone> = self.op_rx.try_iter().collect();
                 for d in done {
@@ -1555,18 +1684,16 @@ impl MainWindow {
                 }
                 LRESULT(0)
             }
+            // The search dialog leaves what it hands over in `search`; a message from
+            // anyone else finds nothing there.
             WM_APP_SEARCH_GOTO => {
-                // SAFETY: sent synchronously by the search dialog with a pointer to a
-                // WPath that outlives the call.
-                let path = unsafe { (*(lparam.0 as *const WPath)).clone() };
-                self.goto_file(path);
+                if let Some(path) = search::take_goto() {
+                    self.goto_file(path);
+                }
                 LRESULT(0)
             }
             WM_APP_SEARCH_FEED => {
-                // SAFETY: sent synchronously by the search dialog with a pointer to an
-                // Option<Feed> that outlives the call; we take the value out.
-                let feed = unsafe { (*(lparam.0 as *mut Option<Feed>)).take() };
-                if let Some(feed) = feed {
+                if let Some(feed) = search::take_feed() {
                     self.show_feed(feed);
                 }
                 LRESULT(0)
@@ -1687,11 +1814,58 @@ impl MainWindow {
                 // SAFETY: plain forwarding.
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
+            crash::WM_APP_PANICKED if crash::panicked() => {
+                self.after_panic();
+                LRESULT(0)
+            }
+            WM_QUERYENDSESSION => {
+                // Log off, shutdown or an update restart: ask Windows to wait while copies,
+                // shell operations or archive edits are not done. The user sees why and may
+                // still go on; WM_ENDSESSION then stops what it can.
+                let edits = edit_session::pending(&self.edit_sessions.borrow());
+                let jobs = self.copy_jobs.borrow().len();
+                match busy_reason(jobs, self.shell_ops.get(), edits) {
+                    Some(reason) => {
+                        let reason = wide(&reason);
+                        // SAFETY: our top-level window; NUL-terminated text.
+                        unsafe {
+                            let _ = ShutdownBlockReasonCreate(hwnd, PCWSTR(reason.as_ptr()));
+                        }
+                        LRESULT(0)
+                    }
+                    None => LRESULT(1),
+                }
+            }
+            WM_ENDSESSION => {
+                if wparam.0 != 0 {
+                    // The session ends after this returns: stop the copies so they remove
+                    // their unfinished files, and keep the settings.
+                    self.exiting.set(true);
+                    self.cancel_jobs_and_wait(Some(std::time::Duration::from_secs(4)));
+                    let _ = self.save_settings(); // nobody is left to show a failure to
+                }
+                // SAFETY: our top-level window.
+                unsafe {
+                    let _ = ShutdownBlockReasonDestroy(hwnd);
+                }
+                LRESULT(0)
+            }
             WM_CLOSE => {
-                if !self.ask_unsaved_edits() || !self.stop_copy_jobs() {
+                if !self.ask_unsaved_edits() || !self.stop_copy_jobs() || !self.ask_shell_ops() {
                     return LRESULT(0);
                 }
-                self.save_settings();
+                if let Err(e) = self.save_settings() {
+                    let text = wide(&format!("The settings could not be saved:\n{e}"));
+                    // SAFETY: valid owner and NUL-terminated strings.
+                    unsafe {
+                        MessageBoxW(
+                            Some(hwnd),
+                            PCWSTR(text.as_ptr()),
+                            APP_TITLE,
+                            MB_OK | MB_ICONWARNING,
+                        );
+                    }
+                }
                 // SAFETY: plain forwarding (destroys the window).
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
@@ -1821,8 +1995,8 @@ impl MainWindow {
     }
 
     fn layout(&self) {
-        // The rename box is not moved with the rows: finish it first.
-        self.end_inline_rename(true, None);
+        // The rename box is not moved with the rows: close it first, without renaming.
+        self.end_inline_rename(false, None);
         let (width, height) = self.client.get();
         if width <= 0 || height <= 0 {
             return;
@@ -2074,7 +2248,7 @@ impl MainWindow {
         panel.info_busy.set(true);
         let tx = self.info_tx.clone();
         let hwnd_raw = self.hwnd().0 as isize;
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("sc-driveinfo".into())
             .spawn(move || {
                 let info = drivebar::query(&root).or(Some(DriveInfo {
@@ -2086,6 +2260,9 @@ impl MainWindow {
                 let _ = tx.send((idx, info));
                 post(hwnd_raw, WM_APP_DRIVEINFO, 0, 0);
             });
+        if spawned.is_err() {
+            panel.info_busy.set(false); // asked again on the next change
+        }
     }
 
     fn on_drive_info(&self, idx: usize, info: Option<DriveInfo>) {
@@ -2305,7 +2482,10 @@ impl MainWindow {
         (ix.format == sc_core::archive::Format::Zip).then_some((loc, ix))
     }
 
-    /// `p` is an archive's root or a folder inside it (from the cached index).
+    /// `p` is an archive's root or a folder inside it, as far as an index already read
+    /// tells (a panel showing the archive has one). The archive is never indexed here: on
+    /// the UI thread a large one would freeze the window. Unknown counts as not a folder,
+    /// so a typed target without a trailing `\` then names a file, as on disk.
     fn archive_dir_exists(&self, p: &WPath) -> bool {
         let Some(loc) = self.archive_location(p) else {
             return false;
@@ -2314,9 +2494,8 @@ impl MainWindow {
             return true;
         }
         let password = self.password_for(&loc.archive);
-        let no = std::sync::atomic::AtomicBool::new(false);
-        sc_core::archive::index_for(&loc.archive, password.as_ref(), &no)
-            .is_ok_and(|ix| ix.get(&loc.inner).is_some_and(|e| e.entry.is_dir()))
+        sc_core::archive::cached_index(&loc.archive, password.as_ref())
+            .is_some_and(|ix| ix.get(&loc.inner).is_some_and(|e| e.entry.is_dir()))
     }
 
     /// Inside an archive that is not a zip: says so and returns true (nothing is changed).
@@ -2451,25 +2630,15 @@ impl MainWindow {
         let run = self.new_compare_run(left.clone(), right.clone());
         let (token, cancel) = (run.token, run.cancel.clone());
         *self.compare.borrow_mut() = Some(run);
-        let (mut lmap, mut rmap) = {
+        // Folders on both sides: (left name, right name), compared on a worker. Paired the
+        // way `compare_level` pairs them, so `Src` and `src` in a case-sensitive folder are
+        // never crossed.
+        let (mut lmap, mut rmap, pairs) = {
             let (l, r) = (self.panels[0].st(), self.panels[1].st());
-            compare_level(l.model.entries(), r.model.entries())
+            let (lmap, rmap) = compare_level(l.model.entries(), r.model.entries());
+            let pairs: Vec<NamePair> = pending_pairs(l.model.entries(), r.model.entries());
+            (lmap, rmap, pairs)
         };
-        // Folders on both sides: (left name, right name), compared on a worker.
-        let right_names: HashMap<Vec<u32>, Box<[u16]>> = rmap
-            .iter()
-            .filter(|(_, s)| **s == CmpState::Pending)
-            .map(|(n, _)| (name_key(n), n.clone()))
-            .collect();
-        let pairs: Vec<NamePair> = lmap
-            .iter()
-            .filter(|(_, s)| **s == CmpState::Pending)
-            .filter_map(|(n, _)| {
-                right_names
-                    .get(&name_key(n))
-                    .map(|r| (n.clone(), r.clone()))
-            })
-            .collect();
         for (i, map) in [(0, &mut lmap), (1, &mut rmap)] {
             if let Some(old) = self.panels[i].st().cmp.as_ref() {
                 carry_states(map, old);
@@ -2507,7 +2676,7 @@ impl MainWindow {
                 }
             });
         if let Err(e) = spawned {
-            eprintln!("failed to spawn compare thread: {e}");
+            self.set_error(self.active.get(), format!("Compare not started: {e}"));
         }
     }
 
@@ -2786,7 +2955,12 @@ impl MainWindow {
             )
         };
         if answer == IDYES {
-            self.save_edit(id);
+            if !self.save_edit(id) {
+                self.set_error(
+                    self.active.get(),
+                    "The edited file could not be put back into its archive".to_string(),
+                );
+            }
         } else if let Some(s) = self
             .edit_sessions
             .borrow_mut()
@@ -2933,9 +3107,26 @@ impl MainWindow {
             .borrow()
             .iter()
             .any(|s| matches!(s.state, EditState::Saving(_)));
-        if !saving && self.copy_jobs.borrow().is_empty() {
-            self.exit_after_saves.set(false);
-            post(self.hwnd().0 as isize, WM_CLOSE, 0, 0);
+        let other_jobs = self.copy_jobs.borrow().len();
+        // SAFETY: no preconditions; a modal dialog of ours disables the main window.
+        let enabled =
+            unsafe { windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(self.hwnd()) }
+                .as_bool();
+        match exit_after_update(saving, other_jobs, enabled) {
+            ExitStep::Wait => {}
+            ExitStep::Exit => {
+                self.exit_after_saves.set(false);
+                post(self.hwnd().0 as isize, WM_CLOSE, 0, 0);
+            }
+            ExitStep::GiveUp => {
+                self.exit_after_saves.set(false);
+                self.set_error(
+                    self.active.get(),
+                    "The archives were updated. Other work is still open, so the window \
+                     stays: close it when you are ready."
+                        .to_string(),
+                );
+            }
         }
     }
 
@@ -3222,7 +3413,25 @@ impl MainWindow {
             };
             let dir = path.parent().map(|(d, _)| d);
             match done.kind {
-                OpenKind::Run => shell_open(path.clone(), dir.unwrap_or_else(|| path.clone())),
+                OpenKind::Run => {
+                    // A program from an archive runs only when the user says so: the zone
+                    // mark copied from the archive may be missing (the archive had none, or
+                    // writing it failed), and then Windows would not warn.
+                    if runs_code(&shown) {
+                        use sc_core::archive::extract::{MarkOfTheWeb, mark_of_the_web};
+                        let archive = self.panels[idx]
+                            .st()
+                            .archive
+                            .as_ref()
+                            .map(|l| l.archive.clone());
+                        let unmarked = archive
+                            .is_some_and(|a| mark_of_the_web(&a, &path) == MarkOfTheWeb::Missing);
+                        if !self.confirm_run_from_archive(&shown, unmarked) {
+                            continue;
+                        }
+                    }
+                    shell_open(path.clone(), dir.unwrap_or_else(|| path.clone()))
+                }
                 OpenKind::View => {
                     let result = {
                         let theme = self.theme.borrow();
@@ -3408,8 +3617,12 @@ impl MainWindow {
     fn start_showing(&self, idx: usize, pending: Pending, entries: Vec<Entry>) {
         let panel = &self.panels[idx];
         let quiet = pending.opts.quiet;
-        let fallback_row = pending.opts.fallback_row;
         let old_cursor = listview::cursor(panel.list());
+        let fallback_row = if pending.opts.keep_live {
+            old_cursor.or(pending.opts.fallback_row)
+        } else {
+            pending.opts.fallback_row
+        };
         let (count, rewatch) = {
             let mut st = panel.st_mut();
             let rewatch = pending.archive.is_none()
@@ -3462,9 +3675,17 @@ impl MainWindow {
                     }
                 }
             }
+            let same_folder = st.model.path() == Some(&pending.path);
+            let (focus, marks) = restore_after(
+                pending.opts.focus,
+                pending.opts.keep_live,
+                same_folder,
+                st.name_at(old_cursor),
+                st.model.marked_names(),
+            );
             st.model.reset(pending.path, entries);
-            st.focus_after_load = pending.opts.focus;
-            st.marks_after_load = pending.opts.marks;
+            st.focus_after_load = focus;
+            st.marks_after_load = marks;
             st.top_after_load = pending.opts.scroll_top;
             (st.model.row_count(), rewatch)
         };
@@ -3599,6 +3820,10 @@ impl MainWindow {
             }
             Action::OpenArchived => self.open_from_archive(idx, OpenKind::Run),
             Action::Open(file, base) => {
+                if let Some(problem) = shell_path_problem(file.as_wide()) {
+                    self.set_error(idx, format!("Cannot open: {problem}"));
+                    return;
+                }
                 // In a search feed the name is relative: use the file's own folder.
                 let dir = file.parent().map_or(base, |(d, _)| d);
                 shell_open(file, dir)
@@ -3649,19 +3874,18 @@ impl MainWindow {
         }
         let panel = &self.panels[idx];
         let cursor = listview::cursor(panel.list());
-        let (path, name, marks) = {
-            let st = panel.st();
-            let Some(path) = st.model.path().cloned() else {
-                return;
-            };
-            (path, st.name_at(cursor), st.model.marked_names())
+        if !refresh_may_start(panel.st().pending.as_ref().map(|p| p.opts.quiet)) {
+            return;
+        }
+        let Some(path) = panel.st().model.path().cloned() else {
+            return;
         };
         self.navigate(
             idx,
             path,
             NavOpts {
-                focus: focus.or(name),
-                marks: Some(marks),
+                focus,
+                keep_live: true,
                 quiet: true,
                 climb_on_fail: true,
                 fallback_row: cursor,
@@ -3824,7 +4048,9 @@ impl MainWindow {
         })
     }
 
-    fn save_settings(&self) {
+    /// Saves the settings with the current panels and window. A failure is shown in the
+    /// active panel and kept for the About box; the caller gets it too.
+    fn save_settings(&self) -> std::io::Result<()> {
         let sessions = [self.panel_session(0), self.panel_session(1)];
         let placement = self.window_placement();
         let mut s = self.settings.borrow_mut();
@@ -3844,9 +4070,17 @@ impl MainWindow {
             s.window = placement;
         }
         // One small write at exit; the only disk access on the UI thread besides start-up.
-        if let Some(loc) = &self.settings_location {
-            let _ = s.save(&loc.file);
+        let Some(loc) = &self.settings_location else {
+            return Ok(());
+        };
+        let saved = s.save(&loc.file);
+        drop(s);
+        if let Err(e) = &saved {
+            let text = format!("Settings not saved: {e}");
+            self.set_error(self.active.get(), text.clone());
+            *self.settings_error.borrow_mut() = Some(text);
         }
+        saved
     }
 
     // ----- keyboard ------------------------------------------------------------------
@@ -4293,7 +4527,7 @@ impl MainWindow {
             self.invalidate_chrome(0);
             self.invalidate_chrome(1);
         }
-        self.save_settings();
+        let _ = self.save_settings(); // a failure is shown by save_settings
     }
 
     fn show_about(&self) {
@@ -4387,45 +4621,81 @@ impl MainWindow {
     }
 
     /// Refresh of a search feed: drop entries that no longer exist and update the rest
-    /// (after a delete, move or rename). Very large feeds are left as they are.
+    /// (after a delete, move or rename). Very large feeds are left as they are. The files
+    /// are checked on a worker thread: thousands of attribute reads (on a share, slow
+    /// ones) must not freeze the window. The result comes back as `WM_APP_FEED_RESTAT`
+    /// (`on_feed_restat`).
     fn refresh_feed(&self, idx: usize, focus: Option<Vec<u16>>) {
         const MAX_RESTAT: usize = 20_000;
-        let panel = &self.panels[idx];
-        let list = panel.list();
-        let cursor = listview::cursor(list);
-        let (base, entries, name, marks) = {
-            let st = panel.st();
+        let (base, names) = {
+            let st = self.panels[idx].st();
             let Some(base) = st.model.path().cloned() else {
                 return;
             };
             if st.model.entries().len() > MAX_RESTAT {
                 return;
             }
-            (
-                base,
-                st.model.entries().to_vec(),
-                st.name_at(cursor),
-                st.model.marked_names(),
-            )
+            let names: Vec<Box<[u16]>> =
+                st.model.entries().iter().map(|e| e.name.clone()).collect();
+            (base, names)
         };
-        let entries: Vec<Entry> = entries
-            .into_iter()
-            .filter_map(|e| stat_entry(&base, &e.name))
-            .collect();
-        // A renamed file shows up under its new name if the caller told us about it.
-        let mut entries = entries;
-        if let Some(f) = &focus
-            && !entries.iter().any(|e| *e.name == **f)
-            && let Some(e) = stat_entry(&base, f)
-        {
-            entries.push(e);
+        let token = self.restat_token[idx].get() + 1;
+        self.restat_token[idx].set(token);
+        let tx = self.restat_tx.clone();
+        let hwnd_raw = self.hwnd().0 as isize;
+        let _ = std::thread::Builder::new()
+            .name("sc-feed-restat".into())
+            .spawn(move || {
+                let mut entries: Vec<Entry> =
+                    names.iter().filter_map(|n| stat_entry(&base, n)).collect();
+                // A renamed file shows up under its new name if the caller told us about it.
+                if let Some(f) = &focus
+                    && !entries.iter().any(|e| *e.name == **f)
+                    && let Some(e) = stat_entry(&base, f)
+                {
+                    entries.push(e);
+                }
+                let _ = tx.send(Restat {
+                    panel: idx,
+                    token,
+                    base,
+                    entries,
+                    focus,
+                });
+                post(hwnd_raw, WM_APP_FEED_RESTAT, 0, 0);
+            });
+    }
+
+    /// The checked files of a search results tab: shown if the tab still shows those
+    /// results and no newer check was started. Marks and the cursor's name are taken from
+    /// the panel as it is now (see `restore_after`).
+    fn on_feed_restat(&self, r: Restat) {
+        let Restat {
+            panel: idx,
+            token,
+            base,
+            entries,
+            focus,
+        } = r;
+        if token != self.restat_token[idx].get() {
+            return;
         }
+        let panel = &self.panels[idx];
+        let list = panel.list();
+        let cursor = listview::cursor(list);
         let count = {
             let mut st = panel.st_mut();
+            if st.feed.is_none() || st.model.path() != Some(&base) {
+                return;
+            }
+            let (name, marks) = (st.name_at(cursor), st.model.marked_names());
             st.model.reset(base, entries);
             st.model.mark_names(&marks);
-            st.model.row_count()
+            let count = st.model.row_count();
+            drop(st);
+            (count, name)
         };
+        let (count, name) = count;
         listview::set_count(list, count, true);
         let target = focus.or(name);
         let row = target
@@ -4557,18 +4827,22 @@ impl MainWindow {
             return;
         }
         let active = panel.active_tab.get();
+        // The active index is right for the list without `tab` before the tab goes: the
+        // tab control notifies while it deletes, and the handler reads the active tab.
         if tab == active {
-            // Dropping the state stops its watcher and any listing (generation check).
-            panel.tabs.borrow_mut().remove(tab);
-            tabs::delete(panel.tab_strip.get(), tab);
             panel.active_tab.set(tab.min(count - 2));
+            // Dropping the state stops its watcher and any listing (generation check).
+            let gone = panel.tabs.borrow_mut().remove(tab);
+            drop(gone);
+            tabs::delete(panel.tab_strip.get(), tab);
             self.show_active_tab(idx);
         } else {
-            panel.tabs.borrow_mut().remove(tab);
-            tabs::delete(panel.tab_strip.get(), tab);
             if tab < active {
                 panel.active_tab.set(active - 1);
             }
+            let gone = panel.tabs.borrow_mut().remove(tab);
+            drop(gone);
+            tabs::delete(panel.tab_strip.get(), tab);
             tabs::set_current(panel.tab_strip.get(), panel.active_tab.get());
             invalidate(panel.tab_strip.get());
         }
@@ -4867,10 +5141,23 @@ impl MainWindow {
         .filter(|s| !s.is_empty())
     }
 
+    /// The items a question is about: one by name, several by count with the first few
+    /// names, so a stray mark shows before it is acted on.
     fn describe(names: &[Vec<u16>]) -> String {
+        const SHOWN: usize = 3;
+        let quoted = |n: &Vec<u16>| format!("\"{}\"", String::from_utf16_lossy(n));
         match names {
-            [one] => format!("\"{}\"", String::from_utf16_lossy(one)),
-            many => format!("{} items", many.len()),
+            [one] => quoted(one),
+            many => {
+                let first: Vec<String> = many.iter().take(SHOWN).map(quoted).collect();
+                let more = many.len().saturating_sub(SHOWN);
+                let tail = if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                };
+                format!("{} items ({}{tail})", many.len(), first.join(", "))
+            }
         }
     }
 
@@ -4897,23 +5184,18 @@ impl MainWindow {
         let Some((base, names)) = self.selection(idx) else {
             return;
         };
-        let other = self.panels[1 - idx]
-            .st()
-            .model
-            .path()
-            .map(|p| folder_text(&p.to_string()))
-            .unwrap_or_default();
+        let other = self.panels[1 - idx].st().model.path().cloned();
         let archive = self.panels[idx].st().archive.clone();
         self.copy_or_move_items(
             CopyItems::listed(idx, base, names, archive),
             is_move,
-            &other,
+            other.as_ref(),
         );
     }
 
     /// The F5/F6 dialog for `items` with `default_target` filled in, then the job: shared by
     /// the keys and by drops into a panel.
-    fn copy_or_move_items(&self, items: CopyItems, is_move: bool, default_target: &str) {
+    fn copy_or_move_items(&self, items: CopyItems, is_move: bool, default_target: Option<&WPath>) {
         if self.exiting.get() {
             return; // exit is waiting for the running jobs to stop
         }
@@ -4930,7 +5212,9 @@ impl MainWindow {
             self.set_error(idx, only_zip_text());
             return;
         }
-        let other = default_target;
+        let other = default_target
+            .map(|p| folder_text(&p.to_string()))
+            .unwrap_or_default();
         let verb = if is_move { "Move" } else { "Copy" };
         let (files, folders) = if listed {
             self.count_kinds(idx, &names)
@@ -4953,7 +5237,7 @@ impl MainWindow {
             &copy_dialog::CopyDialogInit {
                 title: verb,
                 prompt: &prompt,
-                target: other,
+                target: &other,
                 history: &history,
                 mask: copy_dialog::DEFAULT_MASK,
                 mode: OverwriteMode::default(),
@@ -4970,6 +5254,15 @@ impl MainWindow {
             && listed
             && let Some(new_name) = copy_dialog::case_only_rename(&choice.target, &names)
         {
+            // Inside a zip it is an archive edit; the shell would get a path into the zip.
+            if let Some((loc, ix)) = self.zip_panel(idx) {
+                let old = &names[0];
+                let old_inner: Vec<u16> = inner_join(&loc, old).encode_utf16().collect();
+                let is_dir = ix.get(&old_inner).is_some_and(|e| e.entry.is_dir());
+                let new = String::from_utf16_lossy(&new_name);
+                self.start_archive_edit(idx, &loc, vec![rename_change(&loc, old, &new, is_dir)]);
+                return;
+            }
             let op = FileOp::Rename {
                 source: base.join(&names[0]).as_wide().to_vec(),
                 new_name: new_name.clone(),
@@ -4977,10 +5270,13 @@ impl MainWindow {
             self.run_op(idx, op, Some(new_name), false);
             return;
         }
-        let input = copy_dialog::absolutize(&choice.target, &base);
+        let typed = names::expand_vars(&choice.target, &|v| std::env::var(v).ok());
+        let input = copy_dialog::absolutize(&typed, &base);
         // A folder inside an archive counts as a folder (it is not one on disk).
         let is_dir = |p: &WPath| wpath_is_dir(p) || self.archive_dir_exists(p);
-        let target = match names::resolve_target(&input, &base, &sources, &is_dir) {
+        let resolved = names::resolve_target(&input, &base, &sources, &is_dir)
+            .and_then(|t| copy_dialog::exact_target(t, &choice.target, default_target));
+        let target = match resolved {
             Ok(t) => t,
             Err(e) => {
                 self.set_error(idx, format!("{verb}: {e}"));
@@ -5037,7 +5333,7 @@ impl MainWindow {
             target_archive,
             archive_edit: None,
             target,
-            mask: MaskSet::parse(&choice.mask),
+            mask: MaskSet::parse_names(&choice.mask),
             mode: choice.mode,
         };
         let job = self.start_copy_job(idx, base, spec, choice.queue);
@@ -5211,7 +5507,7 @@ impl MainWindow {
                 Some(self.hwnd()),
                 PCWSTR(text.as_ptr()),
                 APP_TITLE,
-                MB_YESNO | MB_ICONWARNING,
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
             )
         };
         if answer != IDYES {
@@ -5223,6 +5519,89 @@ impl MainWindow {
         unsafe {
             let _ = SetWindowTextW(self.hwnd(), PCWSTR(title.as_ptr()));
         }
+        self.cancel_jobs_and_wait(None);
+        true
+    }
+
+    /// A bug (a panic) was caught on the UI thread: the window's state may be half
+    /// updated, so it is not used further. Says so, stops the running copies (they remove
+    /// their unfinished files) and closes without saving the settings.
+    fn after_panic(&self) {
+        let log = crash::log_path().map_or_else(String::new, |p| {
+            format!("\n\nDetails were written to {}.", p.display())
+        });
+        let text = wide(&format!(
+            "Rust Commander ran into an internal error and will close. Running copies are \
+             stopped and their unfinished files removed.{log}"
+        ));
+        // SAFETY: valid owner and NUL-terminated strings.
+        unsafe {
+            MessageBoxW(
+                Some(self.hwnd()),
+                PCWSTR(text.as_ptr()),
+                APP_TITLE,
+                MB_OK | MB_ICONERROR,
+            );
+        }
+        self.exiting.set(true);
+        self.cancel_jobs_and_wait(Some(std::time::Duration::from_secs(10)));
+        // SAFETY: our own window, destroyed on the thread that created it.
+        unsafe {
+            let _ = DestroyWindow(self.hwnd());
+        }
+    }
+
+    /// Asks before running `name`, a program extracted from an archive. `unmarked`: the
+    /// archive is marked as downloaded from the internet and the copy could not be.
+    fn confirm_run_from_archive(&self, name: &str, unmarked: bool) -> bool {
+        let warning = if unmarked {
+            "\n\nThe archive came from the internet, and this copy could not be marked so: \
+             Windows will not warn about it either."
+        } else {
+            ""
+        };
+        let text = wide(&format!(
+            "{name} comes from an archive and runs as a program. Run it?{warning}"
+        ));
+        // SAFETY: valid owner and NUL-terminated strings; no borrow is held.
+        let answer = unsafe {
+            MessageBoxW(
+                Some(self.hwnd()),
+                PCWSTR(text.as_ptr()),
+                APP_TITLE,
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+            )
+        };
+        answer == IDYES
+    }
+
+    /// Exit while shell operations run (a delete, a rename, a copy handed to Windows):
+    /// they end with the process, midway. True when the user wants to exit anyway.
+    fn ask_shell_ops(&self) -> bool {
+        let n = self.shell_ops.get();
+        if n == 0 {
+            return true;
+        }
+        let text = wide(&format!(
+            "{n} operation(s) run by Windows (delete, rename, copy) are not finished. \
+             Exiting now stops them midway. Exit anyway?"
+        ));
+        // SAFETY: valid HWND and NUL-terminated strings.
+        let answer = unsafe {
+            MessageBoxW(
+                Some(self.hwnd()),
+                PCWSTR(text.as_ptr()),
+                APP_TITLE,
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+            )
+        };
+        answer == IDYES
+    }
+
+    /// Cancels every copy job and pumps messages until they are gone (they remove their
+    /// unfinished files first), or `limit` has passed.
+    fn cancel_jobs_and_wait(&self, limit: Option<std::time::Duration>) {
+        let started = std::time::Instant::now();
         let windows: Vec<HWND> = self.copy_jobs.borrow().values().map(|j| j.hwnd).collect();
         for h in windows {
             copy_window::cancel(h);
@@ -5232,7 +5611,8 @@ impl MainWindow {
         // SAFETY: a plain message pump on the UI thread, like the main loop. A WM_QUIT is
         // held until the jobs are done, then put back for the main loop.
         unsafe {
-            while !self.copy_jobs.borrow().is_empty() {
+            while !self.copy_jobs.borrow().is_empty() && limit.is_none_or(|l| started.elapsed() < l)
+            {
                 MsgWaitForMultipleObjects(None, false, 100, QS_ALLINPUT);
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_QUIT {
@@ -5255,14 +5635,13 @@ impl MainWindow {
                 PostQuitMessage(code);
             }
         }
-        true
     }
 
     /// Puts an F5/F6 target first in the history and saves it at once (like the command
     /// line history), so it survives a crash.
     fn remember_copy_target(&self, target: &str) {
         push_copy_history(&mut self.settings.borrow_mut().copy_history, target);
-        self.save_settings();
+        let _ = self.save_settings(); // a failure is shown by save_settings
     }
 
     /// Shift+F6, or a slow second click on the cursor row: rename the item under the
@@ -5346,6 +5725,7 @@ impl MainWindow {
                     name,
                     leaf_start,
                     old,
+                    in_zip: self.zip_panel(idx).is_some(),
                 });
             }
             Err(e) => self.set_error(idx, format!("Rename: {}", e.message().trim_end())),
@@ -5380,15 +5760,21 @@ impl MainWindow {
         if !accept || new.is_empty() || new == r.old {
             return;
         }
-        if !inline_edit::is_valid_name(new) {
+        if let Err(problem) = inline_edit::check_name(new) {
+            self.set_error(r.panel, format!("Rename: {problem}"));
+            return;
+        }
+        let shown = self.panels[r.panel].st().model.path().cloned();
+        let zip = self.zip_panel(r.panel);
+        if !rename_applies(shown.as_ref(), &r.base) || zip.is_some() != r.in_zip {
             self.set_error(
                 r.panel,
-                "Rename: a name cannot contain \\ / : * ? \" < > |".into(),
+                "Rename: not done, the panel shows another folder now".to_string(),
             );
             return;
         }
         let new_w: Vec<u16> = new.encode_utf16().collect();
-        if let Some((loc, ix)) = self.zip_panel(r.panel) {
+        if let Some((loc, ix)) = zip {
             let old_inner: Vec<u16> = inner_join(&loc, &r.name).encode_utf16().collect();
             let is_dir = ix.get(&old_inner).is_some_and(|e| e.entry.is_dir());
             if zip_rename_clash(&loc, &ix, &r.name, new) {
@@ -5650,11 +6036,8 @@ impl MainWindow {
                 return;
             };
             let name = name.trim().to_string();
-            if name.is_empty() || !inline_edit::is_valid_name(&name) {
-                self.set_error(
-                    idx,
-                    "New folder: a name cannot contain \\ / : * ? \" < > |".into(),
-                );
+            if let Err(problem) = inline_edit::check_name(&name) {
+                self.set_error(idx, format!("New folder: {problem}"));
                 return;
             }
             let inner = inner_join(&loc, &name.encode_utf16().collect::<Vec<u16>>());
@@ -5671,8 +6054,13 @@ impl MainWindow {
         let Some(name) = self.ask("New folder", "Folder name:", "", None) else {
             return;
         };
+        let name = name.trim();
         if name.contains(['\\', '/']) {
             self.set_error(idx, "New folder: nested paths are not supported yet".into());
+            return;
+        }
+        if let Err(problem) = inline_edit::check_name(name) {
+            self.set_error(idx, format!("New folder: {problem}"));
             return;
         }
         let name_w: Vec<u16> = name.encode_utf16().collect();
@@ -5707,7 +6095,7 @@ impl MainWindow {
                     Some(self.hwnd()),
                     PCWSTR(text.as_ptr()),
                     w!("Delete"),
-                    MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON1,
+                    MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
                 )
             };
             if answer == IDOK {
@@ -5756,13 +6144,22 @@ impl MainWindow {
     /// are refreshed; `focus` puts the cursor on that name in panel `idx`; `unmark`
     /// clears the marks in panel `idx` after success.
     fn run_op(&self, idx: usize, op: FileOp, focus: Option<Vec<u16>>, unmark: bool) {
+        // The shell takes plain paths: refuse what it would misread rather than let it act
+        // on another item (`report.` read as `report`) or fail as a whole.
+        if let Some(problem) = op_paths(&op).find_map(shell_path_problem) {
+            self.set_error(idx, format!("Not done: {problem}"));
+            return;
+        }
         let hwnd_raw = self.hwnd().0 as isize;
         let tx = self.op_tx.clone();
+        let base = self.panels[idx].st().model.path().cloned();
+        self.shell_ops.set(self.shell_ops.get() + 1);
         fileop::spawn(op, hwnd_raw, move |outcome| {
             let _ = tx.send(OpDone {
                 panel: idx,
                 focus,
                 unmark,
+                base,
                 outcome,
             });
             post(hwnd_raw, WM_APP_FILEOP_DONE, 0, 0);
@@ -5770,18 +6167,43 @@ impl MainWindow {
     }
 
     fn on_op_done(&self, done: OpDone) {
+        self.shell_ops.set(self.shell_ops.get().saturating_sub(1));
         let idx = done.panel;
         // Free space changed (both panels may show the same volume).
         self.request_drive_info(0);
         self.request_drive_info(1);
-        if done.unmark && done.outcome == OpOutcome::Done {
-            self.panels[idx].st_mut().model.unmark_all();
+        let finished = matches!(done.outcome, OpOutcome::Done | OpOutcome::Partial(_));
+        if done.unmark && finished {
+            let mut st = self.panels[idx].st_mut();
+            if st.model.path() == done.base.as_ref() {
+                st.model.unmark_all();
+            }
         }
         self.refresh_focus(idx, done.focus);
         self.refresh(1 - idx);
-        if let OpOutcome::Failed(hr) = done.outcome {
-            let msg = windows::core::Error::from_hresult(HRESULT(hr)).message();
-            self.set_error(idx, format!("Operation failed: {}", msg.trim_end()));
+        match &done.outcome {
+            OpOutcome::Failed(hr) => {
+                let msg = windows::core::Error::from_hresult(HRESULT(*hr)).message();
+                self.set_error(idx, format!("Operation failed: {}", msg.trim_end()));
+            }
+            OpOutcome::Partial(left_out) => {
+                let names: Vec<String> = left_out
+                    .iter()
+                    .map(|p| {
+                        let w = WPath::parse(&String::from_utf16_lossy(p));
+                        w.and_then(|w| w.parent().map(|(_, n)| String::from_utf16_lossy(&n)))
+                            .unwrap_or_else(|| String::from_utf16_lossy(p))
+                    })
+                    .collect();
+                self.set_error(
+                    idx,
+                    format!(
+                        "Left out, no longer there: {} (the rest was done)",
+                        names.join(", ")
+                    ),
+                );
+            }
+            OpOutcome::Done | OpOutcome::Aborted => {}
         }
     }
 
@@ -5800,31 +6222,52 @@ impl MainWindow {
         }
         let panel = &self.panels[idx];
         let cursor = listview::cursor(panel.list());
-        let paths: Vec<Vec<u16>> = {
+        let (mut paths, under_cursor): (Vec<Vec<u16>>, Vec<Vec<u16>>) = {
             let st = panel.st();
             let Some(base) = st.model.path() else {
                 return;
             };
-            let names: Vec<Vec<u16>> = match cursor {
-                Some(r) if st.model.is_marked(r) => st
-                    .model
-                    .marked_names()
-                    .into_iter()
-                    .map(|n| n.to_vec())
-                    .collect(),
-                _ => st.name_at(cursor).into_iter().collect(),
+            let full = |names: Vec<Vec<u16>>| -> Vec<Vec<u16>> {
+                names
+                    .iter()
+                    .map(|n| base.join(n).as_wide().to_vec())
+                    .collect()
             };
-            names
-                .iter()
-                .map(|n| base.join(n).as_wide().to_vec())
-                .collect()
+            let under_cursor = full(st.name_at(cursor).into_iter().collect());
+            let paths = match cursor {
+                Some(r) if st.model.is_marked(r) => full(
+                    st.model
+                        .marked_names()
+                        .into_iter()
+                        .map(|n| n.to_vec())
+                        .collect(),
+                ),
+                _ => under_cursor.clone(),
+            };
+            (paths, under_cursor)
         };
+        if let Some(problem) = paths.iter().find_map(|p| shell_path_problem(p)) {
+            self.set_error(idx, format!("Context menu: {problem}"));
+            return;
+        }
+        // Marked search results can lie in several folders; one menu cannot act on them.
+        if !contextmenu::one_folder(&paths) {
+            paths = under_cursor;
+            self.set_error(
+                idx,
+                "The marked items are in different folders: \
+                 this menu is for the item under the cursor only"
+                    .to_string(),
+            );
+        }
         if paths.is_empty() {
             return;
         }
         let extended = key_down(VK_SHIFT);
         let result = contextmenu::show(self.hwnd(), &paths, pt, extended, &|h| {
-            *self.menu_handler.borrow_mut() = h;
+            // The old handler is released after the borrow ends: its Release may re-enter.
+            let old = self.menu_handler.replace(h);
+            drop(old);
         });
         if let Err(e) = result
             && e.code() != HRESULT(0x800704C7_u32 as i32)
@@ -6085,10 +6528,14 @@ impl MainWindow {
                 self.panels[idx].st_mut().error = Some(format!("cd: not a valid path: {target}"));
                 self.invalidate_chrome(idx);
             }
-            Command::Run { program, args } => launch(program, args, line, dir, keep_open),
+            Command::Run { program, args } => {
+                // A folder inside an archive is no working folder: the archive's is.
+                let disk = self.panels[idx].st().disk_folder().unwrap_or(dir);
+                launch(program, args, line, disk, keep_open)
+            }
         }
         // Persist at once so the history survives a crash or a killed process.
-        self.save_settings();
+        let _ = self.save_settings(); // a failure is shown by save_settings
     }
 
     /// A printable character typed in a panel: appended to the command line.
@@ -6253,7 +6700,9 @@ impl MainWindow {
             Cmd::Refresh => self.refresh(idx),
             Cmd::Options => self.show_settings(),
             Cmd::DarkMode => self.toggle_dark(),
-            Cmd::SaveSettings => self.save_settings(),
+            Cmd::SaveSettings => {
+                let _ = self.save_settings(); // a failure is shown by save_settings
+            }
             Cmd::About => self.show_about(),
             Cmd::CompareFolders => self.toggle_compare(idx),
             Cmd::SyncFolders => self.start_sync(idx),
@@ -6261,9 +6710,10 @@ impl MainWindow {
         }
     }
 
-    /// F11 / F12: a cmd or PowerShell window in the active tab's folder.
+    /// F11 / F12: a cmd or PowerShell window in the active tab's folder (on disk).
     fn open_shell(&self, idx: usize, powershell: bool) {
-        if let Some(dir) = self.panels[idx].st().shown_path().cloned() {
+        let dir = self.panels[idx].st().disk_folder();
+        if let Some(dir) = dir {
             open_console(dir, powershell);
         }
     }
@@ -6304,7 +6754,7 @@ impl MainWindow {
         let Some(text) = self.ask(title, prompt, "*.*", None) else {
             return;
         };
-        let masks = MaskSet::parse(&text);
+        let masks = MaskSet::parse_names(&text);
         self.change_marks(idx, |m| {
             m.set_marks_where(select, |e| !e.is_dir() && masks.matches(&e.name))
         });
@@ -6456,7 +6906,7 @@ impl MainWindow {
             listview::invalidate(list);
             self.invalidate_chrome(idx);
         }
-        self.save_settings();
+        let _ = self.save_settings(); // a failure is shown by save_settings
     }
 
     /// Dark <-> Normal: switches between the dark and the light theme explicitly.
@@ -6470,7 +6920,7 @@ impl MainWindow {
         self.refresh_theme(true);
         self.invalidate_chrome(0);
         self.invalidate_chrome(1);
-        self.save_settings();
+        let _ = self.save_settings(); // a failure is shown by save_settings
     }
 
     fn drag_splitter(&self, x: i32) {
@@ -6532,10 +6982,16 @@ impl MainWindow {
             LVN_ODFINDITEMW => {
                 // SAFETY: code identifies an NMLVFINDITEMW; psz is a NUL-terminated
                 // string owned by the control for the duration of the notification.
-                let (find, prefix) = unsafe {
-                    let find = &*(lparam.0 as *const NMLVFINDITEMW);
-                    (find, find.lvfi.psz.as_wide())
-                };
+                let find = unsafe { &*(lparam.0 as *const NMLVFINDITEMW) };
+                // Only a search by text has a string to read (typing in the list).
+                use windows::Win32::UI::Controls::{LVFI_PARTIAL, LVFI_STRING};
+                if find.lvfi.flags.0 & (LVFI_STRING.0 | LVFI_PARTIAL.0) == 0
+                    || find.lvfi.psz.is_null()
+                {
+                    return LRESULT(-1);
+                }
+                // SAFETY: as above; the flags say psz is set, and it is not null.
+                let prefix = unsafe { find.lvfi.psz.as_wide() };
                 let start = find.iStart.max(0) as usize;
                 let Some(st) = self.panels[idx].try_st() else {
                     return LRESULT(-1);
@@ -6551,7 +7007,14 @@ impl MainWindow {
                 let nm = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
                 self.set_sort_column(idx, nm.iSubItem.max(0) as usize);
             }
-            NM_DBLCLK => self.open_cursor(idx),
+            NM_DBLCLK => {
+                // SAFETY: a list view's NM_DBLCLK comes with an NMITEMACTIVATE.
+                let item = unsafe { (*(lparam.0 as *const NMITEMACTIVATE)).iItem };
+                let cursor = listview::cursor(self.panels[idx].list());
+                if double_clicked_row(item, cursor).is_some() {
+                    self.open_cursor(idx);
+                }
+            }
             LVN_BEGINDRAG => {
                 // SAFETY: code identifies an NMLISTVIEW.
                 let nm = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
@@ -6823,7 +7286,7 @@ impl MainWindow {
                 "NO (manifest problem)"
             },
         );
-        if let Some(err) = &self.settings_error {
+        if let Some(err) = self.settings_error.borrow().as_ref() {
             text.push_str(&format!("\r\nSettings error: {err}"));
         }
         text
@@ -7018,6 +7481,7 @@ fn spawn_archive_listing(
         current,
         ..
     } = req;
+    let fail_tx = tx.clone();
     let spawned = std::thread::Builder::new()
         .name("sc-archive-list".into())
         .spawn(move || {
@@ -7059,8 +7523,17 @@ fn spawn_archive_listing(
                 }
             }
         });
-    if let Err(e) = spawned {
-        eprintln!("failed to spawn archive listing thread: {e}");
+    // No thread: the tab hears of it like of any failed listing, instead of loading forever.
+    if spawned.is_err() {
+        const E_OUTOFMEMORY: i32 = 0x8007_000E_u32 as i32;
+        let failed = ListEvent::Failed {
+            tag,
+            generation,
+            hresult: E_OUTOFMEMORY,
+        };
+        if fail_tx.send(failed).is_ok() {
+            post(hwnd_raw, WM_APP_LISTING, 0, 0);
+        }
     }
 }
 
@@ -7150,14 +7623,22 @@ fn stat_entry(base: &WPath, name: &[u16]) -> Option<Entry> {
     Some(Entry::new(name, size, mtime, data.dwFileAttributes))
 }
 
-/// Starts `program` with `args` on a separate thread (ShellExecute can block). Windows
-/// shows its own error message if the program cannot be started.
+/// Starts `program` (F4's editor) with `args` on a separate thread (ShellExecute can
+/// block), by its full path: a bare name is never looked up in `dir`, the folder of the
+/// file being edited (see `programs`). Windows shows its own error message if the
+/// program cannot be started.
 fn run_program(program: String, args: String, dir: Option<WPath>) {
     let _ = std::thread::Builder::new()
         .name("sc-run".into())
         .spawn(move || {
             let _com = ComApartment::init_sta();
-            let program = wide(&program);
+            let Some(full) = programs::locate(&program, None) else {
+                error_box(&format!(
+                    "Cannot find the editor {program}.\nGive its full path in the settings."
+                ));
+                return;
+            };
+            let program = wide(&full);
             let args = wide(&args);
             let dir = dir.map(|d| d.to_wide_nul());
             // SAFETY: NUL-terminated strings that outlive the call.
@@ -7245,8 +7726,12 @@ fn shell_execute(file: &str, params: &str, dir: &WPath, show_errors: bool) -> Re
 }
 
 /// Starts a command line program in `dir` on a separate thread (ShellExecute can block).
-/// A program that cannot be found is retried as a cmd.exe command (`dir`, `echo`, ...),
-/// in a console that stays open so the output can be read. `keep_open` goes there directly.
+/// The program is started by its full path: a bare name from the system folders, `PATH`
+/// or App Paths, never from `dir`, where a file of that name may have been planted; only
+/// a name with a folder part (`.\tool`) is taken from `dir`. A URL or protocol
+/// (`https:`, `ms-settings:`) is handed to the shell as typed. Anything else is retried as
+/// a cmd.exe command (`dir`, `echo`, ...), in a console that stays open so the output can
+/// be read. `keep_open` goes there directly.
 fn launch(program: String, args: String, line: String, dir: WPath, keep_open: bool) {
     const NOT_FOUND: [u32; 2] = [0x8007_0002, 0x8007_0003]; // file / path not found
     const CANCELLED: u32 = 0x8007_04C7; // ERROR_CANCELLED (UAC prompt refused)
@@ -7254,35 +7739,25 @@ fn launch(program: String, args: String, line: String, dir: WPath, keep_open: bo
         .name("sc-cmdline".into())
         .spawn(move || {
             let _com = ComApartment::init_sta();
-            if !keep_open {
-                // A program given relative to the panel folder ("tool.exe", "bin\x.exe"):
-                // ShellExecute would look in our own current directory instead.
-                let program = match command::resolve_dir(&dir, &program) {
-                    Some(p) if WPath::parse(&program).is_none() && path_exists(&p) => p.to_string(),
-                    _ => program,
-                };
+            let target = programs::locate(&program, Some(&dir))
+                .or_else(|| program.contains(':').then(|| program.clone()));
+            if let Some(program) = target.filter(|_| !keep_open) {
                 match shell_execute(&program, &args, &dir, false) {
                     Ok(()) => return,
                     Err(e) if NOT_FOUND.contains(&(e.code().0 as u32)) => {}
                     Err(e) if e.code().0 as u32 == CANCELLED => return,
                     Err(e) => {
                         // No association, access denied, ...: say so, no cmd.exe retry.
-                        let text = wide(&format!("Cannot start {program}:\n{}", e.message()));
-                        // SAFETY: NUL-terminated strings that outlive the call.
-                        unsafe {
-                            MessageBoxW(
-                                None,
-                                PCWSTR(text.as_ptr()),
-                                APP_TITLE,
-                                MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
-                            );
-                        }
+                        error_box(&format!("Cannot start {program}:\n{}", e.message()));
                         return;
                     }
                 }
             }
-            let shell = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_string());
-            let _ = shell_execute(&shell, &format!("/K {line}"), &dir, true);
+            let Some(shell) = programs::comspec() else {
+                error_box("Cannot find cmd.exe.");
+                return;
+            };
+            let _ = shell_execute(&shell, &command::console_args(&line), &dir, true);
         });
 }
 
@@ -7373,28 +7848,47 @@ fn desktop_folder() -> Option<WPath> {
 }
 
 /// Opens a console in `dir`: cmd.exe, or PowerShell 7 (pwsh.exe) if installed, else the
-/// Windows PowerShell 5.1 that ships with Windows.
+/// Windows PowerShell 5.1 that ships with Windows. Each is started by its full path, never
+/// looked up in `dir` (see `programs`).
 fn open_console(dir: WPath, powershell: bool) {
     let _ = std::thread::Builder::new()
         .name("sc-console".into())
         .spawn(move || {
             let _com = ComApartment::init_sta();
             if powershell {
-                if shell_execute("pwsh.exe", "-NoLogo", &dir, false).is_err() {
-                    let _ = shell_execute("powershell.exe", "-NoLogo", &dir, true);
+                let pwsh = programs::locate("pwsh.exe", None);
+                if pwsh.is_some_and(|p| shell_execute(&p, "-NoLogo", &dir, false).is_ok()) {
+                    return;
+                }
+                match programs::system_program(r"WindowsPowerShell\v1.0\powershell.exe") {
+                    Some(ps) => {
+                        let _ = shell_execute(&ps, "-NoLogo", &dir, true);
+                    }
+                    None => error_box("Cannot find PowerShell."),
                 }
             } else {
-                let shell = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_string());
-                let _ = shell_execute(&shell, "", &dir, true);
+                match programs::comspec() {
+                    Some(shell) => {
+                        let _ = shell_execute(&shell, "", &dir, true);
+                    }
+                    None => error_box("Cannot find cmd.exe."),
+                }
             }
         });
 }
 
-fn path_exists(path: &WPath) -> bool {
-    use windows::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
-    let p = path.to_extended();
-    // SAFETY: NUL-terminated path.
-    unsafe { GetFileAttributesW(PCWSTR(p.as_ptr())) != INVALID_FILE_ATTRIBUTES }
+/// An error message box of its own (for the worker threads that start programs).
+fn error_box(text: &str) {
+    let text = wide(text);
+    // SAFETY: NUL-terminated strings that outlive the call.
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            APP_TITLE,
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+        );
+    }
 }
 
 fn wpath_is_dir(path: &WPath) -> bool {
@@ -7407,13 +7901,150 @@ fn wpath_is_dir(path: &WPath) -> bool {
     attrs != INVALID_FILE_ATTRIBUTES && attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0
 }
 
-/// A folder as F5/F6 shows it: with a trailing `\`, which means "into this folder".
-fn folder_text(path: &str) -> String {
-    if path.ends_with('\\') {
-        path.to_string()
-    } else {
-        format!("{path}\\")
+/// Whether opening a file named `name` runs code (a program, a script, a shortcut or an
+/// installer) rather than showing a document.
+fn runs_code(name: &str) -> bool {
+    const RUNS: &[&str] = &[
+        "exe",
+        "com",
+        "bat",
+        "cmd",
+        "ps1",
+        "psm1",
+        "vbs",
+        "vbe",
+        "js",
+        "jse",
+        "wsf",
+        "wsh",
+        "msi",
+        "msp",
+        "scr",
+        "pif",
+        "lnk",
+        "url",
+        "hta",
+        "cpl",
+        "jar",
+        "reg",
+        "appx",
+        "msix",
+        "appref-ms",
+    ];
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| RUNS.iter().any(|r| r.eq_ignore_ascii_case(ext)))
+}
+
+/// The working folder for programs started while `shown` is shown: `shown` itself, or
+/// the folder holding `archive` when `shown` is inside it.
+fn working_folder(shown: &WPath, archive: Option<&WPath>) -> WPath {
+    match archive.and_then(|a| a.parent()) {
+        Some((folder, _)) => folder,
+        None => shown.clone(),
     }
+}
+
+/// Whether a rename typed in the folder `typed_in` still applies to the panel, which
+/// shows `shown` now: not after a tab switch or navigation, where the same name would be
+/// another item.
+fn rename_applies(shown: Option<&WPath>, typed_in: &WPath) -> bool {
+    shown == Some(typed_in)
+}
+
+/// Whether a refresh may start, given the navigation pending in the panel (`Some(quiet)`).
+/// A refresh replaces it; one to another folder must not be cancelled by a refresh after
+/// an operation, and its listing will be fresh anyway.
+fn refresh_may_start(pending_quiet: Option<bool>) -> bool {
+    pending_quiet.is_none_or(|quiet| quiet)
+}
+
+/// What "Update and exit" does when an archive update finishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExitStep {
+    /// More updates are running.
+    Wait,
+    Exit,
+    /// Something else is up (another copy, a dialog): exiting by itself now would close
+    /// the window under it, so the user is left to exit.
+    GiveUp,
+}
+
+fn exit_after_update(saving: bool, other_jobs: usize, window_enabled: bool) -> ExitStep {
+    if saving {
+        ExitStep::Wait
+    } else if other_jobs == 0 && window_enabled {
+        ExitStep::Exit
+    } else {
+        ExitStep::GiveUp
+    }
+}
+
+/// Why Windows should wait before ending the session, if anything is running: shown by
+/// Windows on its "these apps are preventing shutdown" screen.
+fn busy_reason(copy_jobs: usize, shell_ops: usize, archive_edits: usize) -> Option<String> {
+    let mut parts = Vec::new();
+    if copy_jobs > 0 {
+        parts.push(format!("{copy_jobs} copy or move operation(s) running"));
+    }
+    if shell_ops > 0 {
+        parts.push(format!("{shell_ops} Windows file operation(s) running"));
+    }
+    if archive_edits > 0 {
+        parts.push(format!(
+            "{archive_edits} file(s) opened from an archive not saved back"
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+/// The files of a search results tab, checked again on a worker (`refresh_feed`).
+struct Restat {
+    panel: usize,
+    /// The check this answers; only the latest one per panel is shown.
+    token: u64,
+    base: WPath,
+    entries: Vec<Entry>,
+    focus: Option<Vec<u16>>,
+}
+
+/// Every path a shell operation is given.
+fn op_paths(op: &FileOp) -> impl Iterator<Item = &[u16]> {
+    let (many, one): (&[Vec<u16>], Option<&Vec<u16>>) = match op {
+        FileOp::Copy { sources, dest, .. } | FileOp::Move { sources, dest, .. } => {
+            (sources, Some(dest))
+        }
+        FileOp::Delete { sources, .. } => (sources, None),
+        FileOp::Rename { source, .. } => (std::slice::from_ref(source), None),
+        FileOp::NewFolder { parent, .. } => (&[], Some(parent)),
+    };
+    many.iter().chain(one).map(Vec::as_slice)
+}
+
+/// What a finished listing restores. A refresh of the folder still shown (`keep_live`)
+/// takes the marks and the cursor's name from the panel as it is now: the user may have
+/// changed them while the folder was read, and marks taken back would be acted on by the
+/// next F8. A name the caller asked for (`focus`, a renamed file) still wins. Any other
+/// listing puts the cursor on `focus` and marks nothing.
+fn restore_after(
+    focus: Option<Vec<u16>>,
+    keep_live: bool,
+    same_folder: bool,
+    live_name: Option<Vec<u16>>,
+    live_marks: NameSet,
+) -> (Option<Vec<u16>>, Option<NameSet>) {
+    if keep_live && same_folder {
+        (focus.or(live_name), Some(live_marks))
+    } else {
+        (focus, None)
+    }
+}
+
+/// The row a double click opens: the one clicked, which the first click has made the
+/// cursor row. A click below the rows (`item` -1) clears the selection but leaves the
+/// cursor where it was; it opens nothing.
+fn double_clicked_row(item: i32, cursor: Option<usize>) -> Option<usize> {
+    let row = usize::try_from(item).ok()?;
+    (cursor == Some(row)).then_some(row)
 }
 
 fn draw_text(hdc: HDC, text: &str, rc: &mut RECT, format: DRAW_TEXT_FORMAT) {
@@ -7439,6 +8070,125 @@ fn setting_name(lparam: LPARAM) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_restores_the_marks_as_they_are_when_it_finishes() {
+        let w = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+        let set = |names: &[&str]| -> HashSet<Box<[u16]>> {
+            names.iter().map(|n| w(n).into_boxed_slice()).collect()
+        };
+        // C was unmarked and the cursor moved to B while the folder was read.
+        let (focus, marks) = restore_after(None, true, true, Some(w("B")), set(&["A"]));
+        assert_eq!(focus, Some(w("B")));
+        assert_eq!(marks, Some(set(&["A"])));
+        // A name the caller asked for (a renamed file) still wins.
+        let (focus, _) = restore_after(Some(w("new")), true, true, Some(w("B")), set(&[]));
+        assert_eq!(focus, Some(w("new")));
+        // The refresh climbed to another folder: nothing of the old one is carried over.
+        let (focus, marks) = restore_after(None, true, false, Some(w("B")), set(&["A"]));
+        assert_eq!((focus, marks), (None, None));
+        // A plain navigation puts the cursor where it was asked to and marks nothing.
+        let (focus, marks) = restore_after(Some(w("x")), false, true, Some(w("B")), set(&["A"]));
+        assert_eq!((focus, marks), (Some(w("x")), None));
+    }
+
+    #[test]
+    fn files_that_run_code_are_recognized() {
+        for name in [
+            "setup.exe",
+            "RUN.BAT",
+            "x.cmd",
+            "s.ps1",
+            "a.vbs",
+            "b.js",
+            "c.msi",
+            "d.scr",
+            "e.lnk",
+            "f.hta",
+            "g.com",
+            "h.jar",
+        ] {
+            assert!(runs_code(name), "{name}");
+        }
+        for name in ["readme.txt", "photo.jpg", "doc.pdf", "exe", "a.exe.txt"] {
+            assert!(!runs_code(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn programs_start_in_a_folder_on_disk() {
+        let p = |s: &str| WPath::parse(s).unwrap();
+        assert_eq!(working_folder(&p(r"C:\x"), None), p(r"C:\x"));
+        // Inside an archive: the folder holding it, not a path into it.
+        assert_eq!(
+            working_folder(&p(r"C:\x\a.zip\sub"), Some(&p(r"C:\x\a.zip"))),
+            p(r"C:\x")
+        );
+    }
+
+    #[test]
+    fn a_rename_applies_only_where_it_was_typed() {
+        let p = |s: &str| WPath::parse(s).unwrap();
+        let here = p(r"C:\x");
+        assert!(rename_applies(Some(&here), &here));
+        // The tab was switched (to a zip with an entry of the same name, say).
+        assert!(!rename_applies(Some(&p(r"C:\x\a.zip")), &here));
+        assert!(!rename_applies(None, &here));
+    }
+
+    #[test]
+    fn a_refresh_never_cancels_a_navigation_under_way() {
+        // Nothing pending, or a refresh pending: refresh.
+        assert!(refresh_may_start(None));
+        assert!(refresh_may_start(Some(true)));
+        // The user is going to another folder: that listing will be fresh anyway.
+        assert!(!refresh_may_start(Some(false)));
+    }
+
+    #[test]
+    fn update_and_exit_closes_only_when_nothing_else_is_up() {
+        assert_eq!(exit_after_update(true, 0, true), ExitStep::Wait);
+        assert_eq!(exit_after_update(false, 0, true), ExitStep::Exit);
+        // Another copy is running, or a dialog is open: the user decides when to exit.
+        assert_eq!(exit_after_update(false, 1, true), ExitStep::GiveUp);
+        assert_eq!(exit_after_update(false, 0, false), ExitStep::GiveUp);
+    }
+
+    #[test]
+    fn a_question_about_several_items_names_some() {
+        let w = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+        assert_eq!(MainWindow::describe(&[w("a.txt")]), "\"a.txt\"");
+        assert_eq!(
+            MainWindow::describe(&[w("a"), w("b")]),
+            "2 items (\"a\", \"b\")"
+        );
+        let many: Vec<Vec<u16>> = (0..7).map(|i| w(&format!("f{i}"))).collect();
+        assert_eq!(
+            MainWindow::describe(&many),
+            "7 items (\"f0\", \"f1\", \"f2\" and 4 more)"
+        );
+    }
+
+    #[test]
+    fn shutdown_waits_for_running_work_and_says_what() {
+        assert_eq!(busy_reason(0, 0, 0), None);
+        let r = busy_reason(2, 0, 0).unwrap();
+        assert!(r.contains("2 copy"), "{r}");
+        let r = busy_reason(0, 1, 1).unwrap();
+        assert!(r.contains("Windows") && r.contains("archive"), "{r}");
+    }
+
+    #[test]
+    fn double_click_below_the_rows_opens_nothing() {
+        assert_eq!(double_clicked_row(-1, Some(3)), None, "empty area");
+        assert_eq!(double_clicked_row(3, Some(3)), Some(3));
+        assert_eq!(
+            double_clicked_row(2, Some(3)),
+            None,
+            "not the row the cursor is on"
+        );
+        assert_eq!(double_clicked_row(0, None), None);
+    }
 
     #[test]
     fn restored_archive_tab_climbs_when_the_archive_is_gone() {

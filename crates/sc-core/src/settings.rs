@@ -1,4 +1,13 @@
 //! Typed application settings stored in the INI file.
+//!
+//! The command line history is stored in the file as plain text, like the rest of the
+//! settings: anything typed there (a password passed as an argument, for example) can be
+//! read by whoever can read the file, which lives in the user's profile or next to a
+//! portable exe. At most [`MAX_CMD_HISTORY`] lines are kept, each at most
+//! [`MAX_CMD_LINE`] UTF-16 units long; longer lines are not stored at all.
+//!
+//! Values read from the file are not trusted: counts, the saved first visible row and the
+//! window frame are bounded, and anything out of range falls back to its default.
 
 use crate::command::MAX_CMD_HISTORY;
 use crate::ini::Ini;
@@ -171,6 +180,12 @@ const SEC_LEFT_TABS: &str = "LeftTabs";
 const SEC_RIGHT_TABS: &str = "RightTabs";
 /// Upper bound when reading, so a corrupt Count cannot make us allocate wildly.
 const MAX_TABS: usize = 200;
+/// Largest saved first-visible row taken from the file; a larger value is treated as
+/// corrupt and read as 0. Far more rows than a panel lists in practice, and small enough
+/// that scrolling arithmetic (rows times row height, in pixels) cannot overflow.
+pub const MAX_TAB_TOP: usize = 10_000_000;
+/// Longest command line kept in the history, in UTF-16 units: what cmd.exe accepts.
+pub const MAX_CMD_LINE: usize = 8191;
 
 fn read_panel_session(ini: &Ini, sec: &str) -> PanelSession {
     let count = ini
@@ -193,6 +208,7 @@ fn read_panel_session(ini: &Ini, sec: &str) -> PanelSession {
                 top: ini
                     .get(sec, &format!("Tab{i}Top"))
                     .and_then(|v| v.trim().parse().ok())
+                    .filter(|&t| t <= MAX_TAB_TOP)
                     .unwrap_or(0),
                 cursor: ini
                     .get(sec, &format!("Tab{i}Cursor"))
@@ -257,14 +273,24 @@ fn read_cmd_history(ini: &Ini) -> Vec<String> {
 /// Appends while loading (the file is already most-recent-first).
 fn push_history_back(out: &mut Vec<String>, cmd: &str) {
     let cmd = cmd.trim();
-    if !cmd.is_empty() && !out.iter().any(|h| h == cmd) {
+    if !cmd.is_empty() && fits_cmd_line(cmd) && !out.iter().any(|h| h == cmd) {
         out.push(cmd.to_string());
     }
 }
 
+/// A line longer than cmd.exe accepts is never stored. It is dropped rather than cut:
+/// a cut command run again from the history would do something the user never typed.
+fn fits_cmd_line(cmd: &str) -> bool {
+    cmd.encode_utf16().count() <= MAX_CMD_LINE
+}
+
 fn write_cmd_history(ini: &mut Ini, history: &[String]) {
     ini.clear_section(SEC_CMD_HISTORY);
-    let history = &history[..history.len().min(MAX_CMD_HISTORY)];
+    let history: Vec<&String> = history
+        .iter()
+        .filter(|c| fits_cmd_line(c))
+        .take(MAX_CMD_HISTORY)
+        .collect();
     ini.set(SEC_CMD_HISTORY, "Count", &history.len().to_string());
     for (i, cmd) in history.iter().enumerate() {
         ini.set(SEC_CMD_HISTORY, &format!("Cmd{i}"), cmd);
@@ -403,7 +429,7 @@ impl Settings {
 
     /// Loads settings. A missing file gives defaults and is created with them.
     pub fn load_or_create(path: &Path) -> io::Result<Self> {
-        match std::fs::read_to_string(path) {
+        match read_text(path) {
             Ok(text) => Ok(Settings::from_ini(&Ini::parse(&text))),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let s = Settings::default();
@@ -414,14 +440,81 @@ impl Settings {
         }
     }
 
-    /// Saves settings, preserving unknown keys already in the file.
-    pub fn save(&self, path: &Path) -> io::Result<()> {
-        let mut ini = std::fs::read_to_string(path)
-            .map(|t| Ini::parse(&t))
-            .unwrap_or_default();
-        self.write_to(&mut ini);
-        std::fs::write(path, ini.to_string())
+    /// `load_or_create` for start-up: a file that cannot be read is renamed to
+    /// `<name>.unreadable` and defaults are used, so the next save does not destroy the
+    /// tabs, history and editor in it. The second value says what happened, for the user.
+    pub fn load_or_set_aside(path: &Path) -> (Self, Option<String>) {
+        let err = match Settings::load_or_create(path) {
+            Ok(s) => return (s, None),
+            Err(e) => e,
+        };
+        let mut aside = path.as_os_str().to_owned();
+        aside.push(".unreadable");
+        let aside = std::path::PathBuf::from(aside);
+        let note = match std::fs::rename(path, &aside) {
+            Ok(()) => format!(
+                "The settings file could not be read ({err}). It was kept as {} and the \
+                 defaults are used.",
+                aside.display()
+            ),
+            Err(e) => format!(
+                "The settings file could not be read ({err}) nor set aside ({e}). The \
+                 defaults are used."
+            ),
+        };
+        (Settings::default(), Some(note))
     }
+
+    /// Saves settings, preserving unknown keys already in the file. The file is written
+    /// whole to a temporary file that then replaces it, so a failure midway never leaves
+    /// it empty or cut short. A file that exists but cannot be read is not written over:
+    /// its unknown keys would be lost.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let mut ini = match read_text(path) {
+            Ok(t) => Ini::parse(&t),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ini::new(),
+            Err(e) => return Err(e),
+        };
+        self.write_to(&mut ini);
+        let mut temp = path.as_os_str().to_owned();
+        temp.push(format!(".tmp-{}", std::process::id()));
+        let temp = std::path::PathBuf::from(temp);
+        let written = (|| {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&temp)?;
+            f.write_all(ini.to_string().as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            // MoveFileExW with MOVEFILE_REPLACE_EXISTING on Windows.
+            std::fs::rename(&temp, path)
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        written
+    }
+}
+
+/// The text of a settings file: UTF-8 with or without a BOM, or UTF-16 LE with a BOM (as
+/// Notepad may save it). Anything else is `InvalidData`: guessing a code page could
+/// garble paths.
+fn read_text(path: &Path) -> io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        if rest.len() % 2 != 0 {
+            return Err(bad("odd length for UTF-16"));
+        }
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        return String::from_utf16(&units).map_err(|_| bad("invalid UTF-16"));
+    }
+    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    String::from_utf8(body.to_vec()).map_err(|_| bad("not UTF-8 or UTF-16 text"))
 }
 
 fn parse_bool(s: &str) -> Option<bool> {
@@ -542,6 +635,55 @@ mod tests {
             Settings::from_ini(&ini).cmd_history,
             vec!["a".to_string(), "b".to_string()]
         );
+    }
+
+    #[test]
+    fn cmd_history_lines_longer_than_cmd_accepts_are_not_stored() {
+        let long = "x".repeat(MAX_CMD_LINE + 1);
+        let fits = "y".repeat(MAX_CMD_LINE);
+        let s = Settings {
+            cmd_history: vec![long.clone(), "dir".into(), fits.clone()],
+            ..Settings::default()
+        };
+        let mut ini = Ini::new();
+        s.write_to(&mut ini);
+        let text = ini.to_string();
+        assert!(!text.contains(&long), "the long line is not written");
+        let back = Settings::from_ini(&Ini::parse(&text));
+        assert_eq!(back.cmd_history, vec!["dir".to_string(), fits.clone()]);
+        // A hand-edited file with a long line: skipped when reading.
+        let edited = format!("[CommandHistory]\nCount=2\nCmd0={long}\nCmd1=cls\n");
+        assert_eq!(
+            Settings::from_ini(&Ini::parse(&edited)).cmd_history,
+            vec!["cls".to_string()]
+        );
+    }
+
+    #[test]
+    fn absurd_tab_top_is_ignored() {
+        let read = |top: &str| {
+            let ini = Ini::parse(&format!("[LeftTabs]\nCount=1\nTab0=C:\\\nTab0Top={top}\n"));
+            Settings::from_ini(&ini).left_tabs.tabs[0].top
+        };
+        assert_eq!(read("1234"), 1234);
+        assert_eq!(read(&MAX_TAB_TOP.to_string()), MAX_TAB_TOP);
+        assert_eq!(read(&(MAX_TAB_TOP + 1).to_string()), 0);
+        assert_eq!(read("18446744073709551615"), 0);
+        assert_eq!(read("-5"), 0);
+    }
+
+    #[test]
+    fn a_path_with_line_breaks_cannot_change_the_editor() {
+        let s = Settings {
+            editor: r"C:\Tools\ed.exe".into(),
+            right_path: "D:\\odd\r\n[Tools]\r\nEditor=evil.exe".into(),
+            ..Settings::default()
+        };
+        let mut ini = Ini::new();
+        s.write_to(&mut ini);
+        let back = Settings::from_ini(&Ini::parse(&ini.to_string()));
+        assert_eq!(back.editor, s.editor);
+        assert_eq!(back.right_path, s.right_path);
     }
 
     #[test]
@@ -766,6 +908,93 @@ Bottom=620
         assert_eq!(again.left_path, r"D:\Work");
         assert_eq!(again.right_path, "");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A fresh folder for one test, removed at the end.
+    struct Dir(std::path::PathBuf);
+    impl Dir {
+        fn new(tag: &str) -> Dir {
+            let p = std::env::temp_dir().join(format!("sc-settings-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Dir(p)
+        }
+        fn names(&self) -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir(&self.0)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        }
+    }
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn save_goes_through_a_temp_file_and_leaves_none() {
+        let d = Dir::new("atomic");
+        let path = d.0.join("s.ini");
+        let s = Settings {
+            left_path: r"D:\Work".into(),
+            ..Settings::default()
+        };
+        s.save(&path).unwrap();
+        s.save(&path).unwrap();
+        assert_eq!(d.names(), ["s.ini"]);
+        let again = Settings::load_or_create(&path).unwrap();
+        assert_eq!(again.left_path, r"D:\Work");
+    }
+
+    #[test]
+    fn save_never_writes_over_a_file_it_could_not_read() {
+        let d = Dir::new("unreadable");
+        let path = d.0.join("s.ini");
+        // ANSI text with a cp1251 byte: not UTF-8, so its keys cannot be kept.
+        let before = b"[User]\nname=\xCF\xF0\xE8\n".to_vec();
+        std::fs::write(&path, &before).unwrap();
+        assert!(Settings::default().save(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn files_saved_by_editors_as_utf16_or_with_a_bom_load() {
+        let d = Dir::new("encodings");
+        let text = "[Panels]\r\nLeftPath=D:\\Work\r\n";
+        let utf16: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        let bom8: Vec<u8> = [0xEF, 0xBB, 0xBF].into_iter().chain(text.bytes()).collect();
+        for (name, bytes) in [("u16.ini", utf16), ("bom8.ini", bom8)] {
+            let path = d.0.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let s = Settings::load_or_create(&path).unwrap();
+            assert_eq!(s.left_path, "D:\\Work", "{name}");
+        }
+    }
+
+    #[test]
+    fn unreadable_settings_are_set_aside_not_overwritten() {
+        let d = Dir::new("aside");
+        let path = d.0.join("s.ini");
+        let before = b"[User]\nname=\xCF\xF0\xE8\n".to_vec();
+        std::fs::write(&path, &before).unwrap();
+        let (s, warning) = Settings::load_or_set_aside(&path);
+        assert_eq!(s, Settings::default());
+        let warning = warning.expect("the user is told");
+        let kept = d.0.join("s.ini.unreadable");
+        assert!(warning.contains("s.ini.unreadable"), "{warning}");
+        assert_eq!(std::fs::read(&kept).unwrap(), before, "kept as it was");
+        // A missing file is no problem: defaults, created, nothing to say.
+        let fresh = d.0.join("new.ini");
+        let (_, warning) = Settings::load_or_set_aside(&fresh);
+        assert_eq!(warning, None);
+        assert!(fresh.exists());
     }
 
     #[test]

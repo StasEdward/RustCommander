@@ -16,8 +16,13 @@ pub enum Locator {
     /// Index in the 7z archive's file list.
     SevenZ(usize),
     /// Position in a tar stream: the entry's ordinal and (for an uncompressed tar) the
-    /// byte offset of its data.
-    Tar { ordinal: u64, data_offset: u64 },
+    /// byte offset of its data. A GNU sparse file (`sparse`) is not one byte range: its
+    /// data must be read through the tar reader, which puts the holes back.
+    Tar {
+        ordinal: u64,
+        data_offset: u64,
+        sparse: bool,
+    },
     /// Index in a RAR archive's member list (volume sets: the folded list, a split
     /// member counted once).
     Rar(usize),
@@ -78,10 +83,10 @@ pub struct ArchiveIndex {
     folders: HashMap<Vec<u16>, Vec<IndexEntry>>,
     /// Folder → upper-cased entry name → position in `folders`, for `get`.
     names: HashMap<Vec<u16>, HashMap<Vec<u16>, usize>>,
-    /// Path, size and modified time of every file the index was read from (one per RAR
-    /// volume, else one; empty for indexes not built from a file): its locators are only
-    /// valid for those files.
-    pub stamp: Vec<(WPath, u64, std::time::SystemTime)>,
+    /// Path and stamp of every file the index was read from (one per RAR volume, else
+    /// one; empty for indexes not built from a file): its locators are only valid for
+    /// those files.
+    pub stamp: Vec<(WPath, super::FileStamp)>,
     /// The archive's names are encrypted: listing it needs the password.
     pub headers_encrypted: bool,
     /// A solid archive: a file can only be read after those before it.
@@ -180,27 +185,35 @@ impl ArchiveIndex {
 
 /// Reads the archive's catalogue and builds its index. Errors are archive HRESULTs
 /// (`E_NOT_ARCHIVE`, `E_DAMAGED`, `E_ENCRYPTED`, the password and volume codes) or Win32
-/// HRESULTs for I/O failures. `password` matters only for RAR.
+/// HRESULTs for I/O failures. `password` matters only for RAR. A panic in a reader (a bug
+/// a hostile archive can reach) is reported as damage.
 pub fn build_index(
     path: &WPath,
     password: Option<&super::Password>,
     cancel: &AtomicBool,
 ) -> Result<ArchiveIndex, i32> {
+    super::guarded(|| build_unguarded(path, password, cancel))
+}
+
+fn build_unguarded(
+    path: &WPath,
+    password: Option<&super::Password>,
+    cancel: &AtomicBool,
+) -> Result<ArchiveIndex, i32> {
     // Open first so a missing or locked file reports its own error, not "not an archive".
-    let (size, mtime) = super::file_stamp(path)?;
+    let stamp = super::file_stamp(path)?;
     let format = detect_by_content(path)
         .or_else(|| super::detect_empty_tar(path))
         .or_else(|| super::detect_sfx(path))
         .ok_or(E_NOT_ARCHIVE)?;
     if format == Format::Rar {
         // The parsed set is dropped here: extraction opens its own (no handle stays open).
-        let (raw, info, _set) =
-            super::guarded(|| super::rar_reader::read_rar(path, password, cancel))?;
+        let (raw, info, _set) = super::rar_reader::read_rar(path, password, cancel)?;
         let mut index = from_raw(format, raw);
         index.stamp = info
             .volumes
             .iter()
-            .map(|v| super::file_stamp(v).map(|(s, t)| (v.clone(), s, t)))
+            .map(|v| super::file_stamp(v).map(|s| (v.clone(), s)))
             .collect::<Result<_, _>>()?;
         index.headers_encrypted = info.headers_encrypted;
         index.solid = info.solid;
@@ -219,7 +232,7 @@ pub fn build_index(
         _ => super::tar_reader::read_tar(path, format, cancel)?,
     };
     let mut index = from_raw(format, raw);
-    index.stamp = vec![(path.clone(), size, mtime)];
+    index.stamp = vec![(path.clone(), stamp)];
     Ok(index)
 }
 
@@ -231,6 +244,10 @@ struct Dir {
     by_key: HashMap<String, usize>,
     /// Date and attributes of an explicit folder entry (synthesized folders have none).
     meta: Option<(u64, u32)>,
+    /// Locators of the explicit entries for this folder (`x/`, `X/`...).
+    entries: Vec<Locator>,
+    /// Hidden `.DS_Store` files in this folder, kept only by `shown_paths`.
+    noise: Vec<Locator>,
 }
 
 struct Node {
@@ -274,9 +291,71 @@ fn hidden_noise(comps: &[String]) -> bool {
 }
 
 pub(crate) fn from_raw(format: Format, raw: Vec<RawEntry>) -> ArchiveIndex {
+    let root = tree(raw, false);
+    let mut folders = HashMap::new();
+    emit(&root, &[], &mut folders, None);
+    let names = folders
+        .iter()
+        .map(|(k, list)| {
+            let by_name = list
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (upper(&e.entry.name), i))
+                .collect();
+            (k.clone(), by_name)
+        })
+        .collect();
+    ArchiveIndex {
+        format,
+        folders,
+        names,
+        stamp: Vec::new(),
+        headers_encrypted: false,
+        solid: false,
+        max_dictionary: 0,
+        volumes: Vec::new(),
+        missing_volume: None,
+    }
+}
+
+/// The inner path the listing shows for each entry of a zip (`(stored name, is a
+/// folder)`, in central directory order), upper-cased and `\`-joined; None for an entry
+/// the listing leaves out. The listing renames clashing names (`x (2)`, `A (2).TXT`), so
+/// this, not the stored name, is what a path from the panel means. A hidden `.DS_Store`
+/// gets the path it would have in its folder, so it goes along with that folder.
+pub(crate) fn shown_paths(entries: &[(String, bool)]) -> Vec<Option<String>> {
+    let raw = entries
+        .iter()
+        .enumerate()
+        .map(|(i, (name, dir))| RawEntry {
+            name: name.clone(),
+            kind: if *dir { RawKind::Dir } else { RawKind::File },
+            size: 0,
+            mtime: 0,
+            attrs: 0,
+            locator: Locator::Zip(i),
+            encrypted: false,
+        })
+        .collect();
+    let root = tree(raw, true);
+    let mut shown = HashMap::new();
+    emit(&root, &[], &mut HashMap::new(), Some(&mut shown));
+    (0..entries.len())
+        .map(|i| {
+            shown
+                .remove(&Locator::Zip(i))
+                .map(|p: Vec<u16>| String::from_utf16_lossy(&p).to_uppercase())
+        })
+        .collect()
+}
+
+/// The folder tree of `raw`: entries normalized, hard links resolved. With `keep_noise`,
+/// hidden `.DS_Store` files are attached to their folder (if it is listed anyway).
+fn tree(raw: Vec<RawEntry>, keep_noise: bool) -> Dir {
     // Files by normalized path, for resolving hard links.
     let mut files: HashMap<String, (Locator, u64, u64)> = HashMap::new();
     let mut entries = Vec::with_capacity(raw.len());
+    let mut noise = Vec::new();
     for r in raw {
         if r.kind == RawKind::Special {
             continue;
@@ -285,6 +364,9 @@ pub(crate) fn from_raw(format: Format, raw: Vec<RawEntry>) -> ArchiveIndex {
             continue;
         };
         if hidden_noise(&comps) {
+            if keep_noise && !comps[0].eq_ignore_ascii_case("__MACOSX") && r.kind != RawKind::Dir {
+                noise.push((comps, r.locator));
+            }
             continue;
         }
         if r.kind == RawKind::File {
@@ -317,35 +399,28 @@ pub(crate) fn from_raw(format: Format, raw: Vec<RawEntry>) -> ArchiveIndex {
             dir = dir.dir(c);
         }
         if r.kind == RawKind::Dir {
-            dir.dir(last).meta = Some((r.mtime, r.attrs));
+            let d = dir.dir(last);
+            d.meta = Some((r.mtime, r.attrs));
+            d.entries.push(r.locator);
         } else {
             dir.node(last).files.push((last.clone(), r));
         }
     }
-    let mut folders = HashMap::new();
-    emit(&root, &[], &mut folders);
-    let names = folders
-        .iter()
-        .map(|(k, list)| {
-            let by_name = list
-                .iter()
-                .enumerate()
-                .map(|(i, e)| (upper(&e.entry.name), i))
-                .collect();
-            (k.clone(), by_name)
-        })
-        .collect();
-    ArchiveIndex {
-        format,
-        folders,
-        names,
-        stamp: Vec::new(),
-        headers_encrypted: false,
-        solid: false,
-        max_dictionary: 0,
-        volumes: Vec::new(),
-        missing_volume: None,
+    // Only into folders that exist anyway: a hidden file must not make one appear.
+    'noise: for (comps, locator) in noise {
+        let mut dir = &mut root;
+        for c in &comps[..comps.len() - 1] {
+            let Some(&i) = dir.by_key.get(&c.to_uppercase()) else {
+                continue 'noise;
+            };
+            let Some(sub) = dir.children[i].dir.as_mut() else {
+                continue 'noise;
+            };
+            dir = sub;
+        }
+        dir.noise.push(locator);
     }
+    root
 }
 
 /// An index of a zip with these entries (name, is a folder), for tests of other crates.
@@ -393,17 +468,35 @@ fn unique(name: &str, is_dir: bool, used: &mut Used) -> Vec<u16> {
     pick
 }
 
-/// Writes the listing of `dir` (at inner path `path`) and its subfolders into `out`.
-/// Returns the newest date in it, used for synthesized folders.
-fn emit(dir: &Dir, path: &[u16], out: &mut HashMap<Vec<u16>, Vec<IndexEntry>>) -> u64 {
+/// Writes the listing of `dir` (at inner path `path`) and its subfolders into `out`, and
+/// into `shown` (when given) the inner path of every entry by its locator. Returns the
+/// newest date in it, used for synthesized folders.
+fn emit(
+    dir: &Dir,
+    path: &[u16],
+    out: &mut HashMap<Vec<u16>, Vec<IndexEntry>>,
+    mut shown: Option<&mut HashMap<Locator, Vec<u16>>>,
+) -> u64 {
     use crate::entry::{ATTR_DIRECTORY, ATTR_REPARSE_POINT};
     let mut used = Used::default();
     let mut list = Vec::new();
     let mut newest = 0;
+    if let Some(s) = shown.as_deref_mut() {
+        let ds_store: Vec<u16> = ".DS_Store".encode_utf16().collect();
+        for l in &dir.noise {
+            s.insert(*l, join(path, &ds_store));
+        }
+    }
     for node in &dir.children {
         if let Some(sub) = &node.dir {
             let name = unique(&node.name, true, &mut used);
-            let inner_newest = emit(sub, &join(path, &name), out);
+            let sub_path = join(path, &name);
+            if let Some(s) = shown.as_deref_mut() {
+                for l in &sub.entries {
+                    s.insert(*l, sub_path.clone());
+                }
+            }
+            let inner_newest = emit(sub, &sub_path, out, shown.as_deref_mut());
             let (mtime, attrs) = sub.meta.unwrap_or((inner_newest, 0));
             newest = newest.max(mtime);
             list.push(IndexEntry {
@@ -420,6 +513,9 @@ fn emit(dir: &Dir, path: &[u16], out: &mut HashMap<Vec<u16>, Vec<IndexEntry>>) -
         }
         for (fname, r) in &node.files {
             let name = unique(fname, false, &mut used);
+            if let Some(s) = shown.as_deref_mut() {
+                s.insert(r.locator, join(path, &name));
+            }
             newest = newest.max(r.mtime);
             let attrs = r.attrs & !(ATTR_DIRECTORY | ATTR_REPARSE_POINT);
             let (attrs, link) = match &r.kind {
@@ -906,6 +1002,59 @@ pub(crate) mod tests {
         assert!(ix.get(&w("f.txt")).is_some());
     }
 
+    /// Rewrites the checksum of the header at `at` as `"012345\0A"`-style text: digits, a
+    /// NUL, then junk. The tar crate reads up to the NUL and accepts it.
+    fn odd_checksum(tar: &mut [u8], at: usize) {
+        let h = &mut tar[at..at + 512];
+        let sum: u32 = h
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| {
+                if (148..156).contains(&i) {
+                    32
+                } else {
+                    u32::from(b)
+                }
+            })
+            .sum();
+        let field = format!("{sum:06o}\0A");
+        h[148..156].copy_from_slice(field.as_bytes());
+    }
+
+    #[test]
+    fn oversized_metadata_header_with_an_odd_checksum_is_damage() {
+        // The guard used to stop checking at a header whose checksum it could not read,
+        // while the tar crate read it fine (and the huge PAX header with it).
+        let t = TempDir::new("pax-odd");
+        let mut big = tar_with_pax(2 << 20);
+        odd_checksum(&mut big, 0);
+        let p = tgz(&t, "big.tar.gz", &big);
+        assert_eq!(
+            build_index(&wpath(&p), None, &AtomicBool::new(false)).err(),
+            Some(E_DAMAGED)
+        );
+        // An archive the tar crate accepts is still listed: odd checksums on both headers.
+        let mut small = tar_with_pax(300);
+        odd_checksum(&mut small, 0);
+        let second = 512 + 300usize.div_ceil(512) * 512;
+        odd_checksum(&mut small, second);
+        let p = tgz(&t, "small.tar.gz", &small);
+        let ix = build_index(&wpath(&p), None, &AtomicBool::new(false)).unwrap();
+        assert!(ix.get(&w("f.txt")).is_some());
+    }
+
+    #[test]
+    fn a_header_that_does_not_verify_is_damage() {
+        let t = TempDir::new("tar-badsum");
+        let mut tar = tar_with_pax(300);
+        tar[0] ^= 1; // the first header's name, so its checksum no longer matches
+        let p = tgz(&t, "bad.tar.gz", &tar);
+        assert_eq!(
+            build_index(&wpath(&p), None, &AtomicBool::new(false)).err(),
+            Some(E_DAMAGED)
+        );
+    }
+
     #[test]
     fn long_names_and_pax_sizes_keep_the_stream_in_step() {
         // GNU long names ('L') and a PAX size= override (data longer than the ustar field
@@ -948,6 +1097,28 @@ pub(crate) mod tests {
             "still in step after big.bin"
         );
         assert_eq!(ix.list(&w(&"d".repeat(150))).unwrap().len(), 1);
+        // A plain tar is listed by seeking over the data: the guard keeps step there too.
+        let p = t.file("step.tar");
+        std::fs::write(&p, &raw).unwrap();
+        let ix = build_index(&wpath(&p), None, &AtomicBool::new(false)).unwrap();
+        assert_eq!(ix.get(&w("big.bin")).unwrap().entry.size, 1000);
+        assert!(ix.get(&w("last.txt")).is_some());
+        assert_eq!(ix.list(&w(&"d".repeat(150))).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn oversized_metadata_header_in_a_plain_tar_is_damage() {
+        let t = TempDir::new("pax-big-plain");
+        let p = t.file("big.tar");
+        std::fs::write(&p, tar_with_pax(2 << 20)).unwrap();
+        assert_eq!(
+            build_index(&wpath(&p), None, &AtomicBool::new(false)).err(),
+            Some(E_DAMAGED)
+        );
+        let p = t.file("small.tar");
+        std::fs::write(&p, tar_with_pax(300)).unwrap();
+        let ix = build_index(&wpath(&p), None, &AtomicBool::new(false)).unwrap();
+        assert!(ix.get(&w("f.txt")).is_some());
     }
 
     #[test]

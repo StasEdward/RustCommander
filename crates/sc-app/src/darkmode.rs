@@ -1,8 +1,9 @@
 //! Dark mode plumbing: OS build detection, system preference, title bar,
 //! and the optional undocumented uxtheme exports.
 //!
-//! Rule: every undocumented call is optional and resolved at runtime.
-//! Any failure means "stay light for that element", never a crash.
+//! Rule: every undocumented call is optional and resolved at runtime, and only on the
+//! range of OS builds where it was checked (`undoc_supported`). Any failure means "stay
+//! light for that element", never a crash.
 
 use std::cell::Cell;
 use windows::Win32::Foundation::{ERROR_SUCCESS, HWND};
@@ -23,6 +24,19 @@ const BUILD_1809: u32 = 17763;
 const BUILD_1903: u32 = 18362;
 /// Insider build where DWMWA_USE_IMMERSIVE_DARK_MODE moved to 20 (shipped in 20H1).
 const BUILD_ATTR20: u32 = 18985;
+/// First build on which the undocumented uxtheme ordinals have not been checked. They are
+/// known to have the signatures declared below from 1903 up to Windows 11 25H2 (26200);
+/// 24H2 and 25H2 and their Insider flights share one code base, numbered 26xxx. Ordinals
+/// carry no name, so a later release could put another function behind one, and calling
+/// it with our arguments could crash. Raise this after checking a new release.
+const BUILD_UNVERIFIED: u32 = 27000;
+
+/// True if the undocumented uxtheme ordinals may be called on `build`. On 1809 ordinal 135
+/// is AllowDarkModeForApp with a different signature; past [`BUILD_UNVERIFIED`] nobody has
+/// checked. Elsewhere the app stays light where uxtheme draws (menus, scrollbars).
+fn undoc_supported(build: u32) -> bool {
+    (BUILD_1903..BUILD_UNVERIFIED).contains(&build)
+}
 
 const DWMWA_USE_IMMERSIVE_DARK_MODE: i32 = 20;
 const DWMWA_USE_IMMERSIVE_DARK_MODE_OLD: i32 = 19;
@@ -47,7 +61,8 @@ struct UxThemeApi {
 pub enum UndocStatus {
     Active,
     DisabledInSettings,
-    /// OS too old, or uxtheme did not export the ordinals.
+    /// OS too old or newer than the last verified build, or uxtheme did not export the
+    /// ordinals.
     Unavailable,
 }
 
@@ -72,8 +87,7 @@ impl DarkMode {
         let build = os_build().unwrap_or(0);
         let (uxtheme, undoc_status) = if !allow_undocumented {
             (None, UndocStatus::DisabledInSettings)
-        } else if build < BUILD_1903 {
-            // On 1809 ordinal 135 is AllowDarkModeForApp with a different signature: never call it.
+        } else if !undoc_supported(build) {
             (None, UndocStatus::Unavailable)
         } else {
             match load_uxtheme() {
@@ -243,7 +257,8 @@ fn load_uxtheme() -> Option<UxThemeApi> {
         // SAFETY: MAKEINTRESOURCEA-style ordinal lookup; a missing ordinal returns None.
         unsafe { GetProcAddress(module, PCSTR(ordinal as usize as *const u8)) }
     };
-    // SAFETY: all transmutes below: function pointer types match the exports' signatures on 1903+.
+    // SAFETY: all transmutes below: function pointer types match the exports' signatures on
+    // the builds `undoc_supported` accepts, the only ones this is called on.
     let api = unsafe {
         UxThemeApi {
             set_preferred_app_mode: by_ordinal(135)
@@ -257,4 +272,25 @@ fn load_uxtheme() -> Option<UxThemeApi> {
     };
     // Without SetPreferredAppMode the rest is pointless.
     api.set_preferred_app_mode.is_some().then_some(api)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn undocumented_exports_are_used_only_on_verified_builds() {
+        assert!(!undoc_supported(0), "unknown build");
+        assert!(
+            !undoc_supported(BUILD_1809),
+            "ordinal 135 has another signature"
+        );
+        assert!(undoc_supported(BUILD_1903));
+        assert!(undoc_supported(19045), "Windows 10 22H2");
+        assert!(undoc_supported(22631), "Windows 11 23H2");
+        assert!(undoc_supported(26100), "Windows 11 24H2");
+        assert!(undoc_supported(26200), "Windows 11 25H2");
+        assert!(!undoc_supported(BUILD_UNVERIFIED));
+        assert!(!undoc_supported(30000));
+    }
 }

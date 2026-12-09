@@ -1,10 +1,15 @@
 //! Ctrl+Shift+F3: two files side by side, as text (a line diff) or hex (by offset).
 //!
 //! The window opens at once; the files are loaded and compared on a worker thread (Esc
-//! closes the window and stops it). Files are loaded like in the viewer (memory-mapped, or
-//! a bounded snapshot of a file open for writing elsewhere). Text mode needs both files
-//! decoded in memory, so it is offered up to `TEXT_LIMIT` bytes per file; larger or binary
-//! files open in hex, and the status line says why.
+//! closes the window and stops it). Files are loaded like in the viewer (memory-mapped from
+//! internal disks, otherwise read into memory up to a limit; a file open for writing
+//! elsewhere is a snapshot). Text mode needs both files
+//! decoded in memory, so it is offered up to `TEXT_LIMIT` bytes and `TEXT_LINES` lines per
+//! file; larger or binary files open in hex, and the status line says why.
+//!
+//! Going to the next difference never walks a file on the window's thread in one go: text
+//! blocks are listed by the worker, and in hex mode the search runs in slices on a timer
+//! (Esc stops it), so the window stays usable on files of many GB.
 //!
 //! Keys: Esc closes, H or Tab switches text/hex, N or F8 next difference, Shift+N or
 //! Shift+F8 previous one, arrows, PgUp/PgDn, Home/End, mouse wheel.
@@ -12,8 +17,8 @@
 use crate::darkmode::DarkMode;
 use crate::theme::Theme;
 use crate::util::{app_icons, scale, wide};
-use crate::viewer::{self, Data, Encoding};
-use sc_core::filediff::{self, DIFF_DEADLINE, Row};
+use crate::viewer::{self, Data, Encoding, Part};
+use sc_core::filediff::{self, DIFF_DEADLINE, Row, Step};
 use sc_core::format::group_thousands;
 use sc_core::path::WPath;
 use std::cell::{Cell, OnceCell, RefCell};
@@ -21,6 +26,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Once};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -35,6 +41,9 @@ const CLASS: PCWSTR = w!("RustCommander.Compare");
 const WM_APP_LOADED: u32 = WM_APP + 1;
 /// Files up to this size can be compared as text.
 const TEXT_LIMIT: u64 = 64 << 20;
+/// Files of up to this many lines can be compared as text (the diff keeps a few words per
+/// line of both files).
+const TEXT_LINES: usize = 2_000_000;
 /// Characters of a line that can be shown (scrolled to); longer lines are cut.
 const LINE_CHARS: usize = 1 << 16;
 const HEX_BYTES: usize = 16;
@@ -45,6 +54,13 @@ const NUM_CHARS: usize = 7;
 /// Rows of context kept above a difference the view jumps to.
 const CONTEXT: usize = 3;
 const SCROLL_MAX: i32 = 1 << 20;
+/// Timer that runs a hex search for the next difference, a slice per tick.
+const SEARCH_TIMER: usize = 1;
+/// Bytes of both files compared per search step.
+const SEARCH_STEP: usize = 4 << 20;
+/// How long one slice of a search may hold the window (it then goes on at the next tick,
+/// after input and painting).
+const SEARCH_SLICE: Duration = Duration::from_millis(30);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -57,12 +73,27 @@ enum Mode {
 enum NoText {
     Binary,
     TooLarge,
+    TooManyLines,
+}
+
+/// Why a file cannot be compared as text, if it cannot. `lines` counts its lines; it is
+/// asked only when the file is neither binary nor too large.
+fn text_refusal(binary: bool, file_size: u64, lines: impl FnOnce() -> usize) -> Option<NoText> {
+    if binary {
+        Some(NoText::Binary)
+    } else if file_size > TEXT_LIMIT {
+        Some(NoText::TooLarge)
+    } else if lines() > TEXT_LINES {
+        Some(NoText::TooManyLines)
+    } else {
+        None
+    }
 }
 
 struct Side {
     data: Data,
     file_size: u64,
-    snapshot: bool,
+    part: Part,
     encoding: Encoding,
     no_text: Option<NoText>,
     /// Decoded text and its lines as (start, end) in `text` (text mode only).
@@ -84,7 +115,8 @@ struct Loaded {
     /// The line diff ran into its deadline.
     approximate: bool,
     rows: Vec<Row>,
-    blocks: usize,
+    /// The first row of each block of differences in `rows`.
+    blocks: Vec<usize>,
     identical: bool,
     first_diff: Option<usize>,
 }
@@ -95,7 +127,7 @@ impl Loaded {
     }
 
     fn summary(&self, mode: Mode) -> String {
-        let blocks = (mode == Mode::Text).then_some(self.blocks);
+        let blocks = (mode == Mode::Text).then_some(self.blocks.len());
         summary(self.identical, blocks, self.first_diff)
     }
 }
@@ -125,6 +157,8 @@ struct Compare {
     left: Cell<usize>,
     /// The difference last jumped to (N / Shift+N go on from it).
     current: Cell<Option<usize>>,
+    /// A hex search for the next difference that is still running (a slice per timer tick).
+    search: Cell<Option<HexSearch>>,
     font: Cell<HFONT>,
     char_w: Cell<i32>,
     char_h: Cell<i32>,
@@ -154,6 +188,7 @@ fn note(no_text: Option<NoText>, approximate: bool) -> Option<&'static str> {
     match (no_text, approximate) {
         (Some(NoText::Binary), _) => Some("binary file: hex only"),
         (Some(NoText::TooLarge), _) => Some("file over 64 MB: hex only"),
+        (Some(NoText::TooManyLines), _) => Some("over 2 million lines: hex only"),
         (None, true) => Some("diff simplified: it took too long"),
         (None, false) => None,
     }
@@ -217,38 +252,109 @@ fn hex_line(bytes: &[u8], row: usize) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-/// The row of the first difference, without reading the files again (`first_diff` is the
-/// first differing byte, already found).
-fn first_row(mode: Mode, rows: &[Row], first_diff: Option<usize>) -> Option<usize> {
+/// The row of the first difference, without reading the files again (`blocks` lists the
+/// text blocks of differences, `first_diff` is the first differing byte, both already found).
+fn first_row(mode: Mode, blocks: &[usize], first_diff: Option<usize>) -> Option<usize> {
     match mode {
-        Mode::Text if rows.first().is_some_and(|r| !r.is_same()) => Some(0),
-        Mode::Text => filediff::next_block(rows, 0, true),
+        Mode::Text => blocks.first().copied(),
         Mode::Hex => first_diff.map(|off| off / HEX_BYTES),
     }
 }
 
+/// Lines of decoded text, counted like `filediff::split_lines` splits them.
+fn line_count(text: &[u16]) -> usize {
+    const LF: u16 = 0x0A;
+    let breaks = text.iter().filter(|&&c| c == LF).count();
+    // A last line without a line break counts too.
+    breaks + usize::from(text.last().is_some_and(|&c| c != LF))
+}
+
+/// A hex search for the next difference, run a slice at a time (see `run_search`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HexSearch {
+    /// Where the search goes on: the next byte to look at forward, the byte after the next
+    /// one to look at backward.
+    pos: usize,
+    forward: bool,
+}
+
+/// Where N (or Shift+N) goes in hex mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HexJump {
+    /// To this row at once.
+    Row(usize),
+    /// Wherever this search finds the next difference.
+    Search(HexSearch),
+}
+
+/// The hex jump from the difference last jumped to (`current`) or else from the top row
+/// (`top`; `top_differs` says whether it differs, which forward goes to at once).
+fn hex_jump(current: Option<usize>, top: usize, top_differs: bool, forward: bool) -> HexJump {
+    if current.is_none() && forward && top_differs {
+        return HexJump::Row(top);
+    }
+    let from = current.unwrap_or(top);
+    let pos = if forward { from + 1 } else { from } * HEX_BYTES;
+    HexJump::Search(HexSearch { pos, forward })
+}
+
+/// How a slice of a hex search ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchEnd {
+    /// The difference is on this row.
+    Row(usize),
+    /// No difference that way.
+    Nothing,
+    /// Time is up: the search goes on from here in the next slice.
+    Paused(HexSearch),
+}
+
+/// Runs `search` in steps of `step` bytes while `more()` says there is time left (it is
+/// asked after each step, so a slice makes at least one).
+fn run_search(
+    a: &[u8],
+    b: &[u8],
+    search: HexSearch,
+    step: usize,
+    more: &mut dyn FnMut() -> bool,
+) -> SearchEnd {
+    let mut search = search;
+    loop {
+        match filediff::diff_step(a, b, search.pos, search.forward, step) {
+            Step::Found(off) => return SearchEnd::Row(off / HEX_BYTES),
+            Step::Nothing => return SearchEnd::Nothing,
+            Step::Continue(pos) => {
+                search.pos = pos;
+                if !more() {
+                    return SearchEnd::Paused(search);
+                }
+            }
+        }
+    }
+}
+
 fn load_side(path: &WPath) -> Result<Side, String> {
-    let (data, file_size, snapshot) = viewer::load(path)?;
+    let (data, file_size, part) = viewer::load(path)?;
     let (encoding, start) = viewer::detect_encoding(data.bytes());
     let binary = encoding != Encoding::Utf16 && data.bytes().iter().take(64 << 10).any(|&b| b == 0);
-    let no_text = if binary {
-        Some(NoText::Binary)
-    } else if file_size > TEXT_LIMIT {
-        Some(NoText::TooLarge)
-    } else {
-        None
-    };
+    let mut text = Vec::new();
+    let no_text = text_refusal(binary, file_size, || {
+        text = viewer::decode(data.bytes(), encoding, start);
+        line_count(&text)
+    });
+    if no_text.is_some() {
+        text = Vec::new();
+    }
     let mut side = Side {
         data,
         file_size,
-        snapshot,
+        part,
         encoding,
         no_text,
-        text: Vec::new(),
+        text,
         lines: Vec::new(),
     };
     if no_text.is_none() {
-        side.text = viewer::decode(side.data.bytes(), encoding, start);
         let base = side.text.as_ptr() as usize;
         side.lines = filediff::split_lines(&side.text)
             .iter()
@@ -272,7 +378,7 @@ fn compute(a: &WPath, b: &WPath, cancel: &AtomicBool) -> Result<Option<Loaded>, 
     else {
         return Ok(None);
     };
-    let identical = first_diff.is_none() && !sa.snapshot && !sb.snapshot;
+    let identical = first_diff.is_none() && sa.part == Part::Whole && sb.part == Part::Whole;
     let no_text = sa.no_text.or(sb.no_text);
     let (rows, approximate) = if no_text.is_none() {
         let la: Vec<&[u16]> = (0..sa.lines.len()).map(|i| sa.line(i)).collect();
@@ -281,7 +387,7 @@ fn compute(a: &WPath, b: &WPath, cancel: &AtomicBool) -> Result<Option<Loaded>, 
     } else {
         (Vec::new(), false)
     };
-    let blocks = filediff::count_blocks(&rows);
+    let blocks = filediff::block_list(&rows);
     Ok(Some(Loaded {
         a: sa,
         b: sb,
@@ -308,32 +414,29 @@ impl Compare {
         }
     }
 
-    /// First row of the next (or previous) difference from the current one (or the top).
-    fn next_diff(&self, forward: bool) -> Option<usize> {
+    /// First row of the next (or previous) block of text differences from the current one
+    /// (or the top). A lookup in the block list made on the worker.
+    fn next_text_diff(&self, forward: bool) -> Option<usize> {
         let l = self.loaded.get()?;
-        let (a, b) = (l.a.data.bytes(), l.b.data.bytes());
-        match (self.mode.get(), self.current.get()) {
-            (Mode::Text, Some(from)) => filediff::next_block(&l.rows, from, forward),
-            (Mode::Text, None) => {
+        match self.current.get() {
+            Some(from) => filediff::next_block_in(&l.blocks, from, forward),
+            None => {
                 let top = self.top.get();
-                let at_top = l.rows.get(top).is_some_and(|r| !r.is_same())
-                    && (top == 0 || l.rows[top - 1].is_same());
-                if forward && at_top {
+                if forward && l.blocks.binary_search(&top).is_ok() {
                     Some(top)
                 } else {
-                    filediff::next_block(&l.rows, top, forward)
-                }
-            }
-            (Mode::Hex, Some(from)) => filediff::next_hex_row(a, b, from, forward, HEX_BYTES),
-            (Mode::Hex, None) => {
-                let top = self.top.get();
-                if forward && filediff::hex_row_differs(a, b, top, HEX_BYTES) {
-                    Some(top)
-                } else {
-                    filediff::next_hex_row(a, b, top, forward, HEX_BYTES)
+                    filediff::next_block_in(&l.blocks, top, forward)
                 }
             }
         }
+    }
+
+    /// Where N (or Shift+N) goes in hex mode.
+    fn hex_jump(&self, forward: bool) -> Option<HexJump> {
+        let l = self.loaded.get()?;
+        let top = self.top.get();
+        let differs = filediff::hex_row_differs(l.a.data.bytes(), l.b.data.bytes(), top, HEX_BYTES);
+        Some(hex_jump(self.current.get(), top, differs, forward))
     }
 
     /// The changed part of a text row, in displayed characters of each side.
@@ -399,6 +502,7 @@ pub fn open(
         top: Cell::new(0),
         left: Cell::new(0),
         current: Cell::new(None),
+        search: Cell::new(None),
         font: Cell::new(HFONT::default()),
         char_w: Cell::new(8),
         char_h: Cell::new(16),
@@ -510,7 +614,7 @@ fn on_loaded(c: &Compare, hwnd: HWND) {
     let first = c
         .loaded
         .get()
-        .and_then(|l| first_row(c.mode.get(), &l.rows, l.first_diff));
+        .and_then(|l| first_row(c.mode.get(), &l.blocks, l.first_diff));
     match first {
         Some(row) => go_to(c, hwnd, row),
         None => scroll_to(c, hwnd, 0),
@@ -705,8 +809,8 @@ fn paint(c: &Compare, hwnd: HWND) {
             let mut t = path.to_string();
             if let Some(s) = side {
                 t.push_str(&format!("  ({} bytes)", group_thousands(s.file_size)));
-                if s.snapshot {
-                    t.push_str("  snapshot: open for writing elsewhere");
+                if let Some(note) = viewer::part_note(s.part) {
+                    t.push_str(&format!("  {note}"));
                 }
             }
             let t: Vec<u16> = t.encode_utf16().collect();
@@ -744,9 +848,14 @@ fn paint(c: &Compare, hwnd: HWND) {
         };
         fill(mem, &srect, k.status_bg);
         SetTextColor(mem, k.dim);
-        let status = match loaded {
-            None => "Esc: close".to_string(),
-            Some(l) => {
+        let status = match (loaded, c.search.get()) {
+            (None, _) => "Esc: close".to_string(),
+            (Some(_), Some(s)) => format!(
+                "Looking for the {} difference... at offset 0x{:X}   Esc: stop",
+                if s.forward { "next" } else { "previous" },
+                s.pos
+            ),
+            (Some(l), None) => {
                 let mode = match c.mode.get() {
                     Mode::Text => format!("Text {} / {}", l.a.encoding.name(), l.b.encoding.name()),
                     Mode::Hex => "Hex".to_string(),
@@ -887,12 +996,81 @@ fn shift_down() -> bool {
 }
 
 fn jump(c: &Compare, hwnd: HWND, forward: bool) {
-    if let Some(row) = c.next_diff(forward) {
-        go_to(c, hwnd, row);
+    stop_search(c, hwnd);
+    match c.mode.get() {
+        Mode::Text => {
+            if let Some(row) = c.next_text_diff(forward) {
+                go_to(c, hwnd, row);
+            }
+        }
+        Mode::Hex => match c.hex_jump(forward) {
+            Some(HexJump::Row(row)) => go_to(c, hwnd, row),
+            Some(HexJump::Search(s)) => {
+                c.search.set(Some(s));
+                search_slice(c, hwnd);
+            }
+            None => {}
+        },
+    }
+}
+
+/// Runs the hex search for one slice of time; if it is not done, the timer goes on with it
+/// (timer ticks come after input and painting, so the window stays usable meanwhile).
+fn search_slice(c: &Compare, hwnd: HWND) {
+    let (Some(s), Some(l)) = (c.search.get(), c.loaded.get()) else {
+        stop_search(c, hwnd);
+        return;
+    };
+    let started = Instant::now();
+    let end = run_search(
+        l.a.data.bytes(),
+        l.b.data.bytes(),
+        s,
+        SEARCH_STEP,
+        &mut || started.elapsed() < SEARCH_SLICE,
+    );
+    match end {
+        SearchEnd::Row(row) => {
+            stop_search(c, hwnd);
+            go_to(c, hwnd, row);
+        }
+        SearchEnd::Nothing => stop_search(c, hwnd),
+        SearchEnd::Paused(s) => {
+            c.search.set(Some(s));
+            // SAFETY: valid HWND; setting the same timer again only restarts it.
+            unsafe {
+                SetTimer(Some(hwnd), SEARCH_TIMER, USER_TIMER_MINIMUM, None);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+    }
+}
+
+/// Stops a running hex search, if any.
+fn stop_search(c: &Compare, hwnd: HWND) {
+    if c.search.take().is_some() {
+        // SAFETY: valid HWND; the timer may already be gone.
+        unsafe {
+            let _ = KillTimer(Some(hwnd), SEARCH_TIMER);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
     }
 }
 
 fn on_key(c: &Compare, hwnd: HWND, vk: VIRTUAL_KEY) -> bool {
+    if c.search.get().is_some() {
+        match vk {
+            // A search is running: N goes on with it, Esc stops it, any other key stops it
+            // and then does what it does.
+            VK_F8 => return true,
+            _ if vk.0 == u16::from(b'N') => return true,
+            VK_ESCAPE => {
+                stop_search(c, hwnd);
+                return true;
+            }
+            _ => stop_search(c, hwnd),
+        }
+    }
     let page = page_rows(c, hwnd);
     let top = c.top.get();
     let manual = |t: usize| {
@@ -901,9 +1079,11 @@ fn on_key(c: &Compare, hwnd: HWND, vk: VIRTUAL_KEY) -> bool {
     };
     match vk {
         VK_ESCAPE => {
+            // Closed after this returns: destroying the window now would free `c` while it
+            // is borrowed here.
             // SAFETY: valid HWND.
             unsafe {
-                let _ = DestroyWindow(hwnd);
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         }
         VK_TAB => toggle_mode(c, hwnd),
@@ -939,13 +1119,14 @@ fn toggle_mode(c: &Compare, hwnd: HWND) {
     if !l.text_ok() {
         return;
     }
+    stop_search(c, hwnd);
     c.mode.set(match c.mode.get() {
         Mode::Text => Mode::Hex,
         Mode::Hex => Mode::Text,
     });
     c.left.set(0);
     c.current.set(None);
-    match first_row(c.mode.get(), &l.rows, l.first_diff) {
+    match first_row(c.mode.get(), &l.blocks, l.first_diff) {
         Some(row) => go_to(c, hwnd, row),
         None => scroll_to(c, hwnd, 0),
     }
@@ -981,6 +1162,7 @@ fn on_vscroll(c: &Compare, hwnd: HWND, code: u32) {
         }
         _ => return,
     };
+    stop_search(c, hwnd);
     c.current.set(None);
     scroll_to(c, hwnd, target);
 }
@@ -991,6 +1173,15 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // SAFETY: the arguments go on as Windows gave them. The guard keeps a panic from
+    // unwinding into Windows, which would end the process (see `crash`).
+    crate::crash::guard(LRESULT(0), || unsafe {
+        wnd_proc_unguarded(hwnd, msg, wparam, lparam)
+    })
+}
+
+/// The body of `wnd_proc`, run under its panic guard.
+unsafe fn wnd_proc_unguarded(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // SAFETY: (whole function) standard window procedure; the Compare pointer is managed in
     // WM_NCCREATE / WM_NCDESTROY and only shared references are made from it.
     unsafe {
@@ -1050,8 +1241,13 @@ unsafe extern "system" fn wnd_proc(
                 } else {
                     top.saturating_sub(lines)
                 };
+                stop_search(c, hwnd);
                 c.current.set(None);
                 scroll_to(c, hwnd, t);
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == SEARCH_TIMER => {
+                search_slice(c, hwnd);
                 LRESULT(0)
             }
             WM_VSCROLL => {
@@ -1138,15 +1334,106 @@ mod tests {
             Row::Changed(2, 2),
             Row::Same(3, 3),
         ];
-        assert_eq!(first_row(Mode::Text, &rows, Some(9)), Some(2));
-        assert_eq!(first_row(Mode::Text, &[Row::Removed(0)], Some(0)), Some(0));
-        assert_eq!(first_row(Mode::Text, &rows[..2], None), None);
+        let blocks = |r: &[Row]| filediff::block_list(r);
+        assert_eq!(first_row(Mode::Text, &blocks(&rows), Some(9)), Some(2));
+        assert_eq!(
+            first_row(Mode::Text, &blocks(&[Row::Removed(0)]), Some(0)),
+            Some(0)
+        );
+        assert_eq!(first_row(Mode::Text, &blocks(&rows[..2]), None), None);
         assert_eq!(
             first_row(Mode::Hex, &[], Some(0x45)),
             Some(4),
             "from the known offset"
         );
         assert_eq!(first_row(Mode::Hex, &[], None), None);
+    }
+
+    #[test]
+    fn lines_are_counted_like_they_are_split() {
+        for s in ["", "a", "a\n", "a\r\nb", "a\n\nb\n", "\n", "\n\n"] {
+            let t: Vec<u16> = s.encode_utf16().collect();
+            assert_eq!(line_count(&t), filediff::split_lines(&t).len(), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn too_many_lines_means_hex_only() {
+        assert_eq!(
+            text_refusal(false, 10, || TEXT_LINES + 1),
+            Some(NoText::TooManyLines)
+        );
+        assert_eq!(text_refusal(false, 10, || TEXT_LINES), None);
+        assert_eq!(
+            text_refusal(true, 10, || unreachable!("binary: not counted")),
+            Some(NoText::Binary)
+        );
+        assert_eq!(
+            text_refusal(false, TEXT_LIMIT + 1, || unreachable!(
+                "too large: not counted"
+            )),
+            Some(NoText::TooLarge)
+        );
+        assert_eq!(
+            note(Some(NoText::TooManyLines), false),
+            Some("over 2 million lines: hex only")
+        );
+    }
+
+    #[test]
+    fn hex_jumps() {
+        let search = |pos, forward| HexJump::Search(HexSearch { pos, forward });
+        // From the difference last jumped to.
+        assert_eq!(hex_jump(Some(3), 0, false, true), search(64, true));
+        assert_eq!(hex_jump(Some(3), 0, false, false), search(48, false));
+        // From the top: a differing top row is the next difference.
+        assert_eq!(hex_jump(None, 5, true, true), HexJump::Row(5));
+        assert_eq!(hex_jump(None, 5, false, true), search(96, true));
+        assert_eq!(hex_jump(None, 5, true, false), search(80, false));
+    }
+
+    #[test]
+    fn hex_searches_run_in_slices() {
+        let a = vec![0u8; 4096];
+        let mut b = a.clone();
+        b[3000] = 1;
+        let start = HexSearch {
+            pos: 16,
+            forward: true,
+        };
+        // Two steps of 100 bytes per slice: the search pauses where it got to.
+        let mut left = 2;
+        let mut two_steps = || {
+            left -= 1;
+            left > 0
+        };
+        assert_eq!(
+            run_search(&a, &b, start, 100, &mut two_steps),
+            SearchEnd::Paused(HexSearch {
+                pos: 216,
+                forward: true
+            })
+        );
+        assert_eq!(
+            run_search(&a, &b, start, 100, &mut || true),
+            SearchEnd::Row(3000 / HEX_BYTES)
+        );
+        let back = HexSearch {
+            pos: 2992,
+            forward: false,
+        };
+        assert_eq!(
+            run_search(&a, &b, back, 100, &mut || true),
+            SearchEnd::Nothing
+        );
+        let end = HexSearch {
+            pos: 4096,
+            forward: false,
+        };
+        assert_eq!(
+            run_search(&a, &b, end, 100, &mut || true),
+            SearchEnd::Row(3000 / HEX_BYTES)
+        );
     }
 
     #[test]

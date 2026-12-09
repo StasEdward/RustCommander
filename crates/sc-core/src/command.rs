@@ -154,9 +154,23 @@ pub fn push_history(history: &mut Vec<String>, cmd: &str) {
     history.truncate(MAX_CMD_HISTORY);
 }
 
-/// Text to insert for a file name (Ctrl+Enter): quoted if it contains spaces.
+/// Arguments for `cmd.exe` running `line` in a console that stays open. Without `/S` and
+/// the outer quotes, cmd would strip the first and the last quote of the line itself,
+/// unquoting a program name such as `"setup (1).exe"`.
+pub fn console_args(line: &str) -> String {
+    format!("/S /K \"{line}\"")
+}
+
+/// Text to insert for a file name (Ctrl+Enter): quoted if it contains spaces or any
+/// character cmd.exe treats specially (`notes&go.cmd` would otherwise run `go.cmd`).
+/// A `%` inside quotes is still expanded by cmd when it names a variable.
 pub fn quote_arg(name: &str) -> String {
-    if name.contains(char::is_whitespace) && !name.starts_with('"') {
+    const SPECIAL: &[char] = &[
+        '&', '|', '<', '>', '^', '(', ')', '%', '!', ';', ',', '=', '\'', '`', '+', '[', ']', '{',
+        '}', '~',
+    ];
+    let needs = name.contains(char::is_whitespace) || name.contains(SPECIAL);
+    if needs && !name.starts_with('"') {
         format!("\"{name}\"")
     } else {
         name.to_string()
@@ -283,5 +297,34 @@ mod tests {
     fn quoting() {
         assert_eq!(quote_arg("a.txt"), "a.txt");
         assert_eq!(quote_arg("my file.txt"), "\"my file.txt\"");
+    }
+
+    #[test]
+    fn names_with_cmd_metacharacters_are_quoted() {
+        for name in [
+            "setup(1).exe",
+            "notes&go.cmd&.txt",
+            "a^b",
+            "100%.txt",
+            "x|y",
+            "a<b>c",
+            "a;b",
+            "a,b",
+            "a=b",
+            "a!b",
+        ] {
+            assert_eq!(quote_arg(name), format!("\"{name}\""), "{name}");
+        }
+        assert_eq!(quote_arg("\"already\""), "\"already\"");
+    }
+
+    #[test]
+    fn line_for_a_console_that_stays_open_is_passed_whole() {
+        // With /S cmd strips exactly the outer pair of quotes and runs the rest as typed.
+        assert_eq!(
+            console_args(r#""setup (1).exe" /q"#),
+            r#"/S /K ""setup (1).exe" /q""#
+        );
+        assert_eq!(console_args("dir"), r#"/S /K "dir""#);
     }
 }

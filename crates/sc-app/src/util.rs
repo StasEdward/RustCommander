@@ -153,3 +153,42 @@ pub fn set_clipboard_text(owner: windows::Win32::Foundation::HWND, text: &str) -
         ok
     }
 }
+
+/// Why the shell would misread `path` (a display path), if it would: it takes plain paths,
+/// which Windows normalizes (a trailing dot or space dropped, `con` a device) and limits
+/// to 260 characters, while the panels list such files through `\\?\`. None when fine.
+pub fn shell_path_problem(path: &[u16]) -> Option<String> {
+    const MAX_PATH: usize = 260;
+    if path.len() >= MAX_PATH {
+        return Some(format!(
+            "{} is longer than {MAX_PATH} characters, which Windows Explorer cannot handle",
+            String::from_utf16_lossy(path)
+        ));
+    }
+    let wpath = sc_core::path::WPath::parse(&String::from_utf16_lossy(path))?;
+    sc_core::filename::check_path(&wpath)
+        .err()
+        .map(|(name, problem)| {
+            format!("\"{name}\": {problem}; Windows Explorer would act on another item")
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn w(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn paths_the_shell_would_misread_are_named() {
+        assert_eq!(shell_path_problem(&w(r"C:\work\report.txt")), None);
+        let dot = shell_path_problem(&w(r"C:\work\report.")).unwrap();
+        assert!(dot.contains("report."), "{dot}");
+        assert!(shell_path_problem(&w(r"C:\work\con")).is_some());
+        let long = format!(r"C:\{}\x.txt", "d".repeat(260));
+        assert!(shell_path_problem(&w(&long)).unwrap().contains("260"));
+        assert_eq!(shell_path_problem(&w(r"\\srv\share\a.txt")), None);
+    }
+}

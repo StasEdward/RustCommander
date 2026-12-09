@@ -28,12 +28,10 @@ const INVALID: &[u16] = &[
     b'*' as u16,
 ];
 
-/// True if `name` can be a file name: not empty and no character Windows refuses.
-pub fn is_valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name
-            .encode_utf16()
-            .any(|c| c < 0x20 || INVALID.contains(&c))
+/// Whether `name` can be a file name: the shared rules of `sc_core::filename` (no
+/// character Windows refuses, no device name, no trailing dot or space, not `.`/`..`).
+pub fn check_name(name: &str) -> std::result::Result<(), sc_core::filename::NameProblem> {
+    sc_core::filename::check_name(&name.encode_utf16().collect::<Vec<u16>>())
 }
 
 /// Creates the box at `rc` (client coordinates of `parent`) with `text`, selects
@@ -109,6 +107,22 @@ pub fn text(edit: HWND) -> String {
 
 /// `id` is the notification message, `refdata` the window to notify.
 unsafe extern "system" fn subclass(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    refdata: usize,
+) -> LRESULT {
+    // SAFETY: the arguments go on as Windows gave them. The guard keeps a panic from
+    // unwinding into Windows, which would end the process (see `crash`).
+    crate::crash::guard(LRESULT(0), || unsafe {
+        subclass_unguarded(hwnd, msg, wparam, lparam, id, refdata)
+    })
+}
+
+/// The body of `subclass`, run under its panic guard.
+unsafe fn subclass_unguarded(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,

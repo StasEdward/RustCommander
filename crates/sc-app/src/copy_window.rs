@@ -481,6 +481,9 @@ struct State {
     dead: Cell<bool>,
     /// `Finished` that arrived while the prompt was open.
     pending: RefCell<Option<Summary>>,
+    /// A question of the job that came while "Cancel this operation?" was open: shown
+    /// once that box is answered No (on Yes the job is cancelled, which also ends its wait).
+    pending_ask: RefCell<Option<Ask>>,
 }
 
 /// The state of a live progress window.
@@ -570,6 +573,7 @@ pub fn open(
         in_prompt: Cell::new(false),
         dead: Cell::new(false),
         pending: RefCell::new(None),
+        pending_ask: RefCell::new(None),
     });
     let template = progress_template(kind);
     let ptr = Box::into_raw(st);
@@ -629,6 +633,13 @@ pub fn on_event(hwnd: HWND, ev: JobEvent) {
     // window (and free the state).
     let st = unsafe { &*ptr };
     match ev {
+        // Never a second modal box on top of the cancel question.
+        JobEvent::Conflict(info) if st.in_prompt.get() => {
+            *st.pending_ask.borrow_mut() = Some(Ask::Conflict(info));
+        }
+        JobEvent::Error(info) if st.in_prompt.get() => {
+            *st.pending_ask.borrow_mut() = Some(Ask::Error(info));
+        }
         JobEvent::Conflict(info) => ask(hwnd, st, Ask::Conflict(info)),
         JobEvent::Error(info) => ask(hwnd, st, Ask::Error(info)),
         JobEvent::Finished(summary) => {
@@ -995,6 +1006,13 @@ unsafe fn confirm_cancel(dlg: HWND, ptr: *const State) {
         }
         let p = st.job.progress();
         update(dlg, st, &p);
+        // The cancel ends the job's wait for an answer: its question is dropped.
+        st.pending_ask.borrow_mut().take();
+    }
+    let question = st.pending_ask.borrow_mut().take();
+    if let Some(a) = question {
+        ask(dlg, st, a);
+        return;
     }
     let pending = st.pending.borrow_mut().take();
     if let Some(summary) = pending {
@@ -1097,6 +1115,15 @@ unsafe extern "system" fn progress_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> isize {
+    // SAFETY: the arguments go on as Windows gave them. The guard keeps a panic from
+    // unwinding into Windows, which would end the process (see `crash`).
+    crate::crash::guard(0, || unsafe {
+        progress_proc_unguarded(dlg, msg, wparam, lparam)
+    })
+}
+
+/// The body of `progress_proc`, run under its panic guard.
+unsafe fn progress_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
     if msg == WM_INITDIALOG {
         // SAFETY: lparam is the Box<State> pointer from `open`; ownership moves to the
         // dialog and is released in WM_NCDESTROY.
@@ -1403,6 +1430,15 @@ unsafe extern "system" fn question_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> isize {
+    // SAFETY: the arguments go on as Windows gave them. The guard keeps a panic from
+    // unwinding into Windows, which would end the process (see `crash`).
+    crate::crash::guard(0, || unsafe {
+        question_proc_unguarded(dlg, msg, wparam, lparam)
+    })
+}
+
+/// The body of `question_proc`, run under its panic guard.
+unsafe fn question_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
     if msg == WM_INITDIALOG {
         // SAFETY: lparam is the Box<QState> pointer from `ask`; ownership moves to the
         // dialog and is released in WM_NCDESTROY.

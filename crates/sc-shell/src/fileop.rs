@@ -49,9 +49,12 @@ pub enum FileOp {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpOutcome {
     Done,
+    /// Done for every source but these, which the shell could not find (gone since they
+    /// were listed): they were left out rather than stopping the whole operation.
+    Partial(Vec<Vec<u16>>),
     /// The user cancelled at least part of the operation in a shell dialog.
     Aborted,
     /// HRESULT of the failure.
@@ -59,26 +62,44 @@ pub enum OpOutcome {
 }
 
 /// Runs `op` on a new STA thread. `owner` (an HWND as isize) parents the shell dialogs.
-/// `done` is called on that thread when the operation has finished.
+/// `done` is called on that thread when the operation has finished, or at once (on the
+/// caller's thread) with `Failed` if the thread could not be started: the caller always
+/// hears back.
 pub fn spawn<F>(op: FileOp, owner: isize, done: F)
 where
     F: FnOnce(OpOutcome) + Send + 'static,
 {
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(done)));
+    let theirs = slot.clone();
     let spawned = std::thread::Builder::new()
         .name("sc-fileop".into())
         .spawn(move || {
             let outcome = match ComApartment::init_sta() {
                 Ok(_com) => match perform(&op, HWND(owner as _)) {
-                    Ok(true) => OpOutcome::Aborted,
-                    Ok(false) => OpOutcome::Done,
+                    Ok((true, _)) => OpOutcome::Aborted,
+                    Ok((false, left_out)) if left_out.is_empty() => OpOutcome::Done,
+                    Ok((false, left_out)) => OpOutcome::Partial(left_out),
                     Err(e) => OpOutcome::Failed(e.code().0),
                 },
                 Err(e) => OpOutcome::Failed(e.code().0),
             };
-            done(outcome);
+            let done = theirs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(done) = done {
+                done(outcome);
+            }
         });
-    if let Err(e) = spawned {
-        eprintln!("failed to spawn file operation thread: {e}");
+    if spawned.is_err() {
+        let done = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(done) = done {
+            const E_OUTOFMEMORY: i32 = 0x8007_000E_u32 as i32;
+            done(OpOutcome::Failed(E_OUTOFMEMORY));
+        }
     }
 }
 
@@ -111,20 +132,41 @@ fn ensure_folder(path: &[u16], owner: HWND) -> windows::core::Result<bool> {
             parent: parent.as_os_str().encode_wide().collect(),
             name: name.encode_wide().collect(),
         };
-        if perform(&op, owner)? {
+        if perform(&op, owner)?.0 {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// Returns Ok(true) if any part was aborted by the user.
-fn perform(op: &FileOp, owner: HWND) -> windows::core::Result<bool> {
+/// Shell items for `sources`; those the shell cannot find (gone since they were listed)
+/// are returned apart instead of failing the whole operation. Fails only when none is left.
+fn items(sources: &[Vec<u16>]) -> windows::core::Result<(Vec<IShellItem>, Vec<Vec<u16>>)> {
+    let (mut found, mut left_out, mut last_err) = (Vec::new(), Vec::new(), None);
+    for s in sources {
+        match item(s) {
+            Ok(i) => found.push(i),
+            Err(e) => {
+                left_out.push(s.clone());
+                last_err = Some(e);
+            }
+        }
+    }
+    match last_err {
+        Some(e) if found.is_empty() => Err(e),
+        _ => Ok((found, left_out)),
+    }
+}
+
+/// Returns whether any part was aborted by the user, and the sources left out because
+/// the shell could not find them.
+fn perform(op: &FileOp, owner: HWND) -> windows::core::Result<(bool, Vec<Vec<u16>>)> {
     if let FileOp::Copy { dest, .. } | FileOp::Move { dest, .. } = op
         && ensure_folder(dest, owner)?
     {
-        return Ok(true);
+        return Ok((true, Vec::new()));
     }
+    let mut left_out = Vec::new();
     // SAFETY: COM is initialized on this thread (STA); FileOperation is a system CLSID.
     let fo: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) }?;
     let flags = match op {
@@ -158,8 +200,9 @@ fn perform(op: &FileOp, owner: HWND) -> windows::core::Result<bool> {
                 let name = new_name.as_deref().map(nul);
                 let name_ptr = name.as_ref().map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr()));
                 let is_copy = matches!(op, FileOp::Copy { .. });
-                for s in sources {
-                    let src = item(s)?;
+                let (found, missing) = items(sources)?;
+                left_out = missing;
+                for src in found {
                     if is_copy {
                         fo.CopyItem(&src, &dest, name_ptr, None)?;
                     } else {
@@ -168,8 +211,10 @@ fn perform(op: &FileOp, owner: HWND) -> windows::core::Result<bool> {
                 }
             }
             FileOp::Delete { sources, .. } => {
-                for s in sources {
-                    fo.DeleteItem(&item(s)?, None)?;
+                let (found, missing) = items(sources)?;
+                left_out = missing;
+                for src in found {
+                    fo.DeleteItem(&src, None)?;
                 }
             }
             FileOp::Rename { source, new_name } => {
@@ -194,14 +239,15 @@ fn perform(op: &FileOp, owner: HWND) -> windows::core::Result<bool> {
                 .map(|b| b.as_bool())
                 .unwrap_or(false)
             {
-                return Ok(true);
+                return Ok((true, left_out));
             }
             return Err(e);
         }
-        Ok(fo
+        let aborted = fo
             .GetAnyOperationsAborted()
             .map(|b| b.as_bool())
-            .unwrap_or(false))
+            .unwrap_or(false);
+        Ok((aborted, left_out))
     }
 }
 
@@ -279,6 +325,25 @@ mod tests {
             b"hello"
         );
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn one_vanished_item_does_not_stop_the_others() {
+        let base = std::env::temp_dir().join(format!("sc-fileop-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("src")).unwrap();
+        std::fs::create_dir_all(base.join("dst")).unwrap();
+        std::fs::write(base.join("src").join("a.txt"), b"a").unwrap();
+        let p = |rel: &str| w(&base.join(rel).to_string_lossy());
+        let gone = p(r"src\gone.txt");
+        let r = run(FileOp::Copy {
+            sources: vec![gone.clone(), p(r"src\a.txt")],
+            dest: p("dst"),
+            new_name: None,
+        });
+        assert_eq!(r, OpOutcome::Partial(vec![gone]));
+        assert!(base.join(r"dst\a.txt").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 

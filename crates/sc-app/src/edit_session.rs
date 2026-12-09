@@ -147,7 +147,8 @@ pub fn pending(sessions: &[Session]) -> usize {
 }
 
 /// Starts `editor "file"` in `dir` on a worker thread and calls `on_exit` there when its
-/// process ends (or could not be started).
+/// process ends (or could not be started). The editor is started by its full path, never
+/// looked up in `dir` (see `programs`).
 pub fn launch(
     editor: String,
     file: &WPath,
@@ -155,10 +156,18 @@ pub fn launch(
     on_exit: impl FnOnce(Exit) + Send + 'static,
 ) {
     let args = format!("\"{file}\"");
+    // Called once: on the thread, or here if the thread cannot be started.
+    let slot: Once<Exit> = std::sync::Arc::new(std::sync::Mutex::new(Some(Box::new(on_exit))));
+    let theirs = slot.clone();
     let spawned = std::thread::Builder::new()
         .name("sc-edit".into())
         .spawn(move || {
+            let on_exit = |e: Exit| call_once(&theirs, e);
             let _com = sc_shell::ComApartment::init_sta();
+            let Some(editor) = crate::programs::locate(&editor, None) else {
+                on_exit(Exit::Failed);
+                return;
+            };
             let program = wide(&editor);
             let args = wide(&args);
             let dir = dir.map(|d| d.to_wide_nul());
@@ -193,14 +202,32 @@ pub fn launch(
                 Exit::Later
             });
         });
-    if let Err(e) = spawned {
-        eprintln!("failed to spawn editor thread: {e}");
+    if spawned.is_err() {
+        call_once(&slot, Exit::Failed);
+    }
+}
+
+/// A callback to be called at most once, from whichever thread gets to it.
+type Once<T> = std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce(T) + Send>>>>;
+
+fn call_once<T>(slot: &Once<T>, value: T) {
+    let f = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(f) = f {
+        f(value);
     }
 }
 
 /// The "click OK when you have finished" box, on its own thread so the panels stay
 /// usable; `on_ok` runs there when it is closed.
 pub fn wait_done(name: String, archive: String, on_ok: impl FnOnce() + Send + 'static) {
+    // Without the box (no thread), the session goes on as if OK was clicked: the user is
+    // then asked about the changed copy as usual.
+    let slot: Once<()> =
+        std::sync::Arc::new(std::sync::Mutex::new(Some(Box::new(move |()| on_ok()))));
+    let theirs = slot.clone();
     let spawned = std::thread::Builder::new()
         .name("sc-edit-done".into())
         .spawn(move || {
@@ -217,10 +244,10 @@ pub fn wait_done(name: String, archive: String, on_ok: impl FnOnce() + Send + 's
                     MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
                 );
             }
-            on_ok();
+            call_once(&theirs, ());
         });
-    if let Err(e) = spawned {
-        eprintln!("failed to spawn the Done box thread: {e}");
+    if spawned.is_err() {
+        call_once(&slot, ());
     }
 }
 

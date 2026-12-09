@@ -2,8 +2,8 @@
 //! streaming, sortable virtual result list below.
 //!
 //! The dialog talks to the main window only through two synchronous messages:
-//! `WM_APP_SEARCH_GOTO` (lparam = `*const WPath`, the file to show) and
-//! `WM_APP_SEARCH_FEED` (lparam = `*mut Option<Feed>`, the main window takes it).
+//! `WM_APP_SEARCH_GOTO` (the file to show, `take_goto`) and `WM_APP_SEARCH_FEED` (the
+//! results for a panel, `take_feed`); the messages themselves carry nothing.
 //! State follows the main window's rule: shared references only, `Cell`/`RefCell`
 //! inside, and no borrow is held across a call that can re-enter the dialog procedure.
 
@@ -87,7 +87,8 @@ const COLUMNS: [Column; 4] = [
     ("Modified", 128, false),
 ];
 
-/// Results above this count are re-sorted at most once a second while streaming.
+/// Results above this count are put in order at most once a second while streaming (new
+/// ones are sorted on their own and merged in, see `settle`).
 const RESORT_EVERY_BATCH_BELOW: usize = 50_000;
 /// Hard cap so a "*" search over a full disk cannot eat all memory.
 const MAX_HITS: u64 = 2_000_000;
@@ -100,6 +101,39 @@ pub struct Feed {
 }
 
 static DIALOG: AtomicIsize = AtomicIsize::new(0);
+
+/// What the dialog hands to the main window with `WM_APP_SEARCH_GOTO` and
+/// `WM_APP_SEARCH_FEED`. The messages carry nothing: any program can post a message to our
+/// window, and a pointer in its lparam would be read as ours. Only what the dialog put here
+/// is taken.
+static GOTO: std::sync::Mutex<Option<WPath>> = std::sync::Mutex::new(None);
+static FEED: std::sync::Mutex<Option<Feed>> = std::sync::Mutex::new(None);
+
+fn hand_goto(path: WPath) {
+    *GOTO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path);
+}
+
+/// The file the dialog asked to show, once.
+pub fn take_goto() -> Option<WPath> {
+    GOTO.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
+
+fn hand_feed(feed: Feed) {
+    *FEED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(feed);
+}
+
+/// The results the dialog asked to show in a panel, once.
+pub fn take_feed() -> Option<Feed> {
+    FEED.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
 
 #[derive(Clone, Copy, Default)]
 struct Colors {
@@ -124,6 +158,9 @@ struct State {
     root: RefCell<Option<WPath>>,
     title: RefCell<String>,
     hits: RefCell<Vec<Hit>>,
+    /// How many of `hits` (from the start) are in `sort` order; newer ones follow unsorted
+    /// until they are merged in (`order_new_hits`).
+    sorted: Cell<usize>,
     sort: Cell<Option<(usize, bool)>>,
     last_sort: Cell<Instant>,
     icons: RefCell<Option<Icons>>,
@@ -179,6 +216,7 @@ pub fn open(main: HWND, root: &WPath, theme: &Theme, dark: &DarkMode) {
         root: RefCell::new(None),
         title: RefCell::new(String::new()),
         hits: RefCell::new(Vec::new()),
+        sorted: Cell::new(0),
         sort: Cell::new(None),
         last_sort: Cell::new(Instant::now()),
         icons: RefCell::new(None),
@@ -715,6 +753,7 @@ fn start(dlg: HWND, st: &State) {
     *st.root.borrow_mut() = query.roots.first().cloned();
     *st.title.borrow_mut() = title;
     st.hits.borrow_mut().clear();
+    st.sorted.set(0);
     let list = st.list.get();
     listview::set_count(list, 0, false);
     let id = st.id.get() + 1;
@@ -772,15 +811,63 @@ fn compare(a: &Hit, b: &Hit, col: usize) -> Ordering {
     }
 }
 
+/// Brings `items` into order when its first `sorted` items already are: only the newer
+/// tail is sorted, then merged in. The result is what a stable sort of all of `items` gives,
+/// at the cost of sorting the tail and one pass of moves (not a sort of everything).
+fn settle<T>(items: &mut Vec<T>, sorted: usize, cmp: &dyn Fn(&T, &T) -> Ordering) {
+    let mut tail = items.split_off(sorted.min(items.len()));
+    if tail.is_empty() {
+        return;
+    }
+    tail.sort_by(|a, b| cmp(a, b));
+    if items.is_empty() {
+        *items = tail;
+        return;
+    }
+    // Where each new item goes: after the items in order that are not greater (stable).
+    // The tail is in order, so each search starts where the last one ended.
+    let mut cuts = Vec::with_capacity(tail.len());
+    let mut at = 0;
+    for t in &tail {
+        at += items[at..].partition_point(|h| cmp(h, t) != Ordering::Greater);
+        cuts.push(at);
+    }
+    let mut head = std::mem::take(items).into_iter();
+    let mut out = Vec::with_capacity(head.len() + tail.len());
+    let mut taken = 0;
+    for (t, cut) in tail.into_iter().zip(cuts) {
+        out.extend(head.by_ref().take(cut - taken));
+        taken = cut;
+        out.push(t);
+    }
+    out.extend(head);
+    *items = out;
+}
+
+/// While streaming, results are put in order after every batch while there are few, and
+/// at most once a second when there are many (each merge moves all of them).
+fn order_due(len: usize, done: bool, since_last: Duration) -> bool {
+    done || len < RESORT_EVERY_BATCH_BELOW || since_last >= Duration::from_secs(1)
+}
+
+/// Sorts all results (the sort order changed).
 fn sort_hits(st: &State) {
+    st.sorted.set(0);
+    order_new_hits(st);
+}
+
+/// Merges the results that arrived since the last time into the sorted ones.
+fn order_new_hits(st: &State) {
     let Some((col, desc)) = st.sort.get() else {
         return;
     };
     let mut hits = st.hits.borrow_mut();
-    hits.sort_by(|a, b| {
+    let cmp = |a: &Hit, b: &Hit| {
         let o = compare(a, b, col);
         if desc { o.reverse() } else { o }
-    });
+    };
+    settle(&mut hits, st.sorted.get(), &cmp);
+    st.sorted.set(hits.len());
     st.last_sort.set(Instant::now());
 }
 
@@ -815,11 +902,9 @@ fn on_events(dlg: HWND, st: &State) {
     let list = st.list.get();
     if appended || done.is_some() {
         let len = st.hits.borrow().len();
-        let resort = done.is_some()
-            || len < RESORT_EVERY_BATCH_BELOW
-            || st.last_sort.get().elapsed() >= Duration::from_secs(1);
+        let resort = order_due(len, done.is_some(), st.last_sort.get().elapsed());
         if resort {
-            sort_hits(st);
+            order_new_hits(st);
         }
         listview::set_count(list, len, true);
         if resort && st.sort.get().is_some() {
@@ -868,14 +953,14 @@ fn goto(st: &State) {
     let Some(hit) = selected_hit(st) else {
         return;
     };
-    let path = hit.path();
-    // SAFETY: synchronous send; `path` outlives the call. No borrow of `st` is held.
+    hand_goto(hit.path());
+    // SAFETY: valid HWND; the message carries no pointer. No borrow of `st` is held.
     unsafe {
         SendMessageW(
             st.main,
             WM_APP_SEARCH_GOTO,
             Some(WPARAM(0)),
-            Some(LPARAM(&path as *const WPath as isize)),
+            Some(LPARAM(0)),
         );
     }
 }
@@ -932,18 +1017,18 @@ fn feed(st: &State) {
             ))
         })
         .collect();
-    let mut payload = Some(Feed {
+    hand_feed(Feed {
         root,
         title: st.title.borrow().clone(),
         entries,
     });
-    // SAFETY: synchronous send; the main window takes the value out of `payload`.
+    // SAFETY: valid HWND; the message carries no pointer.
     unsafe {
         SendMessageW(
             st.main,
             WM_APP_SEARCH_FEED,
             Some(WPARAM(0)),
-            Some(LPARAM(&mut payload as *mut Option<Feed> as isize)),
+            Some(LPARAM(0)),
         );
     }
 }
@@ -1079,6 +1164,15 @@ fn result(dlg: HWND, value: isize) -> isize {
 }
 
 unsafe extern "system" fn dlg_proc(dlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
+    // SAFETY: the arguments go on as Windows gave them. The guard keeps a panic from
+    // unwinding into Windows, which would end the process (see `crash`).
+    crate::crash::guard(0, || unsafe {
+        dlg_proc_unguarded(dlg, msg, wparam, lparam)
+    })
+}
+
+/// The body of `dlg_proc`, run under its panic guard.
+unsafe fn dlg_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
     if msg == WM_INITDIALOG {
         // SAFETY: lparam is the Box<State> pointer from `open`; ownership moves to the
         // dialog and is released in WM_NCDESTROY.
@@ -1218,6 +1312,17 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    #[test]
+    fn the_main_window_takes_only_what_the_dialog_handed_over() {
+        // A message from anyone else finds nothing to take.
+        assert!(take_goto().is_none());
+        let p = WPath::parse(r"C:\x\a.txt").unwrap();
+        hand_goto(p.clone());
+        assert_eq!(take_goto(), Some(p));
+        assert!(take_goto().is_none(), "taken once");
+        assert!(take_feed().is_none());
+    }
+
     fn hit(dir: &str, name: &str) -> Hit {
         let n: Vec<u16> = name.encode_utf16().collect();
         Hit {
@@ -1228,6 +1333,59 @@ mod tests {
 
     fn rel(root: &str, h: &Hit) -> Option<String> {
         relative_name(&WPath::parse(root).unwrap(), h).map(|v| String::from_utf16_lossy(&v))
+    }
+
+    /// (key, arrival number): the key is compared, the number shows stability.
+    fn settled(items: &[(u32, u32)], sorted: usize, desc: bool) -> Vec<(u32, u32)> {
+        let mut v = items.to_vec();
+        let cmp = |a: &(u32, u32), b: &(u32, u32)| {
+            let o = a.0.cmp(&b.0);
+            if desc { o.reverse() } else { o }
+        };
+        settle(&mut v, sorted, &cmp);
+        v
+    }
+
+    #[test]
+    fn settling_merges_the_new_tail_like_a_stable_sort() {
+        let mut seed = 1u32;
+        let items: Vec<(u32, u32)> = (0..500)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                ((seed >> 16) % 40, i)
+            })
+            .collect();
+        for desc in [false, true] {
+            for sorted in [0, 1, 37, 250, 499, 500] {
+                // The head is in order already, as after an earlier merge.
+                let mut v = items.clone();
+                v[..sorted].sort_by(|a, b| {
+                    let o = a.0.cmp(&b.0);
+                    if desc { o.reverse() } else { o }
+                });
+                let mut want = v.clone();
+                want.sort_by(|a, b| {
+                    let o = a.0.cmp(&b.0);
+                    if desc { o.reverse() } else { o }
+                });
+                assert_eq!(
+                    settled(&v, sorted, desc),
+                    want,
+                    "sorted {sorted}, desc {desc}"
+                );
+            }
+        }
+        assert!(settled(&[], 0, false).is_empty());
+    }
+
+    #[test]
+    fn many_results_are_ordered_at_most_once_a_second() {
+        let soon = Duration::from_millis(200);
+        let later = Duration::from_secs(1);
+        assert!(order_due(10, false, soon), "few: after every batch");
+        assert!(!order_due(RESORT_EVERY_BATCH_BELOW, false, soon));
+        assert!(order_due(RESORT_EVERY_BATCH_BELOW, false, later));
+        assert!(order_due(1_000_000, true, soon), "always at the end");
     }
 
     #[test]
