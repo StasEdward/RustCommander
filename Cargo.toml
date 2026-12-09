@@ -10,6 +10,9 @@ publish = false
 
 [workspace.dependencies]
 windows = "0.101"
+# Named directly only because `#[implement]` expands to `::windows_core` paths; it is the
+# same crate `windows` already depends on.
+windows-core = "0.101"
 sc-core = { path = "crates/sc-core" }
 sc-shell = { path = "crates/sc-shell" }
 

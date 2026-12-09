@@ -602,6 +602,7 @@ version = "0.1.0"
 dependencies = [
  "sc-core",
  "windows",
+ "windows-core 0.101.0",
 ]
 
 [[package]]

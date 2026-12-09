@@ -280,6 +280,25 @@ pub fn scroll_to_top(hwnd: HWND, top: usize) {
     send(hwnd, LVM_SCROLL, 0, dy);
 }
 
+/// Scrolls by `rows` rows (negative: up).
+pub fn scroll_rows(hwnd: HWND, rows: i32) {
+    let mut rc = windows::Win32::Foundation::RECT::default();
+    let h = if send(
+        hwnd,
+        LVM_GETITEMRECT,
+        top_index(hwnd),
+        &mut rc as *mut _ as isize,
+    ) != 0
+    {
+        rc.bottom - rc.top
+    } else {
+        0
+    };
+    if h > 0 {
+        send(hwnd, LVM_SCROLL, 0, (rows * h) as isize);
+    }
+}
+
 /// Row and column under `pt` (client coordinates), if the point is on a row.
 pub fn hit_test(hwnd: HWND, pt: windows::Win32::Foundation::POINT) -> Option<(usize, usize)> {
     let mut info = LVHITTESTINFO {

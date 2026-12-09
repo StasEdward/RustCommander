@@ -5,6 +5,10 @@ mod com;
 #[cfg(windows)]
 pub mod contextmenu;
 #[cfg(windows)]
+pub mod dnd;
+#[cfg(windows)]
 pub mod fileop;
 #[cfg(windows)]
 pub use com::ComApartment;
+#[cfg(windows)]
+pub use dnd::OleApartment;

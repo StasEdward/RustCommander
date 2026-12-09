@@ -14,6 +14,8 @@ mod darkmode;
 #[cfg(windows)]
 mod dialog;
 #[cfg(windows)]
+mod dnd;
+#[cfg(windows)]
 mod drivebar;
 #[cfg(windows)]
 mod edit_session;
