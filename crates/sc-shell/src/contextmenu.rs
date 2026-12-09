@@ -62,9 +62,26 @@ impl MenuHandler {
     }
 }
 
-/// IContextMenu for `paths` (items of one folder). The PIDLs are returned too and must
-/// outlive the menu's use.
+/// Whether every one of `paths` (full display paths) lies in the same folder, compared
+/// without regard to case. One menu acts on the items of one folder only.
+pub fn one_folder(paths: &[Vec<u16>]) -> bool {
+    let parent = |p: &[u16]| {
+        let p = p.strip_suffix(&[u16::from(b'\\')]).unwrap_or(p);
+        let end = p.iter().rposition(|&c| c == u16::from(b'\\')).unwrap_or(0);
+        String::from_utf16_lossy(&p[..end]).to_uppercase()
+    };
+    let mut parents = paths.iter().map(|p| parent(p));
+    let first = parents.next();
+    parents.all(|p| Some(p) == first)
+}
+
+/// IContextMenu for `paths` (items of one folder; anything else is refused with
+/// E_INVALIDARG, as the folder of the first would be given the names of all). The PIDLs
+/// are returned too and must outlive the menu's use.
 fn context_menu_of(owner: HWND, paths: &[Vec<u16>]) -> Result<(Pidls, IContextMenu)> {
+    if !one_folder(paths) {
+        return Err(windows::Win32::Foundation::E_INVALIDARG.into());
+    }
     let mut pidls = Pidls(Vec::with_capacity(paths.len()));
     for p in paths {
         let wide: Vec<u16> = p.iter().copied().chain(Some(0)).collect();
@@ -188,4 +205,38 @@ pub fn show(
         let _ = DestroyMenu(menu);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn w(paths: &[&str]) -> Vec<Vec<u16>> {
+        paths.iter().map(|p| p.encode_utf16().collect()).collect()
+    }
+
+    #[test]
+    fn items_of_one_folder() {
+        assert!(one_folder(&w(&[r"C:\a\x.txt"])));
+        assert!(one_folder(&w(&[r"C:\a\x.txt", r"c:\A\y.txt", r"C:\a\sub"])));
+        assert!(one_folder(&w(&[r"\\srv\share\x", r"\\SRV\Share\y"])));
+    }
+
+    #[test]
+    fn items_of_several_folders() {
+        // Search results: names relative to the search root, in different folders.
+        assert!(!one_folder(&w(&[r"C:\root\a\x.txt", r"C:\root\b\y.txt"])));
+        assert!(!one_folder(&w(&[r"C:\root\x.txt", r"C:\root\b\y.txt"])));
+        assert!(!one_folder(&w(&[r"C:\a\x.txt", r"D:\a\x.txt"])));
+    }
+
+    #[test]
+    fn menu_of_several_folders_is_refused() {
+        let paths = w(&[r"C:\Windows\notepad.exe", r"C:\Windows\System32\cmd.exe"]);
+        let err = context_menu_of(HWND::default(), &paths).err();
+        assert_eq!(
+            err.map(|e| e.code()),
+            Some(windows::Win32::Foundation::E_INVALIDARG)
+        );
+    }
 }

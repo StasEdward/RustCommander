@@ -5800,25 +5800,40 @@ impl MainWindow {
         }
         let panel = &self.panels[idx];
         let cursor = listview::cursor(panel.list());
-        let paths: Vec<Vec<u16>> = {
+        let (mut paths, under_cursor): (Vec<Vec<u16>>, Vec<Vec<u16>>) = {
             let st = panel.st();
             let Some(base) = st.model.path() else {
                 return;
             };
-            let names: Vec<Vec<u16>> = match cursor {
-                Some(r) if st.model.is_marked(r) => st
-                    .model
-                    .marked_names()
-                    .into_iter()
-                    .map(|n| n.to_vec())
-                    .collect(),
-                _ => st.name_at(cursor).into_iter().collect(),
+            let full = |names: Vec<Vec<u16>>| -> Vec<Vec<u16>> {
+                names
+                    .iter()
+                    .map(|n| base.join(n).as_wide().to_vec())
+                    .collect()
             };
-            names
-                .iter()
-                .map(|n| base.join(n).as_wide().to_vec())
-                .collect()
+            let under_cursor = full(st.name_at(cursor).into_iter().collect());
+            let paths = match cursor {
+                Some(r) if st.model.is_marked(r) => full(
+                    st.model
+                        .marked_names()
+                        .into_iter()
+                        .map(|n| n.to_vec())
+                        .collect(),
+                ),
+                _ => under_cursor.clone(),
+            };
+            (paths, under_cursor)
         };
+        // Marked search results can lie in several folders; one menu cannot act on them.
+        if !contextmenu::one_folder(&paths) {
+            paths = under_cursor;
+            self.set_error(
+                idx,
+                "The marked items are in different folders: \
+                 this menu is for the item under the cursor only"
+                    .to_string(),
+            );
+        }
         if paths.is_empty() {
             return;
         }
