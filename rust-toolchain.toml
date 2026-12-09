@@ -1,0 +1,8 @@
+# The Rust release CI builds with, so a new stable (and its new clippy lints, which CI
+# denies) never breaks a build by itself. Raise it in a PR of its own and fix what the new
+# clippy finds there.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+targets = ["x86_64-pc-windows-msvc"]
+profile = "minimal"

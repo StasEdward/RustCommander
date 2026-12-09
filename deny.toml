@@ -1,0 +1,5 @@
+# cargo-deny policy (see .github/workflows/audit.yml). Only `check advisories` runs in CI:
+# a dependency with a published vulnerability fails the check. The app builds for one
+# target only, so advisories for crates used on other platforms do not count.
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
