@@ -530,11 +530,16 @@ mod tests {
         p.as_os_str().encode_wide().collect()
     }
 
+    /// A fresh folder under %TEMP%, as a long path: CI runners give %TEMP% as an 8.3 short
+    /// path (`C:\Users\RUNNER~1\...`), while the shell hands paths back in long form.
     fn temp_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("sc-dnd-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        let long = std::fs::canonicalize(&dir).unwrap();
+        // canonicalize returns a verbatim `\\?\C:\...` path; the shell gives `C:\...`.
+        let text = long.to_string_lossy();
+        std::path::PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text))
     }
 
     #[test]
