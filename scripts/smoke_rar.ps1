@@ -43,7 +43,8 @@ foreach ($n in 'multivol.part1.rar', 'multivol.part2.rar', 'multivol.part3.rar',
   Copy-Item "$data\$n" "$t\src\$n"
 }
 $hadIni = Test-Path $ini
-if ($hadIni) { Copy-Item $ini "$ini.bak" -Force }
+if (Test-Path "$ini.bak") { throw "$ini.bak exists, left by an interrupted run: put it back as $ini or delete it, then run again" }
+if ($hadIni) { Copy-Item $ini "$ini.bak" }
 [IO.File]::WriteAllText($ini, "[Theme]`r`nMode=dark`r`nUndocumentedDarkMode=1`r`n`r`n[LeftTabs]`r`nCount=1`r`nActive=0`r`nTab0=$t\src`r`n`r`n[RightTabs]`r`nCount=1`r`nActive=0`r`nTab0=$t\d1`r`n`r`n[Window]`r`nLeft=100`r`nTop=100`r`nRight=1200`r`nBottom=800`r`nMaximized=0`r`n")
 
 $script:fails = 0

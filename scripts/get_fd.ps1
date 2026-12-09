@@ -1,21 +1,34 @@
-# Downloads the latest official fd release (github.com/sharkdp/fd) for Windows x64 into
-# target\tools\fd. Nothing is installed system-wide; delete the folder to remove it.
+# Downloads a pinned official fd release (github.com/sharkdp/fd) for Windows x64 into
+# target\tools\fd, for the benchmarks. Nothing is installed system-wide; delete the folder
+# to remove it.
+#
+# The release and the SHA-256 of its zip are pinned: a file that does not match is deleted
+# before it is unpacked or run. To move to a newer fd, change both values; GitHub shows the
+# asset's digest on the release page and in its API ("digest": "sha256:...").
 $ErrorActionPreference = 'Stop'
+$tag = 'v10.5.2'
+$sha256 = '7edac75ef96b7e9a01ebb251a21ee86ea365a09adcfb865f1ec3346a906153b6'
+
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 Set-Location (Split-Path $PSScriptRoot -Parent)
 $dest = 'target\tools\fd'
 New-Item -ItemType Directory $dest -Force | Out-Null
-$rel = Invoke-RestMethod 'https://api.github.com/repos/sharkdp/fd/releases/latest' -Headers @{ 'User-Agent' = 'sc-bench' }
-$asset = $rel.assets | Where-Object { $_.name -like '*x86_64-pc-windows-msvc.zip' } | Select-Object -First 1
-"release: $($rel.tag_name); asset: $($asset.name); size: $($asset.size) bytes; url: $($asset.browser_download_url)"
-if ($asset.browser_download_url -notlike 'https://github.com/sharkdp/fd/releases/download/*') { throw 'unexpected download URL' }
-$zip = Join-Path $dest $asset.name
-Invoke-WebRequest $asset.browser_download_url -OutFile $zip -UseBasicParsing -Headers @{ 'User-Agent' = 'sc-bench' }
-"sha256: $((Get-FileHash $zip -Algorithm SHA256).Hash)"
-if ($asset.digest) { "github digest: $($asset.digest)" }
+$name = "fd-$tag-x86_64-pc-windows-msvc.zip"
+$url = "https://github.com/sharkdp/fd/releases/download/$tag/$name"
+$zip = Join-Path $dest $name
+"release: $tag; url: $url"
+Invoke-WebRequest $url -OutFile $zip -UseBasicParsing -Headers @{ 'User-Agent' = 'sc-bench' }
+
+$actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($actual -ne $sha256) {
+    Remove-Item $zip -Force
+    throw "SHA-256 mismatch for $name`n  expected $sha256`n  got      $actual`nThe download was deleted."
+}
+"sha256: $actual (matches)"
+
 Expand-Archive $zip -DestinationPath $dest -Force
 $fd = Get-ChildItem $dest -Recurse -Filter fd.exe | Select-Object -First 1
 "fd: $($fd.FullName)"
-& $fd.FullName --version
 $sig = Get-AuthenticodeSignature $fd.FullName
 "signature: $($sig.Status) $($sig.SignerCertificate.Subject)"
+& $fd.FullName --version

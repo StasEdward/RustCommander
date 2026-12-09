@@ -1,7 +1,7 @@
 # M3 smoke test (tabs): works only inside %TEMP%\sc-smoke-m3. Restores the user's INI afterwards.
 # No file operations are triggered from the app; only folders created here are touched.
 $ErrorActionPreference = 'Stop'
-$root = 'c:\Users\edwards\source\repos\StasEdward\StasevCommander'
+$root = Split-Path $PSScriptRoot -Parent
 $exe = "$root\target\release\RustCommander.exe"
 $ini = "$root\target\release\RustCommander.ini"
 $t = Join-Path $env:TEMP 'sc-smoke-m3'
@@ -11,7 +11,8 @@ New-Item -ItemType Directory "$t\a", "$t\b", "$t\c", "$t\r" | Out-Null
 1..4 | ForEach-Object { 'x' | Set-Content "$t\b\b$_.txt" }
 1..6 | ForEach-Object { 'x' | Set-Content "$t\c\c$_.txt" }
 $hadIni = Test-Path $ini
-if ($hadIni) { Copy-Item $ini "$ini.bak" -Force }
+if (Test-Path "$ini.bak") { throw "$ini.bak exists, left by an interrupted run: put it back as $ini or delete it, then run again" }
+if ($hadIni) { Copy-Item $ini "$ini.bak" }
 @"
 [Theme]
 Mode=system

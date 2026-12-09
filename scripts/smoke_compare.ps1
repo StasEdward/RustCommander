@@ -73,7 +73,8 @@ Make 'L\sub\deep\d.txt' 'deep new' $base.AddHours(2)
 Make 'R\sub\deep\d.txt' 'deep old' $base
 Make 'L\newdir\n.txt' 'n' $base
 $hadIni = Test-Path $ini
-if ($hadIni) { Copy-Item $ini "$ini.bak" -Force }
+if (Test-Path "$ini.bak") { throw "$ini.bak exists, left by an interrupted run: put it back as $ini or delete it, then run again" }
+if ($hadIni) { Copy-Item $ini "$ini.bak" }
 [IO.File]::WriteAllText($ini, "[Theme]`r`nMode=dark`r`n`r`n[LeftTabs]`r`nCount=1`r`nActive=0`r`nTab0=$t\L`r`n`r`n[RightTabs]`r`nCount=1`r`nActive=0`r`nTab0=$t\R`r`n")
 
 $script:fails = 0

@@ -14,7 +14,8 @@ New-Item -ItemType Directory "$t\p\sub1", "$t\q" | Out-Null
 'h' | Set-Content "$t\p\hid.txt"; (Get-Item "$t\p\hid.txt").Attributes = 'Hidden'
 'q' | Set-Content "$t\q\only.dat"
 $hadIni = Test-Path $ini
-if ($hadIni) { Copy-Item $ini "$ini.bak" -Force }
+if (Test-Path "$ini.bak") { throw "$ini.bak exists, left by an interrupted run: put it back as $ini or delete it, then run again" }
+if ($hadIni) { Copy-Item $ini "$ini.bak" }
 @"
 [Theme]
 Mode=dark

@@ -16,7 +16,8 @@ $privet = -join [char[]](0x41F, 0x440, 0x438, 0x432, 0x435, 0x442)
 'needle deep' | Set-Content "$t\data\sub\deep\c.log"
 'needle locked' | Set-Content "$t\data\locked.txt"
 $hadIni = Test-Path $ini
-if ($hadIni) { Copy-Item $ini "$ini.bak" -Force }
+if (Test-Path "$ini.bak") { throw "$ini.bak exists, left by an interrupted run: put it back as $ini or delete it, then run again" }
+if ($hadIni) { Copy-Item $ini "$ini.bak" }
 @"
 [Theme]
 Mode=system
