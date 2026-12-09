@@ -1,6 +1,7 @@
 //! Process-wide cache of archive indexes, so going in and out of folders inside an
 //! archive does not re-read it. Keyed by the full path, valid while every file it was
-//! read from (all volumes of a RAR set) keeps its size and modification time. An index
+//! read from (all volumes of a RAR set) keeps its stamp (size, modification and change
+//! time). An index
 //! of an archive with encrypted names is served only to a request with the same password.
 
 use super::Password;
@@ -52,7 +53,7 @@ fn unchanged(index: &ArchiveIndex) -> bool {
         && index
             .stamp
             .iter()
-            .all(|(p, size, mtime)| super::file_stamp(p).is_ok_and(|now| now == (*size, *mtime)))
+            .all(|(p, stamp)| super::file_stamp(p).is_ok_and(|now| now == *stamp))
 }
 
 fn key_of(path: &WPath) -> Vec<u16> {
@@ -212,6 +213,34 @@ mod tests {
         assert!(!Arc::ptr_eq(&a, &b));
         assert!(b.get(&w("new-and-longer.txt")).is_some());
         assert!(b.get(&w("old.txt")).is_none());
+    }
+
+    #[test]
+    fn cache_sees_a_change_that_kept_size_and_date() {
+        // A tool that writes the archive anew and puts the old date back (`touch -r`,
+        // some sync tools): size and date alone would serve the old listing.
+        let t = TempDir::new("cache-same-stamp");
+        let cache = Cache::new(CAPACITY);
+        let p = t.file("a.zip");
+        zip_with(&p, "old.txt");
+        let md = std::fs::metadata(&p).unwrap();
+        let (size, mtime) = (md.len(), md.modified().unwrap());
+        let a = cache
+            .get(&wpath(&p), None, &AtomicBool::new(false))
+            .unwrap();
+        // Later than the first write by more than any clock tick.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        zip_with(&p, "new.txt");
+        let f = std::fs::File::options().write(true).open(&p).unwrap();
+        f.set_modified(mtime).unwrap();
+        drop(f);
+        let md = std::fs::metadata(&p).unwrap();
+        assert_eq!((md.len(), md.modified().unwrap()), (size, mtime));
+        let b = cache
+            .get(&wpath(&p), None, &AtomicBool::new(false))
+            .unwrap();
+        assert!(!Arc::ptr_eq(&a, &b), "rebuilt");
+        assert!(b.get(&w("new.txt")).is_some());
     }
 
     fn rar(name: &str) -> WPath {

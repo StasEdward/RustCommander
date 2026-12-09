@@ -234,12 +234,60 @@ pub fn guarded<T>(f: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(Err(E_DAMAGED))
 }
 
-/// (size, last write time) of the file at `path`.
-pub(crate) fn file_stamp(path: &WPath) -> Result<(u64, std::time::SystemTime), i32> {
-    let md = open_read(path)
-        .and_then(|f| f.metadata())
-        .map_err(|e| io_hr(&e))?;
-    Ok((md.len(), md.modified().map_err(|e| io_hr(&e))?))
+/// What tells one version of a file from another without reading it: an index, a temp
+/// copy or a planned change is valid only while the archive file has the same stamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileStamp {
+    pub size: u64,
+    pub modified: std::time::SystemTime,
+    /// The file system's change time (FILETIME): it moves on every write and every change
+    /// of the file's metadata, setting the last write time back included, and no program
+    /// sets it. It catches a file written anew with its old size and date put back, and
+    /// another file put in its place. 0 where the volume does not keep it (FAT).
+    pub changed: u64,
+}
+
+/// The stamp of the file at `path`.
+pub(crate) fn file_stamp(path: &WPath) -> Result<FileStamp, i32> {
+    let file = open_read(path).map_err(|e| io_hr(&e))?;
+    let md = file.metadata().map_err(|e| io_hr(&e))?;
+    Ok(FileStamp {
+        size: md.len(),
+        modified: md.modified().map_err(|e| io_hr(&e))?,
+        changed: change_time(&file),
+    })
+}
+
+/// The change time of an open file; 0 when it cannot be read (the stamp then rests on
+/// size and date, as it would on a volume without one).
+#[cfg(windows)]
+fn change_time(file: &std::fs::File) -> u64 {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
+    };
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: the handle is the open file's and stays valid for the call; `info` is the
+    // struct this class fills, with its size passed along.
+    let read = unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileBasicInfo,
+            (&mut info as *mut FILE_BASIC_INFO).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if read.is_ok() {
+        info.ChangeTime as u64
+    } else {
+        0
+    }
+}
+
+#[cfg(not(windows))]
+fn change_time(_: &std::fs::File) -> u64 {
+    0
 }
 
 /// A RAR self-extractor: an `.exe`/`.sfx` with a RAR 1.5+ signature in its first 8 MiB
@@ -344,6 +392,43 @@ pub(crate) fn io_hr(e: &std::io::Error) -> i32 {
     }
 }
 
+/// Whether the process with this id may still be running, for telling the temp files of
+/// a run that crashed (named with its id) from those of a run still using them. Only a
+/// process that is known to be gone counts as gone: one that cannot be opened (another
+/// user's, a protected one) or queried is taken as running, so its files are left alone.
+#[cfg(windows)]
+pub fn process_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: plain call; the handle it gives is closed below.
+    let h = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(h) => h,
+        Err(e) => return alive_after_open_error(e.code().0),
+    };
+    let mut code = 0u32;
+    // SAFETY: `h` is a valid process handle and `code` a writable u32; the handle is
+    // closed once.
+    let queried = unsafe {
+        let ok = GetExitCodeProcess(h, &mut code).is_ok();
+        let _ = CloseHandle(h);
+        ok
+    };
+    !queried || code == STILL_ACTIVE.0 as u32
+}
+
+#[cfg(not(windows))]
+pub fn process_alive(_pid: u32) -> bool {
+    true
+}
+
+/// After `OpenProcess` failed: only "invalid parameter" says there is no such process.
+fn alive_after_open_error(hr: i32) -> bool {
+    const E_INVALID_PARAMETER: i32 = 0x8007_0057_u32 as i32;
+    hr != E_INVALID_PARAMETER
+}
+
 /// FILETIME (UTC) for Unix seconds; 0 for dates before 1601 or unknown.
 pub(crate) fn unix_to_filetime(secs: i64) -> u64 {
     const EPOCH_DIFF: i64 = 11_644_473_600;
@@ -433,6 +518,17 @@ pub(crate) mod tests {
 
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn a_process_that_cannot_be_opened_counts_as_running() {
+        const E_ACCESS_DENIED: i32 = 0x8007_0005_u32 as i32;
+        const E_INVALID_PARAMETER: i32 = 0x8007_0057_u32 as i32;
+        assert!(process_alive(std::process::id()));
+        assert!(!process_alive(u32::MAX - 3), "no process has this id");
+        // Another user's or a protected process: it is there, we may not look at it.
+        assert!(alive_after_open_error(E_ACCESS_DENIED));
+        assert!(!alive_after_open_error(E_INVALID_PARAMETER));
     }
 
     fn temp(name: &str) -> std::path::PathBuf {

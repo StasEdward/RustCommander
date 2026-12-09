@@ -3,7 +3,8 @@
 //! Several folders are measured at once, one folder per worker thread; each worker walks
 //! its folder depth-first. Links (junctions, symbolic links) are not followed, so a size
 //! is never counted twice through a link and loops are impossible. The work stops as soon
-//! as the panel's generation changes (the user navigated away).
+//! as the panel's generation changes (the user navigated away). `Done` always comes, also
+//! when a worker panics or no thread can be started (see `WorkerSlot`).
 
 use crate::entry::Entry;
 use crate::listing::enumerate;
@@ -100,50 +101,117 @@ where
         names,
         current,
     } = req;
-    let shared = Arc::new((
+    // Test hook: no thread can be started for a base containing `__nospawn__`.
+    let refuse = cfg!(test) && base.to_string_lossy().contains("__nospawn__");
+    let shared = Arc::new(Shared {
+        tag,
+        generation,
         base,
         names,
-        AtomicUsize::new(0),
+        next: AtomicUsize::new(0),
         current,
-        Mutex::new(tx),
+        tx: Mutex::new(tx),
         wake,
-        AtomicUsize::new(threads),
-    ));
+        alive: AtomicUsize::new(threads),
+    });
     for _ in 0..threads {
-        let sh = shared.clone();
-        let spawned = std::thread::Builder::new()
-            .name("sc-dirsize".into())
-            .spawn(move || {
-                let (base, names, next, current, tx, wake, alive) = &*sh;
-                let stop = || current.load(Ordering::Acquire) != generation;
-                let send = |ev: SizeEvent| {
-                    let ok = tx.lock().map(|t| t.send(ev).is_ok()).unwrap_or(false);
-                    if ok {
-                        wake();
-                    }
-                };
-                loop {
-                    let i = next.fetch_add(1, Ordering::AcqRel);
-                    let Some(name) = names.get(i) else { break };
-                    match folder_size(&base.join(name), &stop) {
-                        Some(size) => send(SizeEvent::Size {
-                            tag,
-                            generation,
-                            name: name.clone(),
-                            size,
-                        }),
-                        None => return, // stopped: nobody wants the rest
-                    }
-                }
-                // The last worker to finish reports the end.
-                if alive.fetch_sub(1, Ordering::AcqRel) == 1 && !stop() {
-                    send(SizeEvent::Done { tag, generation });
-                }
-            });
+        let slot = WorkerSlot(shared.clone());
+        // If the thread cannot start, the closure is dropped unrun and so is `slot`.
+        let spawned = spawn_thread(refuse, move || measure(&slot.0));
         if let Err(e) = spawned {
             eprintln!("failed to spawn size thread: {e}");
         }
     }
+}
+
+/// What the size workers of one request share.
+struct Shared<W> {
+    tag: usize,
+    generation: u64,
+    base: WPath,
+    names: Vec<Vec<u16>>,
+    /// Index in `names` of the next folder to measure.
+    next: AtomicUsize,
+    current: Arc<AtomicU64>,
+    tx: Mutex<Sender<SizeEvent>>,
+    wake: W,
+    /// Workers that have not ended yet.
+    alive: AtomicUsize,
+}
+
+impl<W: Fn()> Shared<W> {
+    /// The panel moved on: nobody wants the results.
+    fn stopped(&self) -> bool {
+        self.current.load(Ordering::Acquire) != self.generation
+    }
+
+    fn send(&self, ev: SizeEvent) {
+        let sent = self
+            .tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(ev)
+            .is_ok();
+        if sent {
+            (self.wake)();
+        }
+    }
+}
+
+/// One worker's place in a request. Dropping it counts the worker out however it ends:
+/// done, stopped, panicked, or never started because no thread could be created. The
+/// last one out sends `Done`, so the panel never waits for a thread that is gone. A folder
+/// whose worker panicked gets no size.
+struct WorkerSlot<W: Fn()>(Arc<Shared<W>>);
+
+impl<W: Fn()> Drop for WorkerSlot<W> {
+    fn drop(&mut self) {
+        let sh = &self.0;
+        if sh.alive.fetch_sub(1, Ordering::AcqRel) == 1 && !sh.stopped() {
+            sh.send(SizeEvent::Done {
+                tag: sh.tag,
+                generation: sh.generation,
+            });
+        }
+    }
+}
+
+/// A worker: measures folders from the shared list until none is left or the panel
+/// moved on.
+fn measure<W: Fn()>(sh: &Shared<W>) {
+    let stop = || sh.stopped();
+    loop {
+        let i = sh.next.fetch_add(1, Ordering::AcqRel);
+        let Some(name) = sh.names.get(i) else { break };
+        if cfg!(test) && String::from_utf16_lossy(name).contains("__panic__") {
+            panic!("test hook: size worker panics");
+        }
+        match folder_size(&sh.base.join(name), &stop) {
+            Some(size) => sh.send(SizeEvent::Size {
+                tag: sh.tag,
+                generation: sh.generation,
+                name: name.clone(),
+                size,
+            }),
+            None => break, // stopped: nobody wants the rest
+        }
+    }
+}
+
+/// Starts a size worker running `f`. With `refuse` (a test hook) no thread is started and
+/// `f` is dropped unrun, as when the OS cannot create one.
+fn spawn_thread<F>(refuse: bool, f: F) -> std::io::Result<()>
+where
+    F: FnOnce() + Send + 'static,
+{
+    if refuse {
+        drop(f);
+        return Err(std::io::Error::other("test hook: no thread"));
+    }
+    std::thread::Builder::new()
+        .name("sc-dirsize".into())
+        .spawn(f)
+        .map(drop)
 }
 
 #[cfg(all(test, windows))]
@@ -190,5 +258,37 @@ mod tests {
         got.sort();
         assert_eq!(got, [("a".into(), 1234, 2, 1), ("b".into(), 5, 1, 0)]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn request(base: &str, names: &[&str]) -> SizeRequest {
+        SizeRequest {
+            tag: 1,
+            generation: 5,
+            base: WPath::parse(base).unwrap(),
+            names: names.iter().map(|n| n.encode_utf16().collect()).collect(),
+            current: Arc::new(AtomicU64::new(5)),
+        }
+    }
+
+    #[test]
+    fn a_panicking_worker_still_sends_done() {
+        let dir = std::env::temp_dir();
+        let (tx, rx) = channel();
+        spawn_sizes(request(&dir.to_string_lossy(), &["__panic__"]), tx, || {});
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(SizeEvent::Done { tag, generation }) => assert_eq!((tag, generation), (1, 5)),
+            other => panic!("expected Done, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn done_comes_at_once_when_no_thread_can_start() {
+        let (tx, rx) = channel();
+        spawn_sizes(request(r"C:\__nospawn__", &["a", "b"]), tx, || {});
+        // Sent before spawn_sizes returned: no thread is left to send it later.
+        match rx.try_recv() {
+            Ok(SizeEvent::Done { tag, generation }) => assert_eq!((tag, generation), (1, 5)),
+            other => panic!("expected Done, got {other:?}"),
+        }
     }
 }

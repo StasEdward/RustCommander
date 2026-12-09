@@ -4,7 +4,7 @@ use super::index::{Locator, RawEntry, RawKind};
 use super::{E_DAMAGED, E_TOO_LARGE, Format, io_hr, open_read};
 use crate::copy::file::E_ABORTED;
 use crate::path::WPath;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The decompressed tar stream of an archive file, behind a `HeaderGuard`.
@@ -16,6 +16,65 @@ pub(crate) fn open_stream(path: &WPath, format: Format) -> Result<Box<dyn Read>,
         Format::TarXz => Box::new(HeaderGuard::new(lzma_rust2::XzReader::new(file, false))),
         _ => Box::new(HeaderGuard::new(file)),
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes this thread read from plain tar files while listing them.
+    static PLAIN_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A plain tar file being listed: the `tar` crate seeks over each entry's data instead of
+/// reading it, so listing reads only the headers. A seek past the end of the file fails
+/// as damage, as reading the missing data would: a tar cut short is still reported.
+struct PlainTar {
+    file: BufReader<std::fs::File>,
+    len: u64,
+    pos: u64,
+}
+
+impl PlainTar {
+    fn open(path: &WPath) -> Result<PlainTar, i32> {
+        let file = open_read(path).map_err(|e| io_hr(&e))?;
+        let len = file.metadata().map_err(|e| io_hr(&e))?.len();
+        Ok(PlainTar {
+            file: BufReader::new(file),
+            len,
+            pos: 0,
+        })
+    }
+}
+
+impl Read for PlainTar {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.file.read(buf)?;
+        self.pos += n as u64;
+        #[cfg(test)]
+        PLAIN_READ.with(|c| c.set(c.get() + n as u64));
+        Ok(n)
+    }
+}
+
+impl Seek for PlainTar {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let target = match to {
+            SeekFrom::Start(p) => Some(p),
+            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+            SeekFrom::End(d) => self.len.checked_add_signed(d),
+        };
+        let Some(target) = target.filter(|&t| t <= self.len) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "tar data runs past the end of the file",
+            ));
+        };
+        // Relative, so a short hop stays inside the buffer.
+        let delta = i64::try_from(i128::from(target) - i128::from(self.pos))
+            .map_err(|_| std::io::Error::other("tar seek out of range"))?;
+        self.file.seek_relative(delta)?;
+        self.pos = target;
+        Ok(target)
+    }
 }
 
 /// Largest GNU long-name/long-link or PAX header accepted. The tar crate reads these
@@ -230,6 +289,30 @@ impl<R: Read> Read for HeaderGuard<R> {
     }
 }
 
+/// Seeking, for a plain tar being listed: the `tar` crate seeks only forward, from the
+/// end of a header or of metadata it read, over what is left of an entry's data (padding
+/// included), which is exactly what the guard expects to skip. Any other seek would make
+/// it lose step with the headers, so it fails the stream as damage.
+impl<R: Read + Seek> Seek for HeaderGuard<R> {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let damaged =
+            || std::io::Error::new(std::io::ErrorKind::InvalidData, "tar seek out of step");
+        let SeekFrom::Current(d) = to else {
+            return Err(damaged());
+        };
+        let n = u64::try_from(d).map_err(|_| damaged())?;
+        if n > 0 && (self.fill != 0 || self.in_sparse_ext || self.pax_left > 0 || n > self.skip) {
+            return Err(damaged());
+        }
+        let at = self.inner.seek(SeekFrom::Current(d))?;
+        self.skip -= n;
+        if n > 0 && self.skip == 0 && self.pax.is_some() {
+            self.end_pax();
+        }
+        Ok(at)
+    }
+}
+
 /// The locator of the `ordinal`th entry of a tar stream (the same for listing and reading).
 pub(crate) fn locator<R: Read>(ordinal: usize, e: &tar::Entry<'_, R>) -> Locator {
     Locator::Tar {
@@ -269,10 +352,27 @@ pub(crate) fn read_tar_within(
     cancel: &AtomicBool,
     limits: &TocLimits,
 ) -> Result<Vec<RawEntry>, i32> {
+    if format == Format::Tar {
+        // Plain: seek over the data (only the headers are read).
+        let mut archive = tar::Archive::new(HeaderGuard::new(PlainTar::open(path)?));
+        let entries = archive.entries_with_seek().map_err(|_| E_DAMAGED)?;
+        return list_entries(entries, cancel, limits);
+    }
+    // Compressed: the stream can only be read through.
     let mut archive = tar::Archive::new(open_stream(path, format)?);
+    let entries = archive.entries().map_err(|_| E_DAMAGED)?;
+    list_entries(entries, cancel, limits)
+}
+
+/// The entries of a tar, as the index wants them, within `limits`.
+fn list_entries<R: Read>(
+    entries: tar::Entries<'_, R>,
+    cancel: &AtomicBool,
+    limits: &TocLimits,
+) -> Result<Vec<RawEntry>, i32> {
     let mut out = Vec::new();
     let mut bytes = 0u64;
-    for (ordinal, e) in archive.entries().map_err(|_| E_DAMAGED)?.enumerate() {
+    for (ordinal, e) in entries.enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err(E_ABORTED);
         }
@@ -331,6 +431,48 @@ mod tests {
         let p = t.file("t.tar");
         std::fs::write(&p, tar_tree()).unwrap();
         wpath(&p)
+    }
+
+    /// A plain tar with two large files around a small one.
+    fn large_tar(t: &TempDir) -> std::path::PathBuf {
+        let mut b = tar::Builder::new(Vec::new());
+        for (name, len) in [
+            ("big.bin", 8u64 << 20),
+            ("small.txt", 5),
+            ("after.bin", 3 << 20),
+        ] {
+            let mut h = tar::Header::new_ustar();
+            h.set_size(len);
+            h.set_cksum();
+            b.append_data(&mut h, name, std::io::repeat(7).take(len))
+                .unwrap();
+        }
+        let p = t.file("big.tar");
+        std::fs::write(&p, b.into_inner().unwrap()).unwrap();
+        p
+    }
+
+    #[test]
+    fn listing_a_plain_tar_reads_only_its_headers() {
+        let t = TempDir::new("tar-seek");
+        let p = large_tar(&t);
+        PLAIN_READ.with(|n| n.set(0));
+        let got = read_tar(&wpath(&p), Format::Tar, &AtomicBool::new(false)).unwrap();
+        let read = PLAIN_READ.with(std::cell::Cell::get);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[2].size, 3 << 20);
+        assert!(read < 1 << 20, "read {read} bytes of {}", 11 << 20);
+    }
+
+    #[test]
+    fn a_plain_tar_cut_short_is_still_damaged() {
+        let t = TempDir::new("tar-short");
+        let p = large_tar(&t);
+        let f = std::fs::File::options().write(true).open(&p).unwrap();
+        f.set_len(4 << 20).unwrap();
+        drop(f);
+        let got = read_tar(&wpath(&p), Format::Tar, &AtomicBool::new(false));
+        assert_eq!(got.err(), Some(E_DAMAGED));
     }
 
     #[test]

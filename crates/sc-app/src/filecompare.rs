@@ -1079,9 +1079,11 @@ fn on_key(c: &Compare, hwnd: HWND, vk: VIRTUAL_KEY) -> bool {
     };
     match vk {
         VK_ESCAPE => {
+            // Closed after this returns: destroying the window now would free `c` while it
+            // is borrowed here.
             // SAFETY: valid HWND.
             unsafe {
-                let _ = DestroyWindow(hwnd);
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         }
         VK_TAB => toggle_mode(c, hwnd),

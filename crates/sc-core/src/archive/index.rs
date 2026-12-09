@@ -83,10 +83,10 @@ pub struct ArchiveIndex {
     folders: HashMap<Vec<u16>, Vec<IndexEntry>>,
     /// Folder → upper-cased entry name → position in `folders`, for `get`.
     names: HashMap<Vec<u16>, HashMap<Vec<u16>, usize>>,
-    /// Path, size and modified time of every file the index was read from (one per RAR
-    /// volume, else one; empty for indexes not built from a file): its locators are only
-    /// valid for those files.
-    pub stamp: Vec<(WPath, u64, std::time::SystemTime)>,
+    /// Path and stamp of every file the index was read from (one per RAR volume, else
+    /// one; empty for indexes not built from a file): its locators are only valid for
+    /// those files.
+    pub stamp: Vec<(WPath, super::FileStamp)>,
     /// The archive's names are encrypted: listing it needs the password.
     pub headers_encrypted: bool,
     /// A solid archive: a file can only be read after those before it.
@@ -201,7 +201,7 @@ fn build_unguarded(
     cancel: &AtomicBool,
 ) -> Result<ArchiveIndex, i32> {
     // Open first so a missing or locked file reports its own error, not "not an archive".
-    let (size, mtime) = super::file_stamp(path)?;
+    let stamp = super::file_stamp(path)?;
     let format = detect_by_content(path)
         .or_else(|| super::detect_empty_tar(path))
         .or_else(|| super::detect_sfx(path))
@@ -213,7 +213,7 @@ fn build_unguarded(
         index.stamp = info
             .volumes
             .iter()
-            .map(|v| super::file_stamp(v).map(|(s, t)| (v.clone(), s, t)))
+            .map(|v| super::file_stamp(v).map(|s| (v.clone(), s)))
             .collect::<Result<_, _>>()?;
         index.headers_encrypted = info.headers_encrypted;
         index.solid = info.solid;
@@ -232,7 +232,7 @@ fn build_unguarded(
         _ => super::tar_reader::read_tar(path, format, cancel)?,
     };
     let mut index = from_raw(format, raw);
-    index.stamp = vec![(path.clone(), size, mtime)];
+    index.stamp = vec![(path.clone(), stamp)];
     Ok(index)
 }
 
@@ -1097,6 +1097,28 @@ pub(crate) mod tests {
             "still in step after big.bin"
         );
         assert_eq!(ix.list(&w(&"d".repeat(150))).unwrap().len(), 1);
+        // A plain tar is listed by seeking over the data: the guard keeps step there too.
+        let p = t.file("step.tar");
+        std::fs::write(&p, &raw).unwrap();
+        let ix = build_index(&wpath(&p), None, &AtomicBool::new(false)).unwrap();
+        assert_eq!(ix.get(&w("big.bin")).unwrap().entry.size, 1000);
+        assert!(ix.get(&w("last.txt")).is_some());
+        assert_eq!(ix.list(&w(&"d".repeat(150))).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn oversized_metadata_header_in_a_plain_tar_is_damage() {
+        let t = TempDir::new("pax-big-plain");
+        let p = t.file("big.tar");
+        std::fs::write(&p, tar_with_pax(2 << 20)).unwrap();
+        assert_eq!(
+            build_index(&wpath(&p), None, &AtomicBool::new(false)).err(),
+            Some(E_DAMAGED)
+        );
+        let p = t.file("small.tar");
+        std::fs::write(&p, tar_with_pax(300)).unwrap();
+        let ix = build_index(&wpath(&p), None, &AtomicBool::new(false)).unwrap();
+        assert!(ix.get(&w("f.txt")).is_some());
     }
 
     #[test]

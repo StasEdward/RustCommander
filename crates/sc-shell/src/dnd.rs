@@ -4,24 +4,27 @@
 //! Everything runs on the UI thread, which must be initialized with [`OleApartment`]
 //! (drag and drop needs `OleInitialize`, not only `CoInitializeEx`).
 
+use crate::contextmenu::{FolderItems, Pidls};
 use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{
     DV_E_FORMATETC, E_ABORT, E_NOTIMPL, HWND, OLE_E_ADVISENOTSUPPORTED, POINT, POINTL, S_OK,
 };
+use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW};
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, CoCreateInstance, CoDisconnectObject, CoTaskMemFree, DVASPECT_CONTENT,
-    FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA,
-    STGMEDIUM, TYMED_HGLOBAL,
+    CLSCTX_INPROC_SERVER, CoCreateInstance, CoDisconnectObject, DVASPECT_CONTENT, FORMATETC,
+    IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA, STGMEDIUM,
+    TYMED_HGLOBAL,
 };
 use windows::Win32::System::Ole::{
-    CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl,
-    OleInitialize, OleUninitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
+    CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget,
+    IDropTarget_Impl, OleInitialize, OleUninitialize, RegisterDragDrop, ReleaseStgMedium,
+    RevokeDragDrop,
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
-use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_DataObject, CLSID_DragDropHelper, DragQueryFileW, HDROP, IDataObjectAsyncCapability,
-    IDropTargetHelper, SHCreateShellItemArrayFromIDLists, SHDoDragDrop, SHParseDisplayName,
+    IDropTargetHelper, SHCreateShellItemArray, SHCreateShellItemArrayFromIDLists, SHDoDragDrop,
 };
 use windows::core::{ComObject, IUnknown, Interface, PCWSTR, Ref, Result, implement};
 
@@ -50,18 +53,6 @@ impl Drop for OleApartment {
     }
 }
 
-/// Owns absolute PIDLs and frees them on drop.
-struct Pidls(Vec<*mut ITEMIDLIST>);
-
-impl Drop for Pidls {
-    fn drop(&mut self) {
-        for &p in &self.0 {
-            // SAFETY: each pointer came from SHParseDisplayName and is freed once.
-            unsafe { CoTaskMemFree(Some(p as *const _)) };
-        }
-    }
-}
-
 /// The shell's data object for `paths` (full display paths, NUL-free, any folders): the
 /// formats Explorer itself offers (`CF_HDROP`, shell ID lists, file names), so every
 /// drop target that takes files understands it.
@@ -69,17 +60,27 @@ pub fn data_object_for_paths(paths: &[Vec<u16>]) -> Result<IDataObject> {
     if paths.is_empty() {
         return Err(windows::Win32::Foundation::E_INVALIDARG.into());
     }
-    let mut pidls = Pidls(Vec::with_capacity(paths.len()));
-    for p in paths {
-        let wide: Vec<u16> = p.iter().copied().chain(Some(0)).collect();
-        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
-        // SAFETY: wide is NUL-terminated; pidl receives an allocation freed by Pidls.
-        unsafe { SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None) }?;
-        pidls.0.push(pidl);
-    }
-    let list: Vec<*const ITEMIDLIST> = pidls.0.iter().map(|&p| p as *const _).collect();
-    // SAFETY: the PIDLs are valid for the call; the array copies them.
-    let items = unsafe { SHCreateShellItemArrayFromIDLists(&list) }?;
+    // Items of one folder (the usual drag out of a panel): the folder is parsed once and
+    // each name inside it, rather than every full path from the desktop down.
+    let items = match FolderItems::parse(HWND::default(), paths) {
+        // SAFETY: the IDs live as long as `items`; the array copies them.
+        Ok(items) => unsafe {
+            SHCreateShellItemArray(
+                Some(items.folder_id()),
+                &items.folder,
+                Some(&items.children()),
+            )
+        }?,
+        // Items of several folders (search results) or a drive root: every full path.
+        Err(_) => {
+            let mut pidls = Pidls(Vec::with_capacity(paths.len()));
+            for p in paths {
+                pidls.push_parsed(p)?;
+            }
+            // SAFETY: the PIDLs are valid for the call; the array copies them.
+            unsafe { SHCreateShellItemArrayFromIDLists(&pidls.as_const()) }?
+        }
+    };
     // SAFETY: plain COM call; BHID_DataObject is a static GUID.
     unsafe { items.BindToHandler(None, &BHID_DataObject) }
 }
@@ -187,21 +188,48 @@ pub fn hdrop_paths(data: &IDataObject) -> Option<Vec<Vec<u16>>> {
 }
 
 /// The files a drag offers, as known when it enters a window.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum DragFiles {
     /// No `CF_HDROP` (virtual files, text, our own archive drag).
+    #[default]
     None,
     /// Files, not read yet: the source renders them on demand (it supports asynchronous
-    /// drops, typically an archiver that extracts on request), so they are read at the drop.
+    /// drops, typically an archiver that extracts on request), so they are read only after
+    /// the drop, through [`AsyncDrop::read_paths`].
     Unread,
     Paths(Vec<Vec<u16>>),
 }
 
-/// A drop the source keeps its data alive for (`IDataObjectAsyncCapability`): until this is
-/// finished or dropped, a source that hands over temporary files does not delete them.
-/// Dropping it unfinished reports a failure to the source.
+impl DragFiles {
+    /// What `data` offers. Reads the paths at once (`GetData`, which a source that renders
+    /// files on demand answers only after extracting them) unless the source is
+    /// asynchronous.
+    fn of(data: &IDataObject) -> Self {
+        if !has_files(data) {
+            DragFiles::None
+        } else if AsyncDrop::supported(data) {
+            DragFiles::Unread
+        } else {
+            hdrop_paths(data).map_or(DragFiles::None, DragFiles::Paths)
+        }
+    }
+}
+
+/// Keeps a drop's files alive until our job is done with them, then lets them go: until
+/// this is finished or dropped, a source that hands over temporary files cannot delete
+/// them under us. Two kinds of source:
+/// - asynchronous ones (`IDataObjectAsyncCapability`): the source itself keeps its data
+///   until we end the operation; dropping this unfinished reports a failure to it;
+/// - copy-only sources of files in the temporary folder that are not asynchronous (an
+///   archiver that deletes them as soon as the drag ends): their files are hard-linked
+///   into a folder of ours before `Drop` returns, which costs no copying, and the job
+///   reads the links; the folder is removed when this ends.
 pub struct AsyncDrop {
     op: Option<IDataObjectAsyncCapability>,
+    /// The data object of an asynchronous drop, for [`AsyncDrop::read_paths`].
+    data: Option<IDataObject>,
+    /// Our folder of links to the source's temporary files.
+    snapshot: Option<PathBuf>,
 }
 
 impl AsyncDrop {
@@ -215,7 +243,11 @@ impl AsyncDrop {
             }
             op.StartOperation(None).ok()?;
         }
-        Some(Self { op: Some(op) })
+        Some(Self {
+            op: Some(op),
+            data: Some(data.clone()),
+            snapshot: None,
+        })
     }
 
     /// True when the source supports asynchronous drops.
@@ -225,6 +257,44 @@ impl AsyncDrop {
         };
         // SAFETY: plain COM call on a live interface.
         unsafe { op.GetAsyncMode() }.is_ok_and(|b| b.as_bool())
+    }
+
+    /// The files of an asynchronous drop. Call it after `Drop` has returned: the source
+    /// renders them now (an archiver extracts them), and it can only do that once its own
+    /// drag loop has ended. None for other drops, or when the source gives none.
+    pub fn read_paths(&self) -> Option<Vec<Vec<u16>>> {
+        self.data.as_ref().and_then(hdrop_paths)
+    }
+
+    /// For the files of a drop (`paths`, from a source that allows `allowed`): when they
+    /// lie in the temporary folder and the source only allows a copy (see the type's doc),
+    /// hard-links them into a folder of ours and returns the links (same names, in the
+    /// same order) with the hold that removes them. None when not needed, or when linking
+    /// fails (another volume, a file system without hard links): the drop then reads the
+    /// source's own files, as before.
+    pub fn snapshot(paths: &[Vec<u16>], allowed: DROPEFFECT) -> Option<(Self, Vec<Vec<u16>>)> {
+        if allowed.0 & DROPEFFECT_MOVE.0 != 0 {
+            return None; // decided before asking the system for the temporary folder
+        }
+        let roots = temp_roots();
+        if !needs_snapshot(paths, &roots, allowed) {
+            return None;
+        }
+        let root = temp_root_of(&paths[0], &roots)?;
+        let folder = snapshot_folder(&os_path(root));
+        let links = match link_all(paths, &folder) {
+            Ok(links) => links,
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(&folder);
+                return None;
+            }
+        };
+        let hold = Self {
+            op: None,
+            data: None,
+            snapshot: Some(folder),
+        };
+        Some((hold, links))
     }
 
     /// Tells the source the operation has ended: done (as a copy: the source never deletes
@@ -243,6 +313,20 @@ impl AsyncDrop {
             // SAFETY: plain COM call; StartOperation succeeded on this object.
             let _ = unsafe { op.EndOperation(hr, None, effect.0) };
         }
+        self.data = None;
+        if let Some(folder) = self.snapshot.take() {
+            // Only links: removing them leaves every file of the source as it is. On a
+            // thread of its own, as a large tree takes a while.
+            let remove = move || {
+                let _ = std::fs::remove_dir_all(&folder);
+            };
+            let spawned = std::thread::Builder::new()
+                .name("drop-snapshot-cleanup".into())
+                .spawn(remove.clone());
+            if spawned.is_err() {
+                remove();
+            }
+        }
     }
 }
 
@@ -252,19 +336,161 @@ impl Drop for AsyncDrop {
     }
 }
 
+/// The temporary folder as the system gives it, and in long form when that differs (it
+/// may be an 8.3 short path, while a source may hand over long paths, or the other way
+/// round).
+fn temp_roots() -> Vec<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let temp = std::env::temp_dir();
+    let mut roots = vec![temp.as_os_str().encode_wide().collect::<Vec<u16>>()];
+    if let Ok(long) = std::fs::canonicalize(&temp) {
+        let long: Vec<u16> = long.as_os_str().encode_wide().collect();
+        let verbatim: Vec<u16> = r"\\?\".encode_utf16().collect();
+        let long = long
+            .strip_prefix(verbatim.as_slice())
+            .unwrap_or(&long)
+            .to_vec();
+        if !roots.contains(&long) {
+            roots.push(long);
+        }
+    }
+    roots
+}
+
+/// The one of `temp_roots` that holds `path` (strictly below it), compared without
+/// regard to case.
+fn temp_root_of<'a>(path: &[u16], temp_roots: &'a [Vec<u16>]) -> Option<&'a [u16]> {
+    let upper = |s: &[u16]| String::from_utf16_lossy(s).to_uppercase();
+    let path = upper(path);
+    temp_roots
+        .iter()
+        .find(|root| {
+            let root = upper(root);
+            let root = root.strip_suffix('\\').unwrap_or(&root);
+            path.strip_prefix(root)
+                .and_then(|rest| rest.strip_prefix('\\'))
+                .is_some_and(|rest| !rest.is_empty())
+        })
+        .map(|r| r.as_slice())
+}
+
+/// Whether the files of a drop must be linked into a folder of ours before `Drop`
+/// returns: all lie in a temporary folder and the source only allows a copy. Explorer
+/// allows a move, and a move out of the temporary folder must stay one; an archiver
+/// handing over files it extracted allows a copy only.
+fn needs_snapshot(paths: &[Vec<u16>], temp_roots: &[Vec<u16>], allowed: DROPEFFECT) -> bool {
+    !paths.is_empty()
+        && allowed.0 & DROPEFFECT_MOVE.0 == 0
+        && paths.iter().all(|p| temp_root_of(p, temp_roots).is_some())
+}
+
+fn os_path(wide: &[u16]) -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    PathBuf::from(std::ffi::OsString::from_wide(wide))
+}
+
+/// A new folder name under `root` for one drop's links.
+fn snapshot_folder(root: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    root.join(format!("sc-drop-{}-{n}", std::process::id()))
+}
+
+/// Links each of `paths` into `folder\<index>\<its name>` (a subfolder each, so items of
+/// the same name from different folders do not meet) and returns the links.
+fn link_all(paths: &[Vec<u16>], folder: &Path) -> std::io::Result<Vec<Vec<u16>>> {
+    use std::os::windows::ffi::OsStrExt;
+    std::fs::create_dir(folder)?;
+    let mut links = Vec::with_capacity(paths.len());
+    for (i, p) in paths.iter().enumerate() {
+        let src = os_path(p);
+        let name = src
+            .file_name()
+            .ok_or_else(|| std::io::Error::other("no name"))?;
+        let slot = folder.join(i.to_string());
+        std::fs::create_dir(&slot)?;
+        let dst = slot.join(name);
+        link_tree(&src, &dst)?;
+        links.push(dst.as_os_str().encode_wide().collect());
+    }
+    Ok(links)
+}
+
+/// Hard-links the file `src` as `dst`, or recreates the folder `src` as `dst` with links
+/// to everything in it. A link of any kind (symbolic, junction) is an error: nothing is
+/// followed out of the tree.
+fn link_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(src)?;
+    let kind = meta.file_type();
+    if kind.is_symlink() {
+        return Err(std::io::Error::other("a link in the dropped files"));
+    }
+    if !kind.is_dir() {
+        return std::fs::hard_link(src, dst);
+    }
+    std::fs::create_dir(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        link_tree(&entry.path(), &dst.join(entry.file_name()))?;
+    }
+    // A link is the file itself; a recreated folder takes the source's attributes and
+    // dates, which the copy carries over. Best effort: a missing date is no reason to
+    // fall back to the source's own files.
+    copy_folder_look(&meta, dst);
+    Ok(())
+}
+
+fn copy_folder_look(meta: &std::fs::Metadata, dst: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::{FileTimesExt, MetadataExt, OpenOptionsExt};
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    // Read-only, hidden, system, archive, not content indexed.
+    const SETTABLE: u32 = 0x1 | 0x2 | 0x4 | 0x20 | 0x2000;
+    let attrs = meta.file_attributes() & SETTABLE;
+    if attrs != 0 {
+        let wide: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: wide is a NUL-terminated path.
+        let _ =
+            unsafe { SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(attrs)) };
+    }
+    let mut times = std::fs::FileTimes::new();
+    if let Ok(t) = meta.modified() {
+        times = times.set_modified(t);
+    }
+    if let Ok(t) = meta.accessed() {
+        times = times.set_accessed(t);
+    }
+    if let Ok(t) = meta.created() {
+        times = times.set_created(t);
+    }
+    let dir = std::fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dst);
+    if let Ok(dir) = dir {
+        let _ = dir.set_times(times);
+    }
+}
+
 /// What a window does with drags over it. Points are screen coordinates, `keys` the
-/// `MK_*` state, `allowed` the effects the source permits. Each call returns the effect to
-/// show (`DROPEFFECT_NONE` refuses).
+/// `MK_*` state (with `MK_ALT`, 0x20, for Alt), `allowed` the effects the source permits.
+/// Each call returns the effect to show (`DROPEFFECT_NONE` refuses).
 pub trait DropHandler {
-    fn enter(&self, files: DragFiles, keys: u32, pt: POINT, allowed: DROPEFFECT) -> DROPEFFECT;
+    /// `files` is read once here; the same drag's `over` calls do not read it again.
+    fn enter(&self, files: &DragFiles, keys: u32, pt: POINT, allowed: DROPEFFECT) -> DROPEFFECT;
     fn over(&self, keys: u32, pt: POINT, allowed: DROPEFFECT) -> DROPEFFECT;
     fn leave(&self);
-    /// `paths`: the dropped files, None when the data has no `CF_HDROP` (for example our
-    /// own archive drag). `hold` keeps an asynchronous source's files alive until the work
-    /// is done. Must not run a modal loop: post the work and return.
+    /// `files`: what was dropped: the paths (for a copy-only source of temporary files,
+    /// our own links to them), `Unread` for an asynchronous source (read them with
+    /// [`AsyncDrop::read_paths`] of `hold` once this has returned), `None` when the data
+    /// has no `CF_HDROP` (for example our own archive drag). `hold` keeps the source's
+    /// files alive until the work is done. Must not run a modal loop: post the work and
+    /// return.
     fn dropped(
         &self,
-        paths: Option<Vec<Vec<u16>>>,
+        files: DragFiles,
         hold: Option<AsyncDrop>,
         keys: u32,
         pt: POINT,
@@ -318,6 +544,8 @@ struct TargetState {
     helper: Option<IDropTargetHelper>,
     /// Data object of the drag in progress, for the helper's Drop.
     data: RefCell<Option<IDataObject>>,
+    /// The files that drag offers, read at enter and reused by the drop.
+    files: RefCell<DragFiles>,
 }
 
 /// Not agile: OLE calls a registered drop target on the thread that registered it.
@@ -337,6 +565,46 @@ impl TargetState {
     fn with<R>(&self, f: impl FnOnce(&dyn DropHandler) -> R) -> Option<R> {
         let handler = self.handler.try_borrow().ok()?;
         handler.as_deref().map(f)
+    }
+
+    /// Forgets the drag in progress. The data object is released after the borrow has
+    /// ended: releasing a source's object is a call into it, which may come back to us.
+    fn clear_drag(&self) {
+        let data = self.data.try_borrow_mut().ok().and_then(|mut d| d.take());
+        let files = self
+            .files
+            .try_borrow_mut()
+            .map(|mut f| std::mem::take(&mut *f));
+        drop((data, files));
+    }
+}
+
+/// The files of a drop and what keeps them: for an asynchronous source the operation is
+/// started and the files stay unread (see [`AsyncDrop::read_paths`]); a copy-only source
+/// of temporary files gets its files linked (see [`AsyncDrop::snapshot`]).
+fn settle(
+    data: Option<&IDataObject>,
+    files: DragFiles,
+    allowed: DROPEFFECT,
+) -> (DragFiles, Option<AsyncDrop>) {
+    match files {
+        DragFiles::Unread => match data.and_then(AsyncDrop::begin) {
+            Some(hold) => (DragFiles::Unread, Some(hold)),
+            // The source would not start an operation: its files are read now.
+            None => {
+                let paths = data.and_then(hdrop_paths);
+                settle(
+                    data,
+                    paths.map_or(DragFiles::None, DragFiles::Paths),
+                    allowed,
+                )
+            }
+        },
+        DragFiles::Paths(paths) => match AsyncDrop::snapshot(&paths, allowed) {
+            Some((hold, links)) => (DragFiles::Paths(links), Some(hold)),
+            None => (DragFiles::Paths(paths), None),
+        },
+        DragFiles::None => (DragFiles::None, None),
     }
 }
 
@@ -371,19 +639,10 @@ impl IDropTarget_Impl for DropTarget_Impl {
     ) -> Result<()> {
         let this = self.state()?;
         let data = pdataobj.as_ref().cloned();
-        let files = match &data {
-            Some(d) if has_files(d) => {
-                if AsyncDrop::supported(d) {
-                    DragFiles::Unread
-                } else {
-                    hdrop_paths(d).map_or(DragFiles::None, DragFiles::Paths)
-                }
-            }
-            _ => DragFiles::None,
-        };
+        let files = data.as_ref().map_or(DragFiles::None, DragFiles::of);
         let allowed = read_effect(pdweffect);
         let effect = this
-            .with(|h| h.enter(files, grfkeystate.0, point(pt), allowed))
+            .with(|h| h.enter(&files, grfkeystate.0, point(pt), allowed))
             .unwrap_or(DROPEFFECT_NONE);
         set_effect(pdweffect, effect);
         if let (Some(helper), Some(d)) = (&this.helper, &data) {
@@ -391,7 +650,16 @@ impl IDropTarget_Impl for DropTarget_Impl {
             // SAFETY: valid window, live data object, point on the stack.
             let _ = unsafe { helper.DragEnter(this.hwnd, d, &p, effect) };
         }
-        *this.data.borrow_mut() = data;
+        // The previous drag's leftovers (normally none) are released after the swap.
+        let old_data = this
+            .data
+            .try_borrow_mut()
+            .map(|mut d| std::mem::replace(&mut *d, data));
+        let old_files = this
+            .files
+            .try_borrow_mut()
+            .map(|mut f| std::mem::replace(&mut *f, files));
+        drop((old_data, old_files));
         Ok(())
     }
 
@@ -422,7 +690,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
             // SAFETY: plain COM call.
             let _ = unsafe { helper.DragLeave() };
         }
-        *this.data.borrow_mut() = None;
+        this.clear_drag();
         Ok(())
     }
 
@@ -435,7 +703,19 @@ impl IDropTarget_Impl for DropTarget_Impl {
     ) -> Result<()> {
         let this = self.state()?;
         let data = pdataobj.as_ref().cloned();
-        let paths = data.as_ref().and_then(hdrop_paths);
+        // The files read at enter: OLE drops the object that entered, so they need not be
+        // read (GetData) again.
+        let entered = this.data.try_borrow_mut().ok().and_then(|mut d| d.take());
+        let cached = this
+            .files
+            .try_borrow_mut()
+            .map(|mut f| std::mem::take(&mut *f))
+            .unwrap_or_default();
+        let files = if entered.is_some() && entered == data {
+            cached
+        } else {
+            data.as_ref().map_or(DragFiles::None, DragFiles::of)
+        };
         // The helper's image goes first: the handler may post work that repaints.
         if let (Some(helper), Some(d)) = (&this.helper, &data) {
             let p = point(pt);
@@ -446,19 +726,19 @@ impl IDropTarget_Impl for DropTarget_Impl {
         let allowed = read_effect(pdweffect);
         let effect = this
             .with(|h| {
-                // Started only for a drop someone handles: dropping it unfinished ends it.
-                let hold = data.as_ref().and_then(AsyncDrop::begin);
-                h.dropped(paths, hold, grfkeystate.0, point(pt), allowed)
+                // Settled only for a drop someone handles: an unfinished hold ends itself.
+                let (files, hold) = settle(data.as_ref(), files, allowed);
+                h.dropped(files, hold, grfkeystate.0, point(pt), allowed)
             })
             .unwrap_or(DROPEFFECT_NONE);
         set_effect(pdweffect, effect);
-        *this.data.borrow_mut() = None;
+        drop((entered, data));
         Ok(())
     }
 }
 
-/// A window registered as a drop target. [`DropRegistration::revoke`] it before the
-/// window (or anything its handler points to) goes away.
+/// A window registered as a drop target until this is revoked or dropped. Revoke it (or
+/// drop it) before the window, or anything its handler points to, goes away.
 pub struct DropRegistration {
     hwnd: HWND,
     target: ComObject<DropTarget>,
@@ -466,19 +746,27 @@ pub struct DropRegistration {
 
 impl DropRegistration {
     /// Unregisters the window, drops the handler and cuts off any source still holding a
-    /// proxy to the target, so no call reaches the handler afterwards.
+    /// proxy to the target, so no call reaches the handler afterwards. Dropping the
+    /// registration does the same.
     pub fn revoke(self) {
+        drop(self);
+    }
+}
+
+impl Drop for DropRegistration {
+    fn drop(&mut self) {
         // SAFETY: hwnd was registered with this target (an error otherwise is harmless).
         let _ = unsafe { RevokeDragDrop(self.hwnd) };
         if let Some(state) = self.target.0.get() {
-            // Taken outside the borrow: dropping the handler runs no COM.
+            // Taken out of the cells first and dropped after the borrows have ended: the
+            // handler and the data object may run code that comes back to the target.
             let handler = state
                 .handler
                 .try_borrow_mut()
                 .ok()
                 .and_then(|mut h| h.take());
             drop(handler);
-            *state.data.borrow_mut() = None;
+            state.clear_drag();
         }
         let unknown: IUnknown = self.target.to_interface();
         // SAFETY: disconnects remote proxies of our own object; the object stays alive
@@ -488,7 +776,7 @@ impl DropRegistration {
 }
 
 /// Makes `hwnd` a drop target served by `handler` until the returned registration is
-/// revoked.
+/// revoked or dropped.
 pub fn register_drop_target(hwnd: HWND, handler: Box<dyn DropHandler>) -> Result<DropRegistration> {
     // SAFETY: plain object creation; failure only loses the drag image.
     let helper: Option<IDropTargetHelper> =
@@ -498,6 +786,7 @@ pub fn register_drop_target(hwnd: HWND, handler: Box<dyn DropHandler>) -> Result
         handler: RefCell::new(Some(handler)),
         helper,
         data: RefCell::new(None),
+        files: RefCell::new(DragFiles::None),
     })));
     let iface: IDropTarget = target.to_interface();
     // SAFETY: hwnd is a window of this thread; OLE keeps its own reference to the target.
@@ -564,5 +853,108 @@ mod tests {
         let data = empty_data_object();
         assert!(!has_files(&data));
         assert_eq!(hdrop_paths(&data), None);
+    }
+
+    #[test]
+    fn paths_of_several_folders_round_trip() {
+        let _ole = OleApartment::init().unwrap();
+        let dir = temp_dir("folders");
+        std::fs::create_dir_all(dir.join("one")).unwrap();
+        std::fs::create_dir_all(dir.join("two")).unwrap();
+        let a = dir.join("one").join("a.txt");
+        let b = dir.join("two").join("b.txt");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let paths = vec![wide(&a), wide(&b)];
+        let data = data_object_for_paths(&paths).unwrap();
+        assert_eq!(hdrop_paths(&data), Some(paths));
+        drop(data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn w(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn temp_folder_of_a_path() {
+        let roots = [
+            w(r"C:\Users\ANN~1\AppData\Local\Temp"),
+            w(r"C:\Users\ann\AppData\Local\Temp\"),
+        ];
+        let root = |p: &str| temp_root_of(&w(p), &roots).map(String::from_utf16_lossy);
+        assert!(root(r"C:\Users\Ann\AppData\Local\Temp\7zE1\a.txt").is_some());
+        assert!(root(r"c:\users\ann~1\appdata\local\temp\Rar$DRa1\b").is_some());
+        assert_eq!(
+            root(r"C:\Users\ann\AppData\Local\Temp"),
+            None,
+            "the folder itself"
+        );
+        assert_eq!(root(r"C:\Users\ann\AppData\Local\Temporary\a"), None);
+        assert_eq!(root(r"D:\data\a.txt"), None);
+    }
+
+    #[test]
+    fn only_copy_only_sources_of_temporary_files_are_linked() {
+        let roots = [w(r"C:\Temp")];
+        let temp = [w(r"C:\Temp\7zE1\a.txt"), w(r"C:\Temp\7zE1\sub")];
+        let mixed = [w(r"C:\Temp\7zE1\a.txt"), w(r"D:\b.txt")];
+        let move_too = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0);
+        assert!(needs_snapshot(&temp, &roots, DROPEFFECT_COPY));
+        // Explorer allows a move: moving out of the temp folder stays a move.
+        assert!(!needs_snapshot(&temp, &roots, move_too));
+        assert!(!needs_snapshot(&mixed, &roots, DROPEFFECT_COPY));
+        assert!(!needs_snapshot(&[w(r"D:\b.txt")], &roots, DROPEFFECT_COPY));
+        assert!(!needs_snapshot(&[], &roots, DROPEFFECT_COPY));
+    }
+
+    #[test]
+    fn snapshot_outlives_the_source_files() {
+        let src = temp_dir("snap-src");
+        std::fs::create_dir_all(src.join("x").join("sub").join("empty")).unwrap();
+        std::fs::create_dir_all(src.join("y")).unwrap();
+        std::fs::write(src.join("x").join("a.txt"), b"first").unwrap();
+        std::fs::write(src.join("y").join("a.txt"), b"second").unwrap();
+        std::fs::write(src.join("x").join("sub").join("b.txt"), b"deep").unwrap();
+        let paths = vec![
+            wide(&src.join("x").join("a.txt")),
+            wide(&src.join("y").join("a.txt")),
+            wide(&src.join("x").join("sub")),
+        ];
+        let (hold, links) = AsyncDrop::snapshot(&paths, DROPEFFECT_COPY).expect("linked");
+        let links: Vec<std::path::PathBuf> = links
+            .iter()
+            .map(|l| std::path::PathBuf::from(String::from_utf16(l).unwrap()))
+            .collect();
+        let names: Vec<_> = links
+            .iter()
+            .map(|l| l.file_name().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, ["a.txt", "a.txt", "sub"], "names are kept");
+        assert_ne!(links[0], links[1]);
+        // The source deletes its files when the drag ends.
+        std::fs::remove_dir_all(&src).unwrap();
+        assert_eq!(std::fs::read(&links[0]).unwrap(), b"first");
+        assert_eq!(std::fs::read(&links[1]).unwrap(), b"second");
+        assert_eq!(std::fs::read(links[2].join("b.txt")).unwrap(), b"deep");
+        assert!(links[2].join("empty").is_dir());
+        let root = links[0].parent().unwrap().parent().unwrap().to_owned();
+        hold.finish(true);
+        // Removed on a thread of its own.
+        let start = std::time::Instant::now();
+        while root.exists() && start.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!root.exists(), "the snapshot is removed");
+    }
+
+    #[test]
+    fn no_snapshot_for_a_source_that_allows_a_move() {
+        let src = temp_dir("snap-move");
+        std::fs::write(src.join("a.txt"), b"x").unwrap();
+        let paths = vec![wide(&src.join("a.txt"))];
+        let both = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0);
+        assert!(AsyncDrop::snapshot(&paths, both).is_none());
+        let _ = std::fs::remove_dir_all(&src);
     }
 }

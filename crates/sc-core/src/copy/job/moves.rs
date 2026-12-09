@@ -417,7 +417,7 @@ fn rename(from: &WPath, to: &WPath, replace: bool) -> Result<(), i32> {
 
 /// Deletes a moved file's source. A read-only one has that attribute cleared first, and
 /// put back if the delete still fails.
-fn delete_moved(path: &WPath) -> Result<(), i32> {
+pub(super) fn delete_moved(path: &WPath) -> Result<(), i32> {
     let w = path.to_extended();
     let p = PCWSTR(w.as_ptr());
     // SAFETY: `w` is a NUL-terminated UTF-16 path that outlives every call below.
@@ -441,22 +441,28 @@ fn delete_moved(path: &WPath) -> Result<(), i32> {
 /// its target); a read-only one has that attribute cleared first, and put back if it
 /// stays. True when it is gone.
 fn remove_empty_dir(path: &WPath, attrs: u32) -> bool {
+    remove_moved_dir(path, attrs).is_ok()
+}
+
+/// [`remove_empty_dir`] that tells why a folder stays: the HRESULT of the last attempt
+/// (`ERROR_DIR_NOT_EMPTY` for one with something left in it).
+pub(super) fn remove_moved_dir(path: &WPath, attrs: u32) -> Result<(), i32> {
     let w = path.to_extended();
     let p = PCWSTR(w.as_ptr());
     // SAFETY: `w` is a NUL-terminated UTF-16 path that outlives every call below.
-    if unsafe { RemoveDirectoryW(p) }.is_ok() {
-        return true;
-    }
+    let hr = match unsafe { RemoveDirectoryW(p) } {
+        Ok(()) => return Ok(()),
+        Err(e) => e.code().0,
+    };
     if attrs & ATTR_READONLY == 0 {
-        return false;
+        return Err(hr);
     }
     set_attrs(path, attrs & SETTABLE_ATTRS & !ATTR_READONLY);
     // SAFETY: as above.
-    if unsafe { RemoveDirectoryW(p) }.is_ok() {
-        return true;
-    }
-    set_attrs(path, attrs & SETTABLE_ATTRS);
-    false
+    unsafe { RemoveDirectoryW(p) }.map_err(|e| {
+        set_attrs(path, attrs & SETTABLE_ATTRS);
+        e.code().0
+    })
 }
 
 /// A selected folder link: a junction or folder symlink (a name-surrogate reparse point,
@@ -507,6 +513,11 @@ enum LinkStep {
 /// Volume serial and file index of whatever is at `path` (a link not followed).
 pub(super) fn file_id(path: &WPath) -> Option<(u32, u32, u32)> {
     open_id(path, false).ok()
+}
+
+/// Volume serial and file index of what `path` names, links followed to the end.
+pub(super) fn followed_id(path: &WPath) -> Option<(u32, u32, u32)> {
+    open_id(path, true).ok()
 }
 
 /// Where a file link leads, compared with an existing target.

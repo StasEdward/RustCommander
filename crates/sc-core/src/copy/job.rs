@@ -553,7 +553,129 @@ fn run_job(
     events: &Sender<(u64, JobEvent)>,
     wake: &(dyn Fn() + Send + Sync),
 ) -> Summary {
+    // A folder selected with something inside it is done once, with what it holds.
+    let on_disk = spec.source_archive.is_none();
+    let outer;
+    let spec = match outermost_sources(&spec.sources, on_disk) {
+        Some(sources) => {
+            outer = JobSpec {
+                sources,
+                ..spec.clone()
+            };
+            &outer
+        }
+        None => spec,
+    };
     run_job_listing(id, spec, sh, events, wake, None)
+}
+
+/// The sources without the ones that lie inside another selected source, and without
+/// repeats; None when there is nothing to leave out. A folder and its own subfolder can
+/// be selected together on a search results tab or dropped from elsewhere: the subfolder
+/// goes with its folder anyway, and planning it again would copy it twice and, for a
+/// move, ask false overwrite questions and fail on files already moved.
+///
+/// Paths are compared ignoring case. With `on_disk` (not inside an archive), selected
+/// folders are also compared by file id, links followed above the item, so another path
+/// to a selected folder (a junction, a subst drive, an admin share) counts as that
+/// folder. Files are never compared by id: two names of one file (hard links) both stay.
+/// The first of repeated items stays, and the order is kept.
+fn outermost_sources(sources: &[WPath], on_disk: bool) -> Option<Vec<WPath>> {
+    if sources.len() < 2 {
+        return None;
+    }
+    let key = |w: &[u16]| {
+        let mut k = String::from_utf16_lossy(w).to_uppercase();
+        while k.ends_with('\\') {
+            k.pop();
+        }
+        k
+    };
+    let mut first_of: HashMap<String, usize> = HashMap::new();
+    for (k, s) in sources.iter().enumerate() {
+        first_of.entry(key(s.as_wide())).or_insert(k);
+    }
+    // Selected folders by id (a link by its own id), the first of each.
+    let mut folder_ids: HashMap<(u32, u32, u32), usize> = HashMap::new();
+    let mut own_id = vec![None; sources.len()];
+    if on_disk {
+        for (k, s) in sources.iter().enumerate() {
+            if is_dir(s) {
+                own_id[k] = moves::file_id(s);
+                if let Some(id) = own_id[k] {
+                    folder_ids.entry(id).or_insert(k);
+                }
+            }
+        }
+    }
+    // Ids of the folders above the items: they share parents, so each is opened once.
+    let mut above: HashMap<String, Option<(u32, u32, u32)>> = HashMap::new();
+    // The selected items each one lies in (or repeats).
+    let mut holders: Vec<Vec<usize>> = vec![Vec::new(); sources.len()];
+    for (k, s) in sources.iter().enumerate() {
+        let w = s.as_wide();
+        let own = key(w);
+        let h = &mut holders[k];
+        if first_of[&own] != k {
+            h.push(first_of[&own]);
+        }
+        if let Some(&j) = own_id[k].and_then(|id| folder_ids.get(&id))
+            && j != k
+        {
+            h.push(j);
+        }
+        for i in (1..w.len()).filter(|&i| w[i] == u16::from(b'\\')) {
+            let p = key(&w[..i]);
+            if p != own
+                && let Some(&j) = first_of.get(&p)
+            {
+                h.push(j);
+            }
+        }
+        if !folder_ids.is_empty() {
+            let mut at = s.parent();
+            while let Some((folder, _)) = at {
+                let id = *above
+                    .entry(key(folder.as_wide()))
+                    .or_insert_with(|| moves::followed_id(&folder));
+                if let Some(&j) = id.and_then(|id| folder_ids.get(&id))
+                    && j != k
+                {
+                    h.push(j);
+                }
+                at = folder.parent();
+            }
+        }
+    }
+    if holders.iter().all(Vec::is_empty) {
+        return None;
+    }
+    // An item goes when an item holding it stays, or goes itself inside one that stays.
+    // Junctions can make items hold each other in a ring with none outside: they all
+    // stay then, rather than none of them being done.
+    let mut keep: Vec<Option<bool>> = holders
+        .iter()
+        .map(|h| h.is_empty().then_some(true))
+        .collect();
+    loop {
+        let mut changed = false;
+        for k in 0..sources.len() {
+            if keep[k].is_none() && holders[k].iter().any(|&j| keep[j].is_some()) {
+                keep[k] = Some(false);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let kept: Vec<WPath> = sources
+        .iter()
+        .zip(&keep)
+        .filter(|(_, k)| k.unwrap_or(true))
+        .map(|(s, _)| s.clone())
+        .collect();
+    (kept.len() < sources.len()).then_some(kept)
 }
 
 /// `run_job`; with `copied`, also lists there the source of every file that was copied.
@@ -845,6 +967,9 @@ fn run_archive_write(
         }
     }
     let mut done: Vec<&PlanFile> = Vec::new();
+    // Files planned so far, by upper-cased target: the change that writes each, and the
+    // file it comes from.
+    let mut planned: HashMap<String, (usize, &PlanFile)> = HashMap::new();
     for (i, f) in plan.files.iter().enumerate() {
         if sh.ctl.is_cancelled() {
             summary.state = JobState::Cancelled;
@@ -872,28 +997,49 @@ fn run_archive_write(
                 continue;
             }
         }
-        let mut replace_existing = false;
-        if let Some(e) = index.get(&wide(&target)) {
-            if e.entry.is_dir() {
+        // What is at the target already: a file planned before this one (two selected
+        // folders with a file of this name, say), or an entry of the archive. A second
+        // file of one name would make the rewrite fail, so it is a conflict like an entry.
+        let key = target.to_uppercase();
+        let earlier = planned.get(&key).copied();
+        let existing = match earlier {
+            Some((_, p)) => Some((p.size, p.mtime, p.attrs, false)),
+            // A folder planned under this name.
+            None if taken.contains(&key) => {
                 summary.failed.push((f.source.clone(), E_SAME_FILE));
                 continue;
             }
+            None => match index.get(&wide(&target)) {
+                Some(e) if e.entry.is_dir() => {
+                    summary.failed.push((f.source.clone(), E_SAME_FILE));
+                    continue;
+                }
+                Some(e) => Some((e.entry.size, e.entry.mtime, e.entry.attrs, e.encrypted)),
+                None => None,
+            },
+        };
+        let mut replace_existing = false;
+        let mut replace_planned = None;
+        if let Some((dst_size, dst_mtime, dst_attrs, dst_encrypted)) = existing {
             let info = ConflictInfo {
                 source: f.source.clone(),
                 target: f.target.clone(),
                 src_size: f.size,
                 src_mtime: f.mtime,
-                dst_size: e.entry.size,
-                dst_mtime: e.entry.mtime,
-                dst_attrs: e.entry.attrs,
-                dst_encrypted: e.encrypted,
+                dst_size,
+                dst_mtime,
+                dst_attrs,
+                dst_encrypted,
             };
             let Some(decision) = job.decide_conflict(info) else {
                 summary.state = JobState::Cancelled;
                 return summary;
             };
             match decision {
-                Decision::Copy | Decision::Overwrite => replace_existing = true,
+                Decision::Copy | Decision::Overwrite => match earlier {
+                    Some((at, _)) => replace_planned = Some(at),
+                    None => replace_existing = true,
+                },
                 Decision::Skip | Decision::AskUser => {
                     summary.skipped.push(f.source.clone());
                     continue;
@@ -911,33 +1057,49 @@ fn run_archive_write(
                 }
             }
         }
-        taken.insert(target.to_uppercase());
-        match from {
-            Some(src) => {
-                if replace_existing {
-                    changes.push(ZipChange::Delete {
-                        inner: target.clone(),
-                    });
-                }
-                changes.push(if moving {
-                    ZipChange::Rename {
-                        from: src,
-                        to: target,
-                    }
-                } else {
-                    ZipChange::Copy {
-                        from: src,
-                        to: target,
-                    }
-                });
-            }
-            None => changes.push(ZipChange::AddFile {
+        let key = target.to_uppercase();
+        taken.insert(key.clone());
+        if replace_existing && from.is_some() {
+            changes.push(ZipChange::Delete {
+                inner: target.clone(),
+            });
+        }
+        let change = match from {
+            Some(src) if moving => ZipChange::Rename {
+                from: src,
+                to: target,
+            },
+            Some(src) => ZipChange::Copy {
+                from: src,
+                to: target,
+            },
+            None => ZipChange::AddFile {
                 inner: target,
                 source: f.source.clone(),
                 mtime: f.mtime,
                 attrs: f.attrs,
-            }),
-        }
+            },
+        };
+        // Overwriting the file planned before: it is replaced by this one, as on disk.
+        // One moved within the archive goes, like a moved file that was overwritten.
+        let at = match replace_planned {
+            Some(at) => match &changes[at] {
+                ZipChange::Rename { from: old, .. } => {
+                    changes[at] = ZipChange::Delete { inner: old.clone() };
+                    changes.push(change);
+                    changes.len() - 1
+                }
+                _ => {
+                    changes[at] = change;
+                    at
+                }
+            },
+            None => {
+                changes.push(change);
+                changes.len() - 1
+            }
+        };
+        planned.insert(key, (at, f));
         done.push(f);
     }
     // A move within the zip with everything selected: the moved folders' own entries go.
@@ -964,14 +1126,23 @@ fn run_archive_write(
     }
     summary.files_copied = done.len() as u64;
     sh.files_done.store(done.len() as u64, Ordering::Relaxed);
-    // A move from disk: the sources go now that the archive holds them.
+    // A move from disk: the sources go now that the archive holds them. One that cannot
+    // be deleted is listed as failed: it is in the archive and still on disk. A folder
+    // that keeps something (a skipped file, one the mask left, one that failed) stays
+    // without a report of its own.
     if moving && !within {
         for f in &done {
-            delete_file(&f.source);
+            if let Err(hr) = moves::delete_moved(&f.source) {
+                summary.failed.push((f.source.clone(), hr));
+            }
         }
+        const E_DIR_NOT_EMPTY: i32 = 0x8007_0091_u32 as i32;
         for (i, d) in plan.dirs.iter().enumerate().rev() {
-            if !refused(job.dir_top[i]) {
-                let _ = std::fs::remove_dir(d.source.to_string_lossy());
+            if !refused(job.dir_top[i])
+                && let Err(hr) = moves::remove_moved_dir(&d.source, d.attrs)
+                && hr != E_DIR_NOT_EMPTY
+            {
+                summary.failed.push((d.source.clone(), hr));
             }
         }
     }
@@ -1064,6 +1235,36 @@ fn move_out_of_zip(
     *lock(&sh.lanes) = vec![lane.clone()];
     write_changes(&job, archive, &changes, &lane.counters, &mut summary);
     summary
+}
+
+/// An entry's data handed out by a one-pass read of an archive, watched: whether any of it
+/// was read, and whether reading failed with damage (the decoder then cannot go on).
+struct Watched<'a> {
+    data: &'a mut dyn std::io::Read,
+    read: bool,
+    damaged: bool,
+}
+
+impl<'a> Watched<'a> {
+    fn new(data: &'a mut dyn std::io::Read) -> Self {
+        Watched {
+            data,
+            read: false,
+            damaged: false,
+        }
+    }
+}
+
+impl std::io::Read for Watched<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let res = self.data.read(buf);
+        match &res {
+            Ok(_) => self.read = true,
+            Err(e) if crate::archive::extract::is_damage(e) => self.damaged = true,
+            Err(_) => {}
+        }
+        res
+    }
 }
 
 /// What a lane does with one file after looking at its target.
@@ -1412,8 +1613,15 @@ impl<'a> Job<'a> {
     }
 
     /// One lane, one pass over the archive in its stored order, with one decoder. Entries
-    /// the pass does not deliver (hard links sharing another entry's data, or anything
-    /// left after a damaged stream) are then extracted one by one.
+    /// the pass does not deliver (hard links sharing another entry's data, entries left
+    /// after a password change) are then extracted one by one.
+    ///
+    /// Data that turns out damaged ends the pass there. What it did not reach gets one
+    /// more pass (blocks of a 7z that do not depend on the damaged one can still be read),
+    /// and so on while each pass gets some entry out whole. Once a pass gets none, the
+    /// stream is broken for all that is left: those entries are reported as failed
+    /// (`E_DAMAGED`) instead of each being decoded again from the start up to the same
+    /// damage, which cost one full pass per entry.
     fn extract_in_one_pass(&self, todo: Vec<usize>) {
         use crate::archive::Locator;
         let Some((archive, index)) = &self.archive else {
@@ -1436,38 +1644,91 @@ impl<'a> Job<'a> {
             }
         }
         let mut delivered = vec![false; self.plan.files.len()];
-        #[cfg(test)]
-        self.sh.archive_passes.fetch_add(1, Ordering::SeqCst);
-        // A failed pass is not reported here: what it did not deliver is retried below,
-        // and those single extractions report their own errors. The pass decodes with the
-        // password it started with: after "Retry with password" the rest go below with the
-        // new one.
-        let pass_password = self.password();
-        let _ = crate::archive::extract::for_each_in_order(
-            archive,
-            index,
-            &|l| first.get(l).copied(),
-            &|| !self.ctl().wait_if_paused() || self.ctl().is_cancelled(),
-            &|| self.ctl().is_paused(),
-            pass_password.as_ref(),
-            &mut |i, r| {
-                if !self.ctl().wait_if_paused() {
-                    return Ok(false);
-                }
-                delivered[i] = true;
-                self.process(0, &lane, i, Some(r));
-                Ok(!self.ctl().is_cancelled() && self.password() == pass_password)
-            },
-        );
-        let mut rest: Vec<usize> = first.values().copied().filter(|&i| !delivered[i]).collect();
+        // Entries with data of their own that no pass delivered yet.
+        let mut pending = first;
+        let mut broken = false;
+        loop {
+            #[cfg(test)]
+            self.sh.archive_passes.fetch_add(1, Ordering::SeqCst);
+            // A failed pass is not reported here: what it did not deliver is retried below,
+            // and those single extractions report their own errors. The pass decodes with
+            // the password it started with: after "Retry with password" the rest go below
+            // with the new one.
+            let pass_password = self.password();
+            let (mut damaged, mut whole) = (false, 0usize);
+            let res = crate::archive::extract::for_each_in_order(
+                archive,
+                index,
+                &|l| pending.get(l).copied(),
+                &|| !self.ctl().wait_if_paused() || self.ctl().is_cancelled(),
+                &|| self.ctl().is_paused(),
+                pass_password.as_ref(),
+                &mut |i, r| {
+                    if !self.ctl().wait_if_paused() {
+                        return Ok(false);
+                    }
+                    delivered[i] = true;
+                    let mut data = Watched::new(r);
+                    self.process(0, &lane, i, Some(&mut data));
+                    if data.damaged {
+                        damaged = true;
+                        return Ok(false);
+                    }
+                    if data.read {
+                        whole += 1;
+                    }
+                    Ok(!self.ctl().is_cancelled() && self.password() == pass_password)
+                },
+            );
+            pending.retain(|_, i| !delivered[*i]);
+            let stream_broke = damaged || res == Err(crate::archive::E_DAMAGED);
+            if !stream_broke || pending.is_empty() || self.ctl().is_cancelled() {
+                break;
+            }
+            if whole == 0 {
+                broken = true;
+                break;
+            }
+        }
+        // The stream broke before these: their data is out of reach.
+        let unreachable: HashSet<Locator> = if broken {
+            pending.keys().copied().collect()
+        } else {
+            HashSet::new()
+        };
+        let mut rest: Vec<usize> = pending.into_values().collect();
         rest.extend(later);
         rest.sort_unstable();
         for i in rest {
             if !self.ctl().wait_if_paused() || self.ctl().is_cancelled() {
                 break;
             }
-            self.process(0, &lane, i, None);
+            let inner = &self.plan.files[i].source.as_wide()[prefix..];
+            if index
+                .get(inner)
+                .is_some_and(|e| unreachable.contains(&e.locator))
+            {
+                self.not_reached(i, crate::archive::E_DAMAGED);
+            } else {
+                self.process(0, &lane, i, None);
+            }
         }
+    }
+
+    /// A file of an archive whose data stream broke before it: listed as failed without
+    /// a question, like a file "Skip all" skips.
+    fn not_reached(&self, i: usize, hr: i32) {
+        let f = &self.plan.files[i];
+        let top = self.file_top[i];
+        let dir_skipped = f
+            .dir_index
+            .is_some_and(|d| self.dir_skipped[d].load(Ordering::Relaxed));
+        if !dir_skipped {
+            lock(&self.totals).failed.push((f.source.clone(), hr));
+            self.trouble(top);
+        }
+        self.pass(f.size);
+        self.processed(top);
     }
 
     /// One large lane plus N-1 small ones, N = min(8, CPUs); one lane in all when the
@@ -1758,8 +2019,9 @@ impl<'a> Job<'a> {
         Some(decision)
     }
 
-    /// Copies to `~<name>.sc-tmp` next to the target, then swaps it in. The old target
-    /// survives any failure or cancel, and no temporary file is left behind.
+    /// Copies to a temporary file next to the target (see [`temp_name`]), then swaps it
+    /// in. The old target survives any failure or cancel, and no temporary file is left
+    /// behind.
     fn overwrite(
         &self,
         f: &PlanFile,
@@ -1779,15 +2041,8 @@ impl<'a> Job<'a> {
                 target_denied: false,
             });
         }
-        let (dir, name) = f.target.parent().ok_or_else(|| fail(E_ACCESSDENIED))?;
-        let mut tmp_name: Vec<u16> = "~".encode_utf16().collect();
-        tmp_name.extend_from_slice(&name);
-        tmp_name.extend(".sc-tmp".encode_utf16());
-        if stat(&dir.join(&tmp_name)).is_some() {
-            // Never touch a file we did not make, even one with our name.
-            tmp_name = auto_rename(&tmp_name, false, &|n| stat(&dir.join(n)).is_some());
-        }
-        let tmp = dir.join(&tmp_name);
+        let (dir, _) = f.target.parent().ok_or_else(|| fail(E_ACCESSDENIED))?;
+        let tmp = dir.join(&temp_name(&dir));
         self.transfer(f, &tmp, lane, stream)
             .map_err(|hr| copy_fail(f, &tmp, hr))?;
         // The copy is complete: swap it in even if a cancel came meanwhile.
@@ -1799,7 +2054,7 @@ impl<'a> Job<'a> {
             if blocking != 0 {
                 set_attrs(&f.target, old_attrs & SETTABLE_ATTRS);
             }
-            delete_file(&tmp);
+            let _ = delete_file(&tmp);
             // The new copy is gone: take its bytes back out of the lane's total.
             let credited = lane.counters.file_done.swap(0, Ordering::Relaxed);
             lane.counters
@@ -2060,15 +2315,44 @@ fn move_replace(from: &WPath, to: &WPath) -> Result<(), i32> {
     .map_err(|e| e.code().0)
 }
 
-/// Deletes a file of ours, read-only or not. Errors are ignored.
-fn delete_file(path: &WPath) {
+/// Deletes a file of ours, read-only or not. A file that still cannot be deleted gets
+/// its attributes back; the error is the HRESULT of the last attempt.
+fn delete_file(path: &WPath) -> Result<(), i32> {
     let w = path.to_extended();
     let p = PCWSTR(w.as_ptr());
-    // SAFETY: `w` is a NUL-terminated UTF-16 path that outlives every call.
-    unsafe {
-        if DeleteFileW(p).is_err() {
-            let _ = SetFileAttributesW(p, FILE_ATTRIBUTE_NORMAL);
-            let _ = DeleteFileW(p);
+    // SAFETY: `w` is a NUL-terminated UTF-16 path that outlives every call below.
+    let hr = match unsafe { DeleteFileW(p) } {
+        Ok(()) => return Ok(()),
+        Err(e) => e.code().0,
+    };
+    let Some(old) = stat(path) else {
+        return Err(hr);
+    };
+    if !set_attrs(path, 0) {
+        return Err(hr);
+    }
+    // SAFETY: as above.
+    unsafe { DeleteFileW(p) }.map_err(|e| {
+        set_attrs(path, old.attrs & SETTABLE_ATTRS);
+        e.code().0
+    })
+}
+
+/// A free name for the temporary copy next to a target, `~sc<8 hex digits>.sc-tmp`: as
+/// short whatever the target's length, so a target near the 255-character limit can be
+/// replaced too. Never the name of something already there.
+fn temp_name(dir: &WPath) -> Vec<u16> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let pid = u64::from(std::process::id());
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mix = (nanos ^ (pid << 32)).wrapping_add(n.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let name = wide(&format!("~sc{:08x}.sc-tmp", (mix ^ (mix >> 32)) as u32));
+        if stat(&dir.join(&name)).is_none() {
+            return name;
         }
     }
 }
@@ -2549,6 +2833,44 @@ mod tests {
         assert_eq!(std::fs::read(&dst).unwrap(), b"new");
         assert_eq!(attrs(&dst) & (READONLY | HIDDEN), 0);
         assert_no_tmp(&t.path("dst"));
+    }
+
+    #[test]
+    fn overwrite_works_for_a_name_near_the_length_limit() {
+        // 250 characters: a temp name built from it (`~<name>.sc-tmp`) would be too long.
+        let t = Tmp::new("longname");
+        let name = format!("{}.txt", "n".repeat(246));
+        t.file(&format!("src\\{name}"), b"new");
+        let dst = t.file(&format!("dst\\{name}"), b"old");
+        let out = run(
+            spec(
+                vec![t.w(&format!("src\\{name}"))],
+                t.w("dst"),
+                OverwriteMode::OverwriteAll,
+            ),
+            no_questions,
+        );
+        assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+        assert_no_tmp(&t.path("dst"));
+    }
+
+    #[test]
+    fn a_delete_that_fails_keeps_the_attributes() {
+        let t = Tmp::new("delattrs");
+        let f = t.file("f.txt", b"x");
+        set_attrs(&f, READONLY | HIDDEN);
+        // Open without delete sharing: the delete fails with a sharing violation.
+        let hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1)
+            .open(&f)
+            .unwrap();
+        let _ = delete_file(&wp(&f));
+        drop(hold);
+        assert!(f.exists());
+        assert_eq!(attrs(&f) & (READONLY | HIDDEN), READONLY | HIDDEN);
+        set_attrs(&f, 0x80);
     }
 
     #[test]
@@ -3960,6 +4282,106 @@ mod tests {
         );
     }
 
+    // ----- nested sources -----
+
+    #[test]
+    fn move_of_a_folder_with_its_own_subfolder_moves_it_once() {
+        let t = Tmp::new("mvnested");
+        t.file("src\\a\\x.txt", b"x");
+        t.file("src\\a\\b\\y.txt", b"y");
+        t.dir("dst");
+        let out = run(
+            move_spec(
+                vec![t.w("src\\a"), t.w("src\\a\\b")],
+                t.w("dst"),
+                OverwriteMode::Ask,
+                "*.*",
+            ),
+            no_questions,
+        );
+        assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        assert!(out.summary.failed.is_empty(), "{:?}", out.summary);
+        assert_eq!(std::fs::read(t.path("dst\\a\\b\\y.txt")).unwrap(), b"y");
+        assert_eq!(std::fs::read(t.path("dst\\a\\x.txt")).unwrap(), b"x");
+        assert!(
+            !t.path("dst\\b").exists(),
+            "the subfolder went with its folder"
+        );
+        assert!(!t.path("src\\a").exists());
+    }
+
+    #[test]
+    fn move_by_mask_of_a_subfolder_listed_before_its_folder_asks_nothing() {
+        let t = Tmp::new("mvnested_mask");
+        t.file("src\\a\\x.txt", b"x");
+        t.file("src\\a\\b\\y.txt", b"y");
+        t.file("src\\a\\b\\keep.bin", b"k");
+        t.dir("dst");
+        let out = run(
+            move_spec(
+                vec![t.w("src\\a\\b"), t.w("src\\A")],
+                t.w("dst"),
+                OverwriteMode::Ask,
+                "*.txt",
+            ),
+            no_questions,
+        );
+        assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        assert!(out.summary.failed.is_empty(), "{:?}", out.summary);
+        assert_eq!(std::fs::read(t.path("dst\\A\\b\\y.txt")).unwrap(), b"y");
+        assert_eq!(std::fs::read(t.path("dst\\A\\x.txt")).unwrap(), b"x");
+        assert!(
+            !t.path("dst\\b").exists(),
+            "no second, empty copy of the subfolder"
+        );
+        assert!(t.path("src\\a\\b\\keep.bin").exists(), "not matched: stays");
+    }
+
+    #[test]
+    fn outermost_sources_leave_out_nested_and_repeated_items() {
+        let t = Tmp::new("outermost");
+        t.file("real\\sub\\f.txt", b"f");
+        t.file("x.txt", b"x");
+        std::fs::hard_link(t.path("x.txt"), t.path("y.txt")).unwrap();
+        junction(&t.path("alias"), &t.path("real"));
+        let sources = vec![
+            t.w("real\\sub\\f.txt"),
+            t.w("REAL"),
+            t.w("alias\\sub"),
+            t.w("x.txt"),
+            t.w("y.txt"),
+            t.w("real"),
+        ];
+        assert_eq!(
+            outermost_sources(&sources, true),
+            Some(vec![t.w("REAL"), t.w("x.txt"), t.w("y.txt")]),
+            "inside a selected folder by path or through a junction, or selected twice"
+        );
+        assert_eq!(
+            outermost_sources(&sources, false),
+            Some(vec![
+                t.w("REAL"),
+                t.w("alias\\sub"),
+                t.w("x.txt"),
+                t.w("y.txt")
+            ]),
+            "inside an archive only paths are compared"
+        );
+        assert_eq!(
+            outermost_sources(&[t.w("x.txt"), t.w("y.txt")], true),
+            None,
+            "two names of one file (hard links) both stay"
+        );
+        // `p` reached through `r` and `r` reached through `p`: each holds the other, and
+        // leaving both out would do neither.
+        t.dir("ring\\p");
+        t.dir("ring\\r");
+        junction(&t.path("ring\\r\\up"), &t.path("ring"));
+        junction(&t.path("ring\\p\\up"), &t.path("ring"));
+        let ring = [t.w("ring\\r\\up\\p"), t.w("ring\\p\\up\\r")];
+        assert_eq!(outermost_sources(&ring, true), None);
+    }
+
     // ----- writing into zip archives -----
 
     fn zip_with(p: &Path, entries: &[(&str, &[u8])]) {
@@ -4074,6 +4496,111 @@ mod tests {
             "nothing moved, nothing deleted"
         );
         assert!(zip_read(&z, "a.txt").is_none());
+    }
+
+    #[test]
+    fn move_into_zip_reports_a_source_it_could_not_delete() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = Tmp::new("zw_move_undeletable");
+        let z = t.path("a.zip");
+        zip_with(&z, &[("x.txt", b"x")]);
+        let src = t.file("src\\a.txt", b"aaa");
+        // Readable, but not deletable while this handle is open.
+        let hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1)
+            .open(&src)
+            .unwrap();
+        let out = run(into_zip(vec![wp(&src)], &z, "", Kind::Move), no_questions);
+        drop(hold);
+        assert_eq!(zip_read(&z, "a.txt").unwrap(), b"aaa");
+        assert_eq!(out.summary.failed, vec![(wp(&src), SHARING_VIOLATION)]);
+        assert!(src.exists(), "listed as not moved, and still there");
+    }
+
+    #[test]
+    fn move_into_zip_of_a_folder_with_its_own_file_stores_it_once() {
+        let t = Tmp::new("zw_move_nested");
+        let z = t.path("a.zip");
+        zip_with(&z, &[("x.txt", b"x")]);
+        t.file("src\\t\\a.txt", b"aaa");
+        let out = run(
+            into_zip(
+                vec![t.w("src\\t"), t.w("src\\t\\a.txt")],
+                &z,
+                "",
+                Kind::Move,
+            ),
+            no_questions,
+        );
+        assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        assert!(out.summary.failed.is_empty(), "{:?}", out.summary);
+        assert_eq!(zip_names(&z), ["t/", "t/a.txt", "x.txt"]);
+        assert!(!t.path("src\\t").exists());
+    }
+
+    /// Two files named `a.txt` from different folders, copied or moved into `a.zip`.
+    fn same_name_twice(t: &Tmp) -> (PathBuf, PathBuf, PathBuf) {
+        let z = t.path("a.zip");
+        zip_with(&z, &[("x.txt", b"x")]);
+        let first = t.file("one\\a.txt", b"first");
+        let second = t.file("two\\a.txt", b"second!");
+        (z, first, second)
+    }
+
+    #[test]
+    fn same_name_from_two_folders_into_zip_asks_like_an_existing_entry() {
+        let t = Tmp::new("zw_same_name");
+        let (z, first, second) = same_name_twice(&t);
+        let mut seen = Vec::new();
+        let out = run(
+            into_zip(vec![wp(&first), wp(&second)], &z, "", Kind::Copy),
+            |h, ev| {
+                if let JobEvent::Conflict(c) = ev {
+                    seen.push((c.source.clone(), c.dst_size));
+                    h.answer_conflict(ConflictAnswer::Overwrite);
+                }
+            },
+        );
+        assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        assert_eq!(
+            seen,
+            vec![(wp(&second), 5)],
+            "asked about the second, with the first one's size"
+        );
+        assert_eq!(zip_names(&z), ["a.txt", "x.txt"]);
+        assert_eq!(zip_read(&z, "a.txt").unwrap(), b"second!");
+    }
+
+    #[test]
+    fn same_name_from_two_folders_moved_into_zip_keeps_the_skipped_one() {
+        let t = Tmp::new("zw_same_name_skip");
+        let (z, first, second) = same_name_twice(&t);
+        let out = run(
+            into_zip(vec![wp(&first), wp(&second)], &z, "", Kind::Move),
+            |h, ev| {
+                if let JobEvent::Conflict(_) = ev {
+                    h.answer_conflict(ConflictAnswer::Skip);
+                }
+            },
+        );
+        assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        assert_eq!(out.summary.skipped, vec![wp(&second)]);
+        assert_eq!(zip_read(&z, "a.txt").unwrap(), b"first");
+        assert!(!first.exists(), "moved");
+        assert!(second.exists(), "skipped: stays");
+    }
+
+    #[test]
+    fn same_name_from_two_folders_into_zip_is_renamed_under_rename_all() {
+        let t = Tmp::new("zw_same_name_rename");
+        let (z, first, second) = same_name_twice(&t);
+        let mut spec = into_zip(vec![wp(&first), wp(&second)], &z, "", Kind::Copy);
+        spec.mode = OverwriteMode::RenameAll;
+        let out = run(spec, no_questions);
+        assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        assert_eq!(zip_read(&z, "a.txt").unwrap(), b"first");
+        assert_eq!(zip_read(&z, "a (2).txt").unwrap(), b"second!");
     }
 
     /// `real\box\a.zip` next to `real\box\other.txt`, and `alias`, a junction to `real`:
@@ -4402,6 +4929,32 @@ mod tests {
     }
 
     #[test]
+    fn same_name_from_two_folders_moved_within_zip_overwrites_like_on_disk() {
+        let t = Tmp::new("zw_within_same_name");
+        let z = t.path("a.zip");
+        zip_with(
+            &z,
+            &[
+                ("one/a.txt", b"first"),
+                ("two/a.txt", b"second!"),
+                ("e/", b""),
+            ],
+        );
+        let mut mv = into_zip(
+            vec![in_zip(&z, "one\\a.txt"), in_zip(&z, "two\\a.txt")],
+            &z,
+            "e",
+            Kind::Move,
+        );
+        mv.source_archive = Some(wp(&z));
+        mv.mode = OverwriteMode::OverwriteAll;
+        let out = run(mv, no_questions);
+        assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        assert_eq!(zip_names(&z), ["e/", "e/a.txt"]);
+        assert_eq!(zip_read(&z, "e/a.txt").unwrap(), b"second!");
+    }
+
+    #[test]
     fn archive_edit_delete_and_new_folder() {
         use crate::archive::zip_write::ZipChange;
         let t = Tmp::new("zw_edit");
@@ -4676,6 +5229,67 @@ mod tests {
             "one decoder pass"
         );
         assert_eq!(h.shared.archive_singles.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn damaged_solid_7z_is_not_decoded_again_for_each_file_after_the_damage() {
+        use sevenz_rust2::{ArchiveEntry, ArchiveWriter, SourceReader};
+        let t = Tmp::new("arc_7z_damaged");
+        let p = t.path("solid.7z");
+        let names: Vec<String> = (0..12).map(|i| format!("f{i:02}.txt")).collect();
+        let data: Vec<Vec<u8>> = (0..12u32)
+            .map(|i| {
+                (0..6000u32)
+                    .flat_map(|k| format!("{i}:{} ", k * 7919 % 10007).into_bytes())
+                    .collect()
+            })
+            .collect();
+        {
+            let mut wr = ArchiveWriter::create(&p).unwrap();
+            let entries = names.iter().map(|n| ArchiveEntry::new_file(n)).collect();
+            let readers = data
+                .iter()
+                .map(|d| SourceReader::new(std::io::Cursor::new(d.clone())))
+                .collect();
+            wr.push_archive_entries(entries, readers).unwrap();
+            wr.finish().unwrap();
+        }
+        // Damage the packed data (after the 32-byte signature header) a third of the way in.
+        let mut bytes = std::fs::read(&p).unwrap();
+        let at = 32 + (bytes.len() - 32) / 3;
+        for b in &mut bytes[at..at + 16] {
+            *b ^= 0x5A;
+        }
+        std::fs::write(&p, &bytes).unwrap();
+        t.dir("dst");
+        let items: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (h, rx) = launch(archive_spec(&p, &items, t.w("dst"), OverwriteMode::Ask));
+        let out = drive(&h, &rx, |h, ev| {
+            if let JobEvent::Error(_) = ev {
+                h.answer_error(ErrorAnswer::SkipAll);
+            }
+        });
+        assert_eq!(
+            h.shared.archive_singles.load(Ordering::SeqCst),
+            0,
+            "no file decoded again from the start on its own"
+        );
+        assert!(h.shared.archive_passes.load(Ordering::SeqCst) <= 2);
+        // What came out is right; everything else is reported.
+        for (n, d) in names.iter().zip(&data) {
+            if let Ok(got) = std::fs::read(t.path(&format!("dst\\{n}"))) {
+                assert!(&got == d, "{n} came out wrong");
+            }
+        }
+        let reported = out.summary.failed.len() + out.summary.skipped.len();
+        assert_eq!(
+            out.summary.files_copied as usize + reported,
+            names.len(),
+            "{:?}",
+            out.summary
+        );
+        assert!(out.summary.files_copied < 12, "the damage was seen");
+        assert!(out.errors.len() <= 1, "{:?}", out.errors);
     }
 
     #[test]

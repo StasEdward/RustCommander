@@ -388,10 +388,9 @@ fn entry(i: usize, m: &rars::ArchiveMember) -> RawEntry {
     } else {
         RawKind::File
     };
-    let mtime = meta.modification_time().map_or(0, |t| {
-        let secs = t.unix_seconds().saturating_add(11_644_473_600).max(0) as u64;
-        secs * 10_000_000 + u64::from(t.nanoseconds() / 100)
-    });
+    let mtime = meta
+        .modification_time()
+        .map_or(0, |t| member_filetime(t.unix_seconds(), t.nanoseconds()));
     let attrs = match meta.attr_source() {
         rars::AttrSource::Dos => {
             (meta.file_attr as u32) & (ATTR_READONLY | ATTR_HIDDEN | ATTR_SYSTEM | ATTR_ARCHIVE)
@@ -408,6 +407,19 @@ fn entry(i: usize, m: &rars::ArchiveMember) -> RawEntry {
         locator: Locator::Rar(i),
         encrypted: meta.is_encrypted,
     }
+}
+
+/// FILETIME (UTC) of a member's Unix time; 0 (no date) before 1601 or past what a
+/// FILETIME holds. The values come from the archive: a hostile one must not overflow.
+fn member_filetime(unix_seconds: i64, nanoseconds: u32) -> u64 {
+    const EPOCH_DIFF: i64 = 11_644_473_600;
+    unix_seconds
+        .checked_add(EPOCH_DIFF)
+        .and_then(|s| u64::try_from(s).ok())
+        .and_then(|s| s.checked_mul(10_000_000))
+        .and_then(|t| t.checked_add(u64::from(nanoseconds / 100)))
+        .filter(|&t| t <= i64::MAX as u64)
+        .unwrap_or(0)
 }
 
 /// A stored name whose encoding is not recorded: UTF-8 if it is valid, else OEM.
@@ -450,6 +462,16 @@ mod tests {
 
     fn fx(name: &str) -> WPath {
         WPath::parse(&rar_fixture(name).to_string_lossy()).unwrap()
+    }
+
+    #[test]
+    fn hostile_dates_give_no_date_instead_of_overflowing() {
+        assert_eq!(member_filetime(0, 0), 116_444_736_000_000_000);
+        assert_eq!(member_filetime(1, 500), 116_444_736_010_000_005);
+        assert_eq!(member_filetime(-11_644_473_601, 0), 0, "before 1601");
+        assert_eq!(member_filetime(i64::MAX, 999_999_999), 0);
+        assert_eq!(member_filetime(i64::MIN, 0), 0);
+        assert_eq!(member_filetime(1_844_674_407_370, 0), 0, "past what fits");
     }
 
     /// Runs `f` on a thread of its own and gives its result, or None if it is still

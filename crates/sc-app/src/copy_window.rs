@@ -481,6 +481,9 @@ struct State {
     dead: Cell<bool>,
     /// `Finished` that arrived while the prompt was open.
     pending: RefCell<Option<Summary>>,
+    /// A question of the job that came while "Cancel this operation?" was open: shown
+    /// once that box is answered No (on Yes the job is cancelled, which also ends its wait).
+    pending_ask: RefCell<Option<Ask>>,
 }
 
 /// The state of a live progress window.
@@ -570,6 +573,7 @@ pub fn open(
         in_prompt: Cell::new(false),
         dead: Cell::new(false),
         pending: RefCell::new(None),
+        pending_ask: RefCell::new(None),
     });
     let template = progress_template(kind);
     let ptr = Box::into_raw(st);
@@ -629,6 +633,13 @@ pub fn on_event(hwnd: HWND, ev: JobEvent) {
     // window (and free the state).
     let st = unsafe { &*ptr };
     match ev {
+        // Never a second modal box on top of the cancel question.
+        JobEvent::Conflict(info) if st.in_prompt.get() => {
+            *st.pending_ask.borrow_mut() = Some(Ask::Conflict(info));
+        }
+        JobEvent::Error(info) if st.in_prompt.get() => {
+            *st.pending_ask.borrow_mut() = Some(Ask::Error(info));
+        }
         JobEvent::Conflict(info) => ask(hwnd, st, Ask::Conflict(info)),
         JobEvent::Error(info) => ask(hwnd, st, Ask::Error(info)),
         JobEvent::Finished(summary) => {
@@ -995,6 +1006,13 @@ unsafe fn confirm_cancel(dlg: HWND, ptr: *const State) {
         }
         let p = st.job.progress();
         update(dlg, st, &p);
+        // The cancel ends the job's wait for an answer: its question is dropped.
+        st.pending_ask.borrow_mut().take();
+    }
+    let question = st.pending_ask.borrow_mut().take();
+    if let Some(a) = question {
+        ask(dlg, st, a);
+        return;
     }
     let pending = st.pending.borrow_mut().take();
     if let Some(summary) = pending {

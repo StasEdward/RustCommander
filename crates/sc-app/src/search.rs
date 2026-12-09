@@ -2,8 +2,8 @@
 //! streaming, sortable virtual result list below.
 //!
 //! The dialog talks to the main window only through two synchronous messages:
-//! `WM_APP_SEARCH_GOTO` (lparam = `*const WPath`, the file to show) and
-//! `WM_APP_SEARCH_FEED` (lparam = `*mut Option<Feed>`, the main window takes it).
+//! `WM_APP_SEARCH_GOTO` (the file to show, `take_goto`) and `WM_APP_SEARCH_FEED` (the
+//! results for a panel, `take_feed`); the messages themselves carry nothing.
 //! State follows the main window's rule: shared references only, `Cell`/`RefCell`
 //! inside, and no borrow is held across a call that can re-enter the dialog procedure.
 
@@ -101,6 +101,39 @@ pub struct Feed {
 }
 
 static DIALOG: AtomicIsize = AtomicIsize::new(0);
+
+/// What the dialog hands to the main window with `WM_APP_SEARCH_GOTO` and
+/// `WM_APP_SEARCH_FEED`. The messages carry nothing: any program can post a message to our
+/// window, and a pointer in its lparam would be read as ours. Only what the dialog put here
+/// is taken.
+static GOTO: std::sync::Mutex<Option<WPath>> = std::sync::Mutex::new(None);
+static FEED: std::sync::Mutex<Option<Feed>> = std::sync::Mutex::new(None);
+
+fn hand_goto(path: WPath) {
+    *GOTO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path);
+}
+
+/// The file the dialog asked to show, once.
+pub fn take_goto() -> Option<WPath> {
+    GOTO.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
+
+fn hand_feed(feed: Feed) {
+    *FEED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(feed);
+}
+
+/// The results the dialog asked to show in a panel, once.
+pub fn take_feed() -> Option<Feed> {
+    FEED.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
 
 #[derive(Clone, Copy, Default)]
 struct Colors {
@@ -920,14 +953,14 @@ fn goto(st: &State) {
     let Some(hit) = selected_hit(st) else {
         return;
     };
-    let path = hit.path();
-    // SAFETY: synchronous send; `path` outlives the call. No borrow of `st` is held.
+    hand_goto(hit.path());
+    // SAFETY: valid HWND; the message carries no pointer. No borrow of `st` is held.
     unsafe {
         SendMessageW(
             st.main,
             WM_APP_SEARCH_GOTO,
             Some(WPARAM(0)),
-            Some(LPARAM(&path as *const WPath as isize)),
+            Some(LPARAM(0)),
         );
     }
 }
@@ -984,18 +1017,18 @@ fn feed(st: &State) {
             ))
         })
         .collect();
-    let mut payload = Some(Feed {
+    hand_feed(Feed {
         root,
         title: st.title.borrow().clone(),
         entries,
     });
-    // SAFETY: synchronous send; the main window takes the value out of `payload`.
+    // SAFETY: valid HWND; the message carries no pointer.
     unsafe {
         SendMessageW(
             st.main,
             WM_APP_SEARCH_FEED,
             Some(WPARAM(0)),
-            Some(LPARAM(&mut payload as *mut Option<Feed> as isize)),
+            Some(LPARAM(0)),
         );
     }
 }
@@ -1278,6 +1311,17 @@ unsafe fn dlg_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn the_main_window_takes_only_what_the_dialog_handed_over() {
+        // A message from anyone else finds nothing to take.
+        assert!(take_goto().is_none());
+        let p = WPath::parse(r"C:\x\a.txt").unwrap();
+        hand_goto(p.clone());
+        assert_eq!(take_goto(), Some(p));
+        assert!(take_goto().is_none(), "taken once");
+        assert!(take_feed().is_none());
+    }
 
     fn hit(dir: &str, name: &str) -> Hit {
         let n: Vec<u16> = name.encode_utf16().collect();

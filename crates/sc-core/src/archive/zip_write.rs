@@ -84,12 +84,6 @@ fn stored_parts(stored: &str) -> Vec<&str> {
         .collect()
 }
 
-/// `n` (a shown path, upper-cased) is `top` or below it.
-fn in_tree(n: &str, top: &str) -> bool {
-    let top = upper(top);
-    n == top || n.starts_with(&format!("{top}\\"))
-}
-
 /// Every shown folder (upper-cased) → its stored spelling (`/`-joined), learned from the
 /// entries in and below it.
 fn stored_folders(stored: &[(String, bool)], shown: &[Option<String>]) -> HashMap<String, String> {
@@ -201,6 +195,77 @@ fn temp_path(archive: &Path) -> PathBuf {
     archive.with_file_name(format!("{name}.rc-tmp-{}-{n}", std::process::id()))
 }
 
+/// Removes this archive's temp and backup files (`name.rc-tmp-<pid>-<n>`,
+/// `name.rc-bak-<pid>-<n>`, see [`temp_path`] and [`backup_path`]) left by a run that
+/// ended without cleaning up: a crash or a power cut part way through a rewrite. Called
+/// while the archive is open, so a leftover is never its only copy. Files of this
+/// process and of any process that may still be running (`is_alive`) stay: such a file
+/// can belong to a rewrite in progress.
+fn remove_stale_temps(archive: &Path, own_pid: u32, is_alive: &dyn Fn(u32) -> bool) {
+    let (Some(dir), Some(name)) = (archive.parent(), archive.file_name()) else {
+        return;
+    };
+    let name = name.to_string_lossy();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    for e in entries.flatten() {
+        let file = e.file_name();
+        let Some(file) = file.to_str() else {
+            continue;
+        };
+        if !file
+            .get(..name.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(&name))
+        {
+            continue;
+        }
+        let rest = &file[name.len()..];
+        let Some(ids) = rest
+            .strip_prefix(".rc-tmp-")
+            .or_else(|| rest.strip_prefix(".rc-bak-"))
+        else {
+            continue;
+        };
+        let Some((pid, n)) = ids.split_once('-') else {
+            continue;
+        };
+        if !digits(pid) || !digits(n) {
+            continue;
+        }
+        let Ok(pid) = pid.parse::<u32>() else {
+            continue;
+        };
+        if pid != own_pid && !is_alive(pid) && e.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Whether the archive is on a disk of this computer. On a share, the process ids in
+/// leftover names may be another computer's, so they say nothing here.
+#[cfg(windows)]
+fn on_local_disk(archive: &WPath) -> bool {
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    use windows::core::PCWSTR;
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+    let w = archive.as_wide();
+    if w.len() < 2 || w[1] != u16::from(b':') {
+        return false; // a UNC path
+    }
+    let root = [w[0], u16::from(b':'), u16::from(b'\\'), 0];
+    // SAFETY: `root` is NUL-terminated and outlives the call, which does no I/O.
+    let kind = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) };
+    kind == DRIVE_FIXED || kind == DRIVE_REMOVABLE
+}
+
+#[cfg(not(windows))]
+fn on_local_disk(_: &WPath) -> bool {
+    false
+}
+
 /// A FILETIME as a zip (DOS, local time) date; now when 0 or out of range.
 fn dos_time(ft: u64) -> zip::DateTime {
     local_parts(ft)
@@ -279,31 +344,135 @@ fn cd_entry_count(file: &std::fs::File, size: u64) -> Option<u64> {
 /// tell them apart, and the one the user did not pick would be changed too.
 fn refuse_case_clashes<R: Read + std::io::Seek>(
     src: &mut zip::ZipArchive<R>,
-    changes: &[ZipChange],
+    keys: &Keys,
 ) -> Result<(), i32> {
-    let mut count: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut count: HashMap<String, usize> = HashMap::new();
     for i in 0..src.len() {
         let f = src.by_index_raw(i).map_err(|e| zip_err(&e))?;
         if let Some(n) = norm(&f.name().map_err(|e| zip_err(&e))?) {
             *count.entry(n).or_default() += 1;
         }
     }
-    let touched = |n: &String| {
-        changes.iter().any(|c| match c {
-            ZipChange::AddFile { inner, .. }
-            | ZipChange::AddDir { inner }
-            | ZipChange::Delete { inner } => *n == upper(inner),
-            ZipChange::Rename { from, .. } | ZipChange::Copy { from, .. } => *n == upper(from),
-            ZipChange::DeleteTree { inner } => in_tree(n, inner),
-            ZipChange::RenameTree { from, .. } | ZipChange::CopyTree { from, .. } => {
-                in_tree(n, from)
-            }
-        })
-    };
-    if count.iter().any(|(n, k)| *k > 1 && touched(n)) {
+    if count.iter().any(|(n, k)| *k > 1 && keys.touched(n)) {
         return Err(E_DUPLICATE_NAMES);
     }
     Ok(())
+}
+
+/// The changes by upper-cased inner path, built once per rewrite, so each entry is
+/// matched by looking up its path and the folders above it, in time that does not grow
+/// with the number of changes (comparing every entry with every change made a large
+/// rewrite quadratic). Where several changes apply, the first in `changes` wins, as
+/// before.
+struct Keys<'a> {
+    /// `AddFile` and `AddDir`: the entry of that name is replaced.
+    replaced: HashSet<String>,
+    deleted: HashSet<String>,
+    deleted_trees: HashSet<String>,
+    /// From → (position in the changes, to).
+    renamed: HashMap<String, (usize, &'a str)>,
+    /// Top → (position, from, to).
+    renamed_trees: HashMap<String, (usize, &'a str, &'a str)>,
+    copied: HashMap<String, Vec<(usize, &'a str)>>,
+    copied_trees: HashMap<String, Vec<(usize, &'a str, &'a str)>>,
+}
+
+impl<'a> Keys<'a> {
+    fn new(changes: &'a [ZipChange]) -> Self {
+        let mut k = Keys {
+            replaced: HashSet::new(),
+            deleted: HashSet::new(),
+            deleted_trees: HashSet::new(),
+            renamed: HashMap::new(),
+            renamed_trees: HashMap::new(),
+            copied: HashMap::new(),
+            copied_trees: HashMap::new(),
+        };
+        for (i, c) in changes.iter().enumerate() {
+            match c {
+                ZipChange::AddFile { inner, .. } | ZipChange::AddDir { inner } => {
+                    k.replaced.insert(upper(inner));
+                }
+                ZipChange::Delete { inner } => {
+                    k.deleted.insert(upper(inner));
+                }
+                ZipChange::DeleteTree { inner } => {
+                    k.deleted_trees.insert(upper(inner));
+                }
+                ZipChange::Rename { from, to } => {
+                    k.renamed.entry(upper(from)).or_insert((i, to));
+                }
+                ZipChange::RenameTree { from, to } => {
+                    k.renamed_trees.entry(upper(from)).or_insert((i, from, to));
+                }
+                ZipChange::Copy { from, to } => {
+                    k.copied.entry(upper(from)).or_default().push((i, to));
+                }
+                ZipChange::CopyTree { from, to } => {
+                    k.copied_trees
+                        .entry(upper(from))
+                        .or_default()
+                        .push((i, from, to));
+                }
+            }
+        }
+        k
+    }
+
+    /// `n` (an upper-cased shown path) and every folder above it: the trees it is in.
+    fn tops(n: &str) -> impl Iterator<Item = &str> {
+        std::iter::once(n).chain(n.match_indices('\\').map(move |(i, _)| &n[..i]))
+    }
+
+    /// The entry shown as `n` is not copied over: replaced by a new one, or deleted.
+    fn dropped(&self, n: &str) -> bool {
+        self.replaced.contains(n)
+            || self.deleted.contains(n)
+            || Self::tops(n).any(|t| self.deleted_trees.contains(t))
+    }
+
+    /// The new stored name of the entry shown as `n` (stored as `stored`), if renamed.
+    fn renamed(&self, n: &str, stored: &str, folders: &HashMap<String, String>) -> Option<String> {
+        let exact = self.renamed.get(n).map(|&(i, to)| (i, None, to));
+        let tree = Self::tops(n)
+            .filter_map(|t| self.renamed_trees.get(t))
+            .map(|&(i, from, to)| (i, Some(from), to));
+        let (_, from, to) = exact.into_iter().chain(tree).min_by_key(|c| c.0)?;
+        Some(match from {
+            Some(from) => moved_name(stored, from, to, folders),
+            None => {
+                let slash = if stored.ends_with('/') { "/" } else { "" };
+                format!("{}{slash}", stored_name(to, folders))
+            }
+        })
+    }
+
+    /// The stored names of the copies of the entry shown as `n`, in change order.
+    fn copies(&self, n: &str, stored: &str, folders: &HashMap<String, String>) -> Vec<String> {
+        let mut found: Vec<(usize, String)> = self
+            .copied
+            .get(n)
+            .into_iter()
+            .flatten()
+            .map(|&(i, to)| (i, stored_name(to, folders)))
+            .collect();
+        for t in Self::tops(n) {
+            for &(i, from, to) in self.copied_trees.get(t).into_iter().flatten() {
+                found.push((i, moved_name(stored, from, to, folders)));
+            }
+        }
+        found.sort_by_key(|c| c.0);
+        found.into_iter().map(|c| c.1).collect()
+    }
+
+    /// Some change reaches the entry shown as `n`.
+    fn touched(&self, n: &str) -> bool {
+        self.dropped(n)
+            || self.renamed.contains_key(n)
+            || self.copied.contains_key(n)
+            || Self::tops(n)
+                .any(|t| self.renamed_trees.contains_key(t) || self.copied_trees.contains_key(t))
+    }
 }
 
 /// Rewrites `archive` with `changes` (see the module doc). The caller holds the archive's
@@ -340,6 +509,9 @@ fn rewrite_unguarded(
         .open(&path)
         .map_err(|e| io_hr(&e))?;
     let size = file.metadata().map_err(|e| io_hr(&e))?.len();
+    if on_local_disk(archive) {
+        remove_stale_temps(&path, std::process::id(), &super::process_alive);
+    }
     let mut added = 0u64;
     for c in changes {
         if let ZipChange::AddFile { source, .. } = c {
@@ -355,11 +527,13 @@ fn rewrite_unguarded(
     let stored_count = cd_entry_count(&file, size);
     let mut src = zip::ZipArchive::new(BufReader::new(file)).map_err(|e| zip_err(&e))?;
     // The reader keeps one of several entries with the same name: a rewrite would lose
-    // the others.
-    if stored_count.is_some_and(|n| n != src.len() as u64) {
+    // the others. The reader says so itself; the count in the end record also catches
+    // entries it left out for any other reason, when that record can be read.
+    if src.has_duplicate_names() || stored_count.is_some_and(|n| n != src.len() as u64) {
         return Err(E_DUPLICATE_NAMES);
     }
-    refuse_case_clashes(&mut src, changes)?;
+    let keys = Keys::new(changes);
+    refuse_case_clashes(&mut src, &keys)?;
     let mut stored = Vec::with_capacity(src.len());
     for i in 0..src.len() {
         let f = src.by_index_raw(i).map_err(|e| zip_err(&e))?;
@@ -379,13 +553,6 @@ fn rewrite_unguarded(
         w.set_raw_comment(src.comment().into())
             .map_err(|e| zip_err(&e))?;
     }
-    let replaced: HashSet<String> = changes
-        .iter()
-        .filter_map(|c| match c {
-            ZipChange::AddFile { inner, .. } | ZipChange::AddDir { inner } => Some(upper(inner)),
-            _ => None,
-        })
-        .collect();
     for i in 0..src.len() {
         if !ctl.wait_if_paused() || ctl.is_cancelled() {
             return Err(E_ABORTED);
@@ -395,30 +562,11 @@ fn rewrite_unguarded(
             .map_err(|e| zip_err(&e))?
             .compressed_size();
         let stored = &stored[i].0;
-        let n = &shown[i];
-        let dropped = n.as_ref().is_some_and(|n| {
-            replaced.contains(n)
-                || changes.iter().any(|c| match c {
-                    ZipChange::Delete { inner } => *n == upper(inner),
-                    ZipChange::DeleteTree { inner } => in_tree(n, inner),
-                    _ => false,
-                })
-        });
-        if dropped {
+        let n = shown[i].as_deref();
+        if n.is_some_and(|n| keys.dropped(n)) {
             continue;
         }
-        let renamed = n.as_ref().and_then(|n| {
-            changes.iter().find_map(|c| match c {
-                ZipChange::Rename { from, to } if *n == upper(from) => {
-                    let slash = if stored.ends_with('/') { "/" } else { "" };
-                    Some(format!("{}{slash}", stored_name(to, &folders)))
-                }
-                ZipChange::RenameTree { from, to } if in_tree(n, from) => {
-                    Some(moved_name(stored, from, to, &folders))
-                }
-                _ => None,
-            })
-        });
+        let renamed = n.and_then(|n| keys.renamed(n, stored, &folders));
         let f = src.by_index_raw(i).map_err(|e| zip_err(&e))?;
         match renamed {
             Some(new) => w.raw_copy_file_rename(f, new),
@@ -427,23 +575,7 @@ fn rewrite_unguarded(
         .map_err(|e| zip_err(&e))?;
         counters.bytes_done.fetch_add(packed, Ordering::Relaxed);
         // Copies inside the archive: the same raw data again under the new names.
-        let copies: Vec<String> = n
-            .as_ref()
-            .map(|n| {
-                changes
-                    .iter()
-                    .filter_map(|c| match c {
-                        ZipChange::Copy { from, to } if *n == upper(from) => {
-                            Some(stored_name(to, &folders))
-                        }
-                        ZipChange::CopyTree { from, to } if in_tree(n, from) => {
-                            Some(moved_name(stored, from, to, &folders))
-                        }
-                        _ => None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let copies = n.map_or_else(Vec::new, |n| keys.copies(n, stored, &folders));
         for to in copies {
             let f = src.by_index_raw(i).map_err(|e| zip_err(&e))?;
             w.raw_copy_file_rename(f, to).map_err(|e| zip_err(&e))?;
@@ -888,6 +1020,118 @@ mod tests {
         )
         .unwrap();
         assert_eq!(names(&z), ["b.txt"]);
+        assert!(leftovers(&t.0).is_empty(), "{:?}", leftovers(&t.0));
+    }
+
+    #[test]
+    fn many_changes_to_a_large_archive_do_not_compare_every_pair() {
+        let t = TempDir::new("zw-many");
+        let z = t.file("a.zip");
+        let n = 20_000;
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&z).unwrap());
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for i in 0..n {
+            w.start_file(format!("d{}/f{i}.txt", i % 50), stored)
+                .unwrap();
+            w.write_all(b"x").unwrap();
+        }
+        w.finish().unwrap();
+        // Half the entries deleted, a tenth renamed, and a few folders copied.
+        let mut changes: Vec<ZipChange> = (0..n)
+            .step_by(2)
+            .map(|i| ZipChange::Delete {
+                inner: format!("d{}\\f{i}.txt", i % 50),
+            })
+            .collect();
+        changes.extend((1..n).step_by(10).map(|i| ZipChange::Rename {
+            from: format!("d{}\\f{i}.txt", i % 50),
+            to: format!("d{}\\g{i}.txt", i % 50),
+        }));
+        changes.extend((0..5).map(|d| ZipChange::CopyTree {
+            from: format!("d{d}"),
+            to: format!("copy{d}"),
+        }));
+        let started = std::time::Instant::now();
+        go(&z, &changes).unwrap();
+        let took = started.elapsed();
+        let names = names(&z);
+        // d0, d2 and d4 hold even numbers only, all deleted; d1 and d3 are copied whole.
+        assert_eq!(names.len(), n / 2 + 2 * (n / 50));
+        assert!(names.contains(&"d1/g1.txt".to_string()));
+        assert!(names.contains(&"copy1/f1.txt".to_string()));
+        assert!(!names.contains(&"d1/f1.txt".to_string()));
+        assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+    }
+
+    #[test]
+    fn stored_components_pair_up_with_the_shown_ones() {
+        // `moved_name` keeps the stored spelling of the components after the moved
+        // folder: it must drop exactly the components `names::normalize` drops.
+        for raw in ["./a//b/../C:/.../x", "\\d:\\a\\.\\b\\", "a/ /b", "../../x"] {
+            let shown = names::normalize(raw).unwrap();
+            assert_eq!(stored_parts(raw).len(), shown.len(), "{raw}");
+        }
+        let folders = HashMap::new();
+        assert_eq!(
+            moved_name("d/./x/../f.txt", "d", "e", &folders),
+            "e/x/f.txt"
+        );
+    }
+
+    #[test]
+    fn leftovers_of_runs_that_are_gone_are_removed_and_nothing_else() {
+        let t = TempDir::new("zw-stale");
+        let z = t.file("a.zip");
+        zip_of(&z, &[("a.txt", b"a")]);
+        let me = std::process::id();
+        let mine = format!("a.zip.rc-tmp-{me}-4");
+        let names = [
+            "a.zip.rc-tmp-111-1",
+            "a.zip.rc-bak-111-2",
+            "a.zip.rc-tmp-222-3",
+            mine.as_str(),
+            "b.zip.rc-tmp-111-1",
+            "a.zip.rc-tmp-111",
+            "a.zip.rc-tmp-x-1",
+            "a.zip.rc-tmp-111-1-2",
+        ];
+        for n in names {
+            std::fs::write(t.file(n), b"left").unwrap();
+        }
+        remove_stale_temps(&z, me, &|pid| pid == 222);
+        let mut want = vec![
+            "a.zip.rc-tmp-111".to_string(),
+            "a.zip.rc-tmp-111-1-2".to_string(),
+            "a.zip.rc-tmp-222-3".to_string(),
+            mine.clone(),
+            "a.zip.rc-tmp-x-1".to_string(),
+            "b.zip.rc-tmp-111-1".to_string(),
+        ];
+        want.sort();
+        assert_eq!(
+            leftovers(&t.0),
+            want,
+            "only this archive's, of a process that is gone, in our exact form"
+        );
+    }
+
+    #[test]
+    fn a_rewrite_removes_leftovers_of_a_run_that_crashed() {
+        let t = TempDir::new("zw-stale-rewrite");
+        let z = t.file("a.zip");
+        zip_of(&z, &[("a.txt", b"a"), ("b.txt", b"b")]);
+        // No process ever has this id.
+        let dead = u32::MAX - 3;
+        std::fs::write(t.file(&format!("a.zip.rc-tmp-{dead}-1")), b"half").unwrap();
+        std::fs::write(t.file(&format!("a.zip.rc-bak-{dead}-2")), b"old").unwrap();
+        go(
+            &z,
+            &[ZipChange::Delete {
+                inner: "a.txt".into(),
+            }],
+        )
+        .unwrap();
         assert!(leftovers(&t.0).is_empty(), "{:?}", leftovers(&t.0));
     }
 
@@ -1453,6 +1697,44 @@ mod tests {
             }
         }
         std::fs::write(&z, &bytes).unwrap();
+        let r = go(
+            &z,
+            &[ZipChange::AddDir {
+                inner: "New".into(),
+            }],
+        );
+        assert_eq!(r, Err(E_DUPLICATE_NAMES));
+        assert_eq!(std::fs::read(&z).unwrap(), bytes, "unchanged");
+    }
+
+    #[test]
+    fn identical_names_are_refused_when_our_own_count_cannot_be_read() {
+        // As above, with a comment holding what looks like an end record whose count says
+        // "see Zip64" without a Zip64 locator: our own reading of the count gives up.
+        let t = TempDir::new("zw-dup-nocount");
+        let z = t.file("a.zip");
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&z).unwrap());
+        let mut fake = b"PK\x05\x06".to_vec();
+        fake.extend([0u8; 6]);
+        fake.extend([0xFF, 0xFF]);
+        fake.extend([0u8; 10]);
+        w.set_raw_comment(fake.into_boxed_slice()).unwrap();
+        for (name, data) in [("a.txt", b"one"), ("b.txt", b"bbb")] {
+            w.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(data).unwrap();
+        }
+        w.finish().unwrap();
+        let mut bytes = std::fs::read(&z).unwrap();
+        for i in 0..bytes.len() - 5 {
+            if &bytes[i..i + 5] == b"b.txt" {
+                bytes[i] = b'a';
+            }
+        }
+        std::fs::write(&z, &bytes).unwrap();
+        let file = std::fs::File::open(&z).unwrap();
+        assert_eq!(cd_entry_count(&file, bytes.len() as u64), None);
+        drop(file);
         let r = go(
             &z,
             &[ZipChange::AddDir {

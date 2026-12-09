@@ -62,11 +62,15 @@ pub enum OpOutcome {
 }
 
 /// Runs `op` on a new STA thread. `owner` (an HWND as isize) parents the shell dialogs.
-/// `done` is called on that thread when the operation has finished.
+/// `done` is called on that thread when the operation has finished, or at once (on the
+/// caller's thread) with `Failed` if the thread could not be started: the caller always
+/// hears back.
 pub fn spawn<F>(op: FileOp, owner: isize, done: F)
 where
     F: FnOnce(OpOutcome) + Send + 'static,
 {
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(done)));
+    let theirs = slot.clone();
     let spawned = std::thread::Builder::new()
         .name("sc-fileop".into())
         .spawn(move || {
@@ -79,10 +83,23 @@ where
                 },
                 Err(e) => OpOutcome::Failed(e.code().0),
             };
-            done(outcome);
+            let done = theirs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(done) = done {
+                done(outcome);
+            }
         });
-    if let Err(e) = spawned {
-        eprintln!("failed to spawn file operation thread: {e}");
+    if spawned.is_err() {
+        let done = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(done) = done {
+            const E_OUTOFMEMORY: i32 = 0x8007_000E_u32 as i32;
+            done(OpOutcome::Failed(E_OUTOFMEMORY));
+        }
     }
 }
 

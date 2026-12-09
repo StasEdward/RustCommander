@@ -1,4 +1,13 @@
 //! Typed application settings stored in the INI file.
+//!
+//! The command line history is stored in the file as plain text, like the rest of the
+//! settings: anything typed there (a password passed as an argument, for example) can be
+//! read by whoever can read the file, which lives in the user's profile or next to a
+//! portable exe. At most [`MAX_CMD_HISTORY`] lines are kept, each at most
+//! [`MAX_CMD_LINE`] UTF-16 units long; longer lines are not stored at all.
+//!
+//! Values read from the file are not trusted: counts, the saved first visible row and the
+//! window frame are bounded, and anything out of range falls back to its default.
 
 use crate::command::MAX_CMD_HISTORY;
 use crate::ini::Ini;
@@ -171,6 +180,12 @@ const SEC_LEFT_TABS: &str = "LeftTabs";
 const SEC_RIGHT_TABS: &str = "RightTabs";
 /// Upper bound when reading, so a corrupt Count cannot make us allocate wildly.
 const MAX_TABS: usize = 200;
+/// Largest saved first-visible row taken from the file; a larger value is treated as
+/// corrupt and read as 0. Far more rows than a panel lists in practice, and small enough
+/// that scrolling arithmetic (rows times row height, in pixels) cannot overflow.
+pub const MAX_TAB_TOP: usize = 10_000_000;
+/// Longest command line kept in the history, in UTF-16 units: what cmd.exe accepts.
+pub const MAX_CMD_LINE: usize = 8191;
 
 fn read_panel_session(ini: &Ini, sec: &str) -> PanelSession {
     let count = ini
@@ -193,6 +208,7 @@ fn read_panel_session(ini: &Ini, sec: &str) -> PanelSession {
                 top: ini
                     .get(sec, &format!("Tab{i}Top"))
                     .and_then(|v| v.trim().parse().ok())
+                    .filter(|&t| t <= MAX_TAB_TOP)
                     .unwrap_or(0),
                 cursor: ini
                     .get(sec, &format!("Tab{i}Cursor"))
@@ -257,14 +273,24 @@ fn read_cmd_history(ini: &Ini) -> Vec<String> {
 /// Appends while loading (the file is already most-recent-first).
 fn push_history_back(out: &mut Vec<String>, cmd: &str) {
     let cmd = cmd.trim();
-    if !cmd.is_empty() && !out.iter().any(|h| h == cmd) {
+    if !cmd.is_empty() && fits_cmd_line(cmd) && !out.iter().any(|h| h == cmd) {
         out.push(cmd.to_string());
     }
 }
 
+/// A line longer than cmd.exe accepts is never stored. It is dropped rather than cut:
+/// a cut command run again from the history would do something the user never typed.
+fn fits_cmd_line(cmd: &str) -> bool {
+    cmd.encode_utf16().count() <= MAX_CMD_LINE
+}
+
 fn write_cmd_history(ini: &mut Ini, history: &[String]) {
     ini.clear_section(SEC_CMD_HISTORY);
-    let history = &history[..history.len().min(MAX_CMD_HISTORY)];
+    let history: Vec<&String> = history
+        .iter()
+        .filter(|c| fits_cmd_line(c))
+        .take(MAX_CMD_HISTORY)
+        .collect();
     ini.set(SEC_CMD_HISTORY, "Count", &history.len().to_string());
     for (i, cmd) in history.iter().enumerate() {
         ini.set(SEC_CMD_HISTORY, &format!("Cmd{i}"), cmd);
@@ -609,6 +635,55 @@ mod tests {
             Settings::from_ini(&ini).cmd_history,
             vec!["a".to_string(), "b".to_string()]
         );
+    }
+
+    #[test]
+    fn cmd_history_lines_longer_than_cmd_accepts_are_not_stored() {
+        let long = "x".repeat(MAX_CMD_LINE + 1);
+        let fits = "y".repeat(MAX_CMD_LINE);
+        let s = Settings {
+            cmd_history: vec![long.clone(), "dir".into(), fits.clone()],
+            ..Settings::default()
+        };
+        let mut ini = Ini::new();
+        s.write_to(&mut ini);
+        let text = ini.to_string();
+        assert!(!text.contains(&long), "the long line is not written");
+        let back = Settings::from_ini(&Ini::parse(&text));
+        assert_eq!(back.cmd_history, vec!["dir".to_string(), fits.clone()]);
+        // A hand-edited file with a long line: skipped when reading.
+        let edited = format!("[CommandHistory]\nCount=2\nCmd0={long}\nCmd1=cls\n");
+        assert_eq!(
+            Settings::from_ini(&Ini::parse(&edited)).cmd_history,
+            vec!["cls".to_string()]
+        );
+    }
+
+    #[test]
+    fn absurd_tab_top_is_ignored() {
+        let read = |top: &str| {
+            let ini = Ini::parse(&format!("[LeftTabs]\nCount=1\nTab0=C:\\\nTab0Top={top}\n"));
+            Settings::from_ini(&ini).left_tabs.tabs[0].top
+        };
+        assert_eq!(read("1234"), 1234);
+        assert_eq!(read(&MAX_TAB_TOP.to_string()), MAX_TAB_TOP);
+        assert_eq!(read(&(MAX_TAB_TOP + 1).to_string()), 0);
+        assert_eq!(read("18446744073709551615"), 0);
+        assert_eq!(read("-5"), 0);
+    }
+
+    #[test]
+    fn a_path_with_line_breaks_cannot_change_the_editor() {
+        let s = Settings {
+            editor: r"C:\Tools\ed.exe".into(),
+            right_path: "D:\\odd\r\n[Tools]\r\nEditor=evil.exe".into(),
+            ..Settings::default()
+        };
+        let mut ini = Ini::new();
+        s.write_to(&mut ini);
+        let back = Settings::from_ini(&Ini::parse(&ini.to_string()));
+        assert_eq!(back.editor, s.editor);
+        assert_eq!(back.right_path, s.right_path);
     }
 
     #[test]

@@ -109,6 +109,12 @@ fn carried_hr(e: &std::io::Error) -> Option<i32> {
         .map(|h| h.0)
 }
 
+/// Whether a read error from an archive's data is damage (what extraction reports as
+/// `E_DAMAGED`): not a wrong password or a missing volume, which another try can fix.
+pub(crate) fn is_damage(e: &std::io::Error) -> bool {
+    e.kind() != std::io::ErrorKind::Interrupted && carried_hr(e).unwrap_or(E_DAMAGED) == E_DAMAGED
+}
+
 /// `extract_entry` reusing parsed zips from `zips` (one pool per archive), with the
 /// archive's password if it has one (RAR only). A panic in a decoder (a bug a hostile
 /// archive can reach) is reported as damage, with no file left behind.
@@ -211,7 +217,7 @@ pub(crate) fn check_unchanged(index: &ArchiveIndex) -> Result<(), i32> {
     let same = index
         .stamp
         .iter()
-        .all(|(path, size, mtime)| super::file_stamp(path).is_ok_and(|now| now == (*size, *mtime)));
+        .all(|(path, stamp)| super::file_stamp(path).is_ok_and(|now| now == *stamp));
     if same { Ok(()) } else { Err(super::E_CHANGED) }
 }
 
@@ -431,10 +437,8 @@ fn stream(
 /// Date, Mark of the Web (where the volume can hold it) and attributes, in an order that leaves a read-only file
 /// writable until its last step.
 fn finish(out: std::fs::File, entry: &IndexEntry, archive: &WPath, dst: &str) -> Result<(), i32> {
-    let mtime = entry.entry.mtime;
-    if mtime > 0 {
-        out.set_modified(filetime_to_system(mtime))
-            .map_err(|e| io_hr(&e))?;
+    if let Some(mtime) = filetime_to_system(entry.entry.mtime) {
+        out.set_modified(mtime).map_err(|e| io_hr(&e))?;
     }
     out.sync_data().ok();
     drop(out);
@@ -447,7 +451,8 @@ fn finish(out: std::fs::File, entry: &IndexEntry, archive: &WPath, dst: &str) ->
             stream
         };
         // Best effort, as in Explorer: volumes without streams (FAT32, exFAT, some shares)
-        // cannot hold it, and failing every file there would make extraction useless.
+        // cannot hold it, and failing every file there would make extraction useless. A
+        // caller that opens or runs the file checks with `mark_of_the_web`.
         let _ = std::fs::write(stream, zone);
     }
     let keep = entry.entry.attrs & (ATTR_READONLY | ATTR_HIDDEN | ATTR_SYSTEM);
@@ -457,16 +462,47 @@ fn finish(out: std::fs::File, entry: &IndexEntry, archive: &WPath, dst: &str) ->
     Ok(())
 }
 
-fn filetime_to_system(ft: u64) -> std::time::SystemTime {
+/// Whether a file extracted from an archive carries the archive's Mark of the Web.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkOfTheWeb {
+    /// The archive has no mark, so the file needs none.
+    NotNeeded,
+    /// The file has the archive's mark.
+    Copied,
+    /// The archive has a mark and the file does not have it: writing it failed (a volume
+    /// without streams, say). Opening or running the file would skip the checks the mark
+    /// asks for (SmartScreen, Office's Protected View).
+    Missing,
+}
+
+/// Checks the Mark of the Web of `file`, extracted from `archive`. Extraction writes the
+/// mark as best it can and goes on without it (a copy to a FAT stick must not fail on
+/// every file); a caller about to open or run the file asks here first.
+pub fn mark_of_the_web(archive: &WPath, file: &WPath) -> MarkOfTheWeb {
+    let stream = |p: &WPath| format!("{}:Zone.Identifier", os_path(p));
+    let Ok(zone) = std::fs::read(stream(archive)) else {
+        return MarkOfTheWeb::NotNeeded;
+    };
+    match std::fs::read(stream(file)) {
+        Ok(mark) if mark == zone => MarkOfTheWeb::Copied,
+        _ => MarkOfTheWeb::Missing,
+    }
+}
+
+/// The time of an entry's FILETIME; None for 0 (unknown) and for values a file cannot
+/// carry (past the largest valid FILETIME): the date comes from the archive, and a
+/// hostile one must neither overflow nor fail the extraction.
+fn filetime_to_system(ft: u64) -> Option<std::time::SystemTime> {
     const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+    if ft == 0 || ft > i64::MAX as u64 {
+        return None;
+    }
     let unix = std::time::UNIX_EPOCH;
+    let span = |t: u64| std::time::Duration::new(t / 10_000_000, (t % 10_000_000) as u32 * 100);
     if ft >= EPOCH_DIFF_100NS {
-        unix + std::time::Duration::from_nanos((ft - EPOCH_DIFF_100NS) * 100)
+        unix.checked_add(span(ft - EPOCH_DIFF_100NS))
     } else {
-        unix.checked_sub(std::time::Duration::from_nanos(
-            (EPOCH_DIFF_100NS - ft) * 100,
-        ))
-        .unwrap_or(unix)
+        unix.checked_sub(span(EPOCH_DIFF_100NS - ft))
     }
 }
 
@@ -868,6 +904,29 @@ mod tests {
     }
 
     #[test]
+    fn a_hostile_date_extracts_without_one() {
+        let t = TempDir::new("x-hostile-date");
+        let zp = t.file("t.zip");
+        make_zip(&zp);
+        let ix = index_of(&zp);
+        for mtime in [u64::MAX, i64::MAX as u64 + 1, 0x7FFF_FFFF_FFFF_FFFF] {
+            let mut entry = ix.get(&w("d.txt")).unwrap().clone();
+            entry.entry.mtime = mtime;
+            let dst = t.file(&format!("{mtime}.txt"));
+            let r = write_entry(
+                &mut std::io::Cursor::new(b"dd".to_vec()),
+                &entry,
+                &wpath(&zp),
+                &wpath(&dst),
+                &Control::default(),
+                &Counters::default(),
+            );
+            assert_eq!(r, Ok(()), "{mtime:#x}");
+            assert_eq!(std::fs::read(&dst).unwrap(), b"dd");
+        }
+    }
+
+    #[test]
     fn pause_then_resume_completes() {
         let t = TempDir::new("x-pause");
         let zp = t.file("t.zip");
@@ -963,6 +1022,42 @@ mod tests {
         FAIL_MOTW.with(|f| f.set(false));
         assert_eq!(r, Ok(()));
         assert_eq!(std::fs::read(&dst).unwrap(), b"dd");
+    }
+
+    #[test]
+    fn a_missing_mark_of_the_web_can_be_told() {
+        let t = TempDir::new("x-motw-check");
+        let zp = t.file("dl.zip");
+        make_zip(&zp);
+        std::fs::write(
+            format!("{}:Zone.Identifier", zp.display()),
+            "[ZoneTransfer]\r\nZoneId=3\r\n",
+        )
+        .unwrap();
+        let marked = t.file("marked.txt");
+        extract(&zp, "d.txt", &marked).unwrap();
+        assert_eq!(
+            mark_of_the_web(&wpath(&zp), &wpath(&marked)),
+            MarkOfTheWeb::Copied
+        );
+        let unmarked = t.file("unmarked.txt");
+        FAIL_MOTW.with(|f| f.set(true));
+        let r = extract(&zp, "d.txt", &unmarked);
+        FAIL_MOTW.with(|f| f.set(false));
+        assert_eq!(r, Ok(()), "a copy still extracts it");
+        assert_eq!(
+            mark_of_the_web(&wpath(&zp), &wpath(&unmarked)),
+            MarkOfTheWeb::Missing,
+            "but whoever runs it can tell"
+        );
+        let plain = t.file("plain.zip");
+        make_zip(&plain);
+        let from_plain = t.file("from_plain.txt");
+        extract(&plain, "d.txt", &from_plain).unwrap();
+        assert_eq!(
+            mark_of_the_web(&wpath(&plain), &wpath(&from_plain)),
+            MarkOfTheWeb::NotNeeded
+        );
     }
 
     #[test]

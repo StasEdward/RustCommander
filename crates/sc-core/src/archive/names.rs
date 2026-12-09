@@ -39,10 +39,41 @@ pub(crate) fn is_drive(c: &str) -> bool {
     b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
-/// Names Windows reserves for devices, with or without an extension.
+/// Names Windows reserves for devices, with or without an extension: the superscript
+/// digits ¹ ² ³ count as digits there, and the console has names of its own.
 const DEVICES: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    "COM0",
+    "COM1",
+    "COM2",
+    "COM3",
+    "COM4",
+    "COM5",
+    "COM6",
+    "COM7",
+    "COM8",
+    "COM9",
+    "COM\u{b9}",
+    "COM\u{b2}",
+    "COM\u{b3}",
+    "LPT0",
+    "LPT1",
+    "LPT2",
+    "LPT3",
+    "LPT4",
+    "LPT5",
+    "LPT6",
+    "LPT7",
+    "LPT8",
+    "LPT9",
+    "LPT\u{b9}",
+    "LPT\u{b2}",
+    "LPT\u{b3}",
+    "CONIN$",
+    "CONOUT$",
 ];
 
 /// Makes one path component a valid, harmless Windows file name.
@@ -61,7 +92,11 @@ pub fn sanitize_component(c: &str) -> String {
     if out.is_empty() {
         return "_".into();
     }
-    let stem_len = out.find('.').unwrap_or(out.len());
+    // The part before the first dot, without the spaces Windows trims there (`NUL .txt`
+    // is the device NUL too).
+    let stem_len = out[..out.find('.').unwrap_or(out.len())]
+        .trim_end_matches(' ')
+        .len();
     if DEVICES
         .iter()
         .any(|d| d.eq_ignore_ascii_case(&out[..stem_len]))
@@ -128,6 +163,26 @@ mod tests {
         assert_eq!(sanitize_component("a\u{1}b"), "a_b");
         assert_eq!(sanitize_component("ok name.txt"), "ok name.txt");
         assert_eq!(sanitize_component("Привет.txt"), "Привет.txt");
+    }
+
+    #[test]
+    fn device_names_windows_still_sees_through_spaces_superscripts_and_console_names() {
+        // Windows trims spaces before the extension: `NUL .txt` is the device NUL.
+        assert_eq!(sanitize_component("NUL .txt"), "NUL_ .txt");
+        assert_eq!(sanitize_component("con  .tar.gz"), "con_  .tar.gz");
+        // COM¹ … LPT³ and COM0/LPT0 are devices too.
+        assert_eq!(sanitize_component("COM\u{b9}"), "COM\u{b9}_");
+        assert_eq!(sanitize_component("lpt\u{b2}.log"), "lpt\u{b2}_.log");
+        assert_eq!(sanitize_component("COM\u{b3}.txt"), "COM\u{b3}_.txt");
+        assert_eq!(sanitize_component("com0"), "com0_");
+        assert_eq!(sanitize_component("LPT0.x"), "LPT0_.x");
+        // The console's own names.
+        assert_eq!(sanitize_component("CONIN$"), "CONIN$_");
+        assert_eq!(sanitize_component("conout$.txt"), "conout$_.txt");
+        // Not devices.
+        assert_eq!(sanitize_component("NULL.txt"), "NULL.txt");
+        assert_eq!(sanitize_component("COM10"), "COM10");
+        assert_eq!(sanitize_component("a NUL.txt"), "a NUL.txt");
     }
 
     #[test]

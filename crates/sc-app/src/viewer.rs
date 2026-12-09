@@ -998,9 +998,11 @@ fn on_key(v: &Viewer, hwnd: HWND, vk: VIRTUAL_KEY) -> bool {
     let top = v.top.get();
     match vk {
         VK_ESCAPE | VK_F3 => {
+            // Closed after this returns: destroying the window now would free `v` while it
+            // is borrowed here.
             // SAFETY: valid HWND.
             unsafe {
-                let _ = DestroyWindow(hwnd);
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         }
         VK_TAB => toggle_mode(v, hwnd),
