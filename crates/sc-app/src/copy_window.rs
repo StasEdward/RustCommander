@@ -632,23 +632,70 @@ pub fn on_event(hwnd: HWND, ev: JobEvent) {
     // SAFETY: see progress_ptr. `st` is not used after `finish`, which may destroy the
     // window (and free the state).
     let st = unsafe { &*ptr };
-    match ev {
-        // Never a second modal box on top of the cancel question.
-        JobEvent::Conflict(info) if st.in_prompt.get() => {
+    let step = on_event_step(st.in_prompt.get(), matches!(ev, JobEvent::Finished(_)));
+    match (step, ev) {
+        (EventStep::Hold, JobEvent::Finished(summary)) => {
+            *st.pending.borrow_mut() = Some(summary);
+        }
+        (EventStep::Hold, JobEvent::Conflict(info)) => {
             *st.pending_ask.borrow_mut() = Some(Ask::Conflict(info));
         }
-        JobEvent::Error(info) if st.in_prompt.get() => {
+        (EventStep::Hold, JobEvent::Error(info)) => {
             *st.pending_ask.borrow_mut() = Some(Ask::Error(info));
         }
-        JobEvent::Conflict(info) => ask(hwnd, st, Ask::Conflict(info)),
-        JobEvent::Error(info) => ask(hwnd, st, Ask::Error(info)),
-        JobEvent::Finished(summary) => {
-            if st.in_prompt.get() {
-                *st.pending.borrow_mut() = Some(summary);
-            } else {
-                finish(hwnd, summary);
-            }
-        }
+        (_, JobEvent::Conflict(info)) => ask(hwnd, st, Ask::Conflict(info)),
+        (_, JobEvent::Error(info)) => ask(hwnd, st, Ask::Error(info)),
+        (_, JobEvent::Finished(summary)) => finish(hwnd, summary),
+    }
+}
+
+/// What an event of the job does to its progress window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventStep {
+    /// Kept until "Cancel this operation?" is answered: never a second modal box on top.
+    Hold,
+    /// A question: shown.
+    Ask,
+    /// The end: the window closes or shows its summary.
+    Finish,
+}
+
+fn on_event_step(in_prompt: bool, finished: bool) -> EventStep {
+    match (in_prompt, finished) {
+        (true, _) => EventStep::Hold,
+        (false, false) => EventStep::Ask,
+        (false, true) => EventStep::Finish,
+    }
+}
+
+/// What follows once "Cancel this operation?" is closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterPrompt {
+    /// The window was destroyed meanwhile; its state is left to free.
+    Free,
+    /// Show the question that was held.
+    Ask,
+    /// Show the summary that came meanwhile.
+    Finish,
+    Nothing,
+}
+
+/// `dead`: the window was destroyed while the box was up; `cancelled`: the answer was Yes
+/// (which also ends the job's wait for an answer, so a held question is dropped).
+fn after_cancel_prompt(
+    dead: bool,
+    cancelled: bool,
+    held_question: bool,
+    held_summary: bool,
+) -> AfterPrompt {
+    if dead {
+        AfterPrompt::Free
+    } else if held_question && !cancelled {
+        AfterPrompt::Ask
+    } else if held_summary {
+        AfterPrompt::Finish
+    } else {
+        AfterPrompt::Nothing
     }
 }
 
@@ -991,7 +1038,13 @@ unsafe fn confirm_cancel(dlg: HWND, ptr: *const State) {
         )
     };
     st.in_prompt.set(false);
-    if st.dead.get() {
+    let step = after_cancel_prompt(
+        st.dead.get(),
+        answer == IDYES,
+        st.pending_ask.borrow().is_some(),
+        st.pending.borrow().is_some(),
+    );
+    if step == AfterPrompt::Free {
         // SAFETY: WM_NCDESTROY ran during the box and left the state to us; nothing else
         // can reach it (the window and its registry entry are gone).
         unsafe { free_state(ptr as *mut State) };
@@ -1009,14 +1062,20 @@ unsafe fn confirm_cancel(dlg: HWND, ptr: *const State) {
         // The cancel ends the job's wait for an answer: its question is dropped.
         st.pending_ask.borrow_mut().take();
     }
-    let question = st.pending_ask.borrow_mut().take();
-    if let Some(a) = question {
-        ask(dlg, st, a);
-        return;
-    }
-    let pending = st.pending.borrow_mut().take();
-    if let Some(summary) = pending {
-        finish(dlg, summary);
+    match step {
+        AfterPrompt::Ask => {
+            let question = st.pending_ask.borrow_mut().take();
+            if let Some(a) = question {
+                ask(dlg, st, a);
+            }
+        }
+        AfterPrompt::Finish => {
+            let pending = st.pending.borrow_mut().take();
+            if let Some(summary) = pending {
+                finish(dlg, summary);
+            }
+        }
+        AfterPrompt::Free | AfterPrompt::Nothing => {}
     }
 }
 
@@ -1526,6 +1585,29 @@ unsafe fn question_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: L
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_follows_the_cancel_prompt() {
+        use AfterPrompt::*;
+        // The window was destroyed while the box was up: only freeing is left.
+        assert_eq!(after_cancel_prompt(true, true, true, true), Free);
+        // Cancelled: a held question is dropped (the cancel ended the job's wait); a
+        // summary that came meanwhile is shown.
+        assert_eq!(after_cancel_prompt(false, true, true, false), Nothing);
+        assert_eq!(after_cancel_prompt(false, true, false, true), Finish);
+        // Not cancelled: the held question comes first.
+        assert_eq!(after_cancel_prompt(false, false, true, false), Ask);
+        assert_eq!(after_cancel_prompt(false, false, false, true), Finish);
+        assert_eq!(after_cancel_prompt(false, false, false, false), Nothing);
+    }
+
+    #[test]
+    fn events_wait_while_the_cancel_prompt_is_up() {
+        assert_eq!(on_event_step(true, false), EventStep::Hold);
+        assert_eq!(on_event_step(true, true), EventStep::Hold);
+        assert_eq!(on_event_step(false, false), EventStep::Ask);
+        assert_eq!(on_event_step(false, true), EventStep::Finish);
+    }
 
     fn wp(s: &str) -> WPath {
         WPath::parse(s).unwrap()
