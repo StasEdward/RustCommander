@@ -593,6 +593,19 @@ fn open_id(path: &WPath, follow: bool) -> Result<(u32, u32, u32), i32> {
     })
 }
 
+/// The ids of `path` and of every folder above it, links followed: what an item must not
+/// be to stay clear of `path`, however the item's own path is written (a junction, a
+/// subst drive, an admin share). A folder that cannot be opened is left out.
+pub(super) fn ids_up_from(path: &WPath) -> Vec<(u32, u32, u32)> {
+    let mut ids = Vec::new();
+    let mut at = Some(path.clone());
+    while let Some(p) = at {
+        ids.extend(open_id(&p, true));
+        at = p.parent().map(|(folder, _)| folder);
+    }
+    ids
+}
+
 /// Whether two paths name the same file. False when either cannot be opened.
 pub(super) fn same_file(a: &WPath, b: &WPath) -> bool {
     matches!((file_id(a), file_id(b)), (Some(x), Some(y)) if x == y)

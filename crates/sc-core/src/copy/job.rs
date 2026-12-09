@@ -553,6 +553,18 @@ fn run_job(
     events: &Sender<(u64, JobEvent)>,
     wake: &(dyn Fn() + Send + Sync),
 ) -> Summary {
+    run_job_listing(id, spec, sh, events, wake, None)
+}
+
+/// `run_job`; with `copied`, also lists there the source of every file that was copied.
+fn run_job_listing(
+    id: u64,
+    spec: &JobSpec,
+    sh: &Shared,
+    events: &Sender<(u64, JobEvent)>,
+    wake: &(dyn Fn() + Send + Sync),
+    copied: Option<&mut Vec<WPath>>,
+) -> Summary {
     #[cfg(test)]
     if spec
         .sources
@@ -644,6 +656,7 @@ fn run_job(
     let mut job = Job::new(id, spec, sh, events, wake, &plan);
     job.link_item = links;
     job.archive = archive;
+    job.list_copied = copied.is_some();
     if job.ensure_root() {
         if moving {
             job.move_whole_folders();
@@ -659,6 +672,9 @@ fn run_job(
     if moving {
         job.remove_empty_sources();
         job.links_left(&mut summary.links_not_copied);
+    }
+    if let Some(out) = copied {
+        *out = std::mem::take(&mut lock(&job.totals).copied);
     }
     job.finish(summary)
 }
@@ -798,9 +814,26 @@ fn run_archive_write(
         return summary;
     }
     let job = Job::new(id, spec, sh, events, wake, &plan);
+    // An item from disk that is the archive, or a folder holding it, under another path
+    // (a junction, a subst drive, an admin share): the archive would go into itself, and
+    // a move would then delete it as its own source. Nothing of such an item is taken.
+    let mut own = vec![false; spec.sources.len()];
+    if !within {
+        let above = moves::ids_up_from(&archive);
+        for (k, s) in spec.sources.iter().enumerate() {
+            if moves::file_id(s).is_some_and(|id| above.contains(&id)) {
+                own[k] = true;
+                summary.failed.push((s.clone(), E_SAME_FILE));
+            }
+        }
+    }
+    let refused = |top: Option<usize>| top.is_some_and(|k| own[k]);
     let mut changes: Vec<ZipChange> = Vec::new();
     let mut taken: HashSet<String> = HashSet::new();
-    for d in &plan.dirs {
+    for (i, d) in plan.dirs.iter().enumerate() {
+        if refused(job.dir_top[i]) {
+            continue;
+        }
         let Some(inner) = inner_of(&archive, &d.target) else {
             continue;
         };
@@ -812,10 +845,13 @@ fn run_archive_write(
         }
     }
     let mut done: Vec<&PlanFile> = Vec::new();
-    for f in &plan.files {
+    for (i, f) in plan.files.iter().enumerate() {
         if sh.ctl.is_cancelled() {
             summary.state = JobState::Cancelled;
             return summary;
+        }
+        if refused(job.file_top[i]) {
+            continue;
         }
         let Some(mut target) = inner_of(&archive, &f.target) else {
             summary
@@ -933,8 +969,10 @@ fn run_archive_write(
         for f in &done {
             delete_file(&f.source);
         }
-        for d in plan.dirs.iter().rev() {
-            let _ = std::fs::remove_dir(d.source.to_string_lossy());
+        for (i, d) in plan.dirs.iter().enumerate().rev() {
+            if !refused(job.dir_top[i]) {
+                let _ = std::fs::remove_dir(d.source.to_string_lossy());
+            }
         }
     }
     summary.state = JobState::Done;
@@ -943,6 +981,8 @@ fn run_archive_write(
 
 /// F6 out of a zip: extract like a copy, then remove from the archive exactly what was
 /// extracted (whole items when everything in them came out and the mask takes all).
+/// Only a file the copy lists as copied is removed: a file of a folder that was skipped
+/// is in no list of the summary, and stays.
 fn move_out_of_zip(
     id: u64,
     spec: &JobSpec,
@@ -955,21 +995,22 @@ fn move_out_of_zip(
     use crate::archive::zip_write::ZipChange;
     let mut copy = spec.clone();
     copy.kind = Kind::Copy;
-    let mut summary = run_job(id, &copy, sh, events, wake);
+    let mut extracted = Vec::new();
+    let mut summary = run_job_listing(id, &copy, sh, events, wake, Some(&mut extracted));
     if summary.state != JobState::Done {
         return summary;
     }
     let plan = plan_from_archive(index, archive, &spec.sources, &spec.target, &spec.mask);
     let up = |p: &WPath| p.to_string_lossy().to_uppercase();
-    let not_done: HashSet<String> = summary
-        .skipped
-        .iter()
-        .chain(summary.failed.iter().map(|(p, _)| p))
-        .map(up)
-        .collect();
+    let extracted: HashSet<String> = extracted.iter().map(up).collect();
     let under = |p: &WPath, top: &WPath| {
         let (p, t) = (up(p), up(top));
         p == t || p.starts_with(&format!("{t}\\"))
+    };
+    // Skipped and failed folders are listed too: theirs is everything below them.
+    let trouble = |top: &WPath| {
+        let failed = summary.failed.iter().map(|(p, _)| p);
+        summary.skipped.iter().chain(failed).any(|p| under(p, top))
     };
     let mut changes = Vec::new();
     for s in &spec.sources {
@@ -978,7 +1019,8 @@ fn move_out_of_zip(
         };
         let files: Vec<&PlanFile> = plan.files.iter().filter(|f| under(&f.source, s)).collect();
         // A link inside the archive is not extracted: it, and its folders, stay.
-        let all_out = files.iter().all(|f| !not_done.contains(&up(&f.source)))
+        let all_out = files.iter().all(|f| extracted.contains(&up(&f.source)))
+            && !trouble(s)
             && !plan.unreadable.iter().any(|(p, _)| under(p, s))
             && !plan.links_skipped.iter().any(|p| under(p, s));
         let is_dir = index.get(&wide(&inner)).is_some_and(|e| e.entry.is_dir());
@@ -990,7 +1032,7 @@ fn move_out_of_zip(
             };
             changes.push((s.clone(), change));
         } else {
-            for f in files.iter().filter(|f| !not_done.contains(&up(&f.source))) {
+            for f in files.iter().filter(|f| extracted.contains(&up(&f.source))) {
                 if let Some(i) = inner_of(archive, &f.source) {
                     changes.push((f.source.clone(), ZipChange::Delete { inner: i }));
                 }
@@ -1070,6 +1112,8 @@ struct Totals {
     files_copied: u64,
     skipped: Vec<WPath>,
     failed: Vec<(WPath, i32)>,
+    /// Sources of the copied files; filled only with `Job::list_copied`.
+    copied: Vec<WPath>,
 }
 
 struct Job<'a> {
@@ -1117,6 +1161,8 @@ struct Job<'a> {
     password: Mutex<Option<crate::archive::Password>>,
     /// Parsed zip directories of `archive`, shared by the lanes.
     zips: crate::archive::extract::ZipPool,
+    /// List the source of every copied file in `Totals::copied`.
+    list_copied: bool,
 }
 
 impl<'a> Job<'a> {
@@ -1199,6 +1245,7 @@ impl<'a> Job<'a> {
             archive: None,
             password: Mutex::new(spec.password.clone()),
             zips: crate::archive::extract::ZipPool::default(),
+            list_copied: false,
         }
     }
 
@@ -1494,7 +1541,12 @@ impl<'a> Job<'a> {
         self.sh.last_lane.store(index, Ordering::Relaxed);
         match self.copy_one(f, lane, self.method(self.file_top[i]), stream) {
             Outcome::Copied => {
-                lock(&self.totals).files_copied += 1;
+                let mut totals = lock(&self.totals);
+                totals.files_copied += 1;
+                if self.list_copied {
+                    totals.copied.push(f.source.clone());
+                }
+                drop(totals);
                 self.sh.files_done.fetch_add(1, Ordering::Relaxed);
                 self.processed(self.file_top[i]);
             }
@@ -4024,6 +4076,74 @@ mod tests {
         assert!(zip_read(&z, "a.txt").is_none());
     }
 
+    /// `real\box\a.zip` next to `real\box\other.txt`, and `alias`, a junction to `real`:
+    /// another path to the same files, like a subst drive or an admin share. Returns the
+    /// archive's path through the alias.
+    fn zip_behind_alias(t: &Tmp) -> PathBuf {
+        t.file("real\\box\\other.txt", b"other");
+        zip_with(
+            &t.path("real\\box\\a.zip"),
+            &[("doc.txt", b"the only copy")],
+        );
+        junction(&t.path("alias"), &t.path("real"));
+        t.path("alias\\box\\a.zip")
+    }
+
+    #[test]
+    fn move_into_zip_refuses_the_archive_itself_through_another_path() {
+        let t = Tmp::new("zw_move_self");
+        let through_alias = zip_behind_alias(&t);
+        let z = t.path("real\\box\\a.zip");
+        let out = run(
+            into_zip(vec![wp(&z)], &through_alias, "", Kind::Move),
+            no_questions,
+        );
+        assert_eq!(out.summary.failed, vec![(wp(&z), E_SAME_FILE)]);
+        assert_eq!(out.summary.files_copied, 0);
+        assert_eq!(zip_names(&z), ["doc.txt"], "the archive is as it was");
+    }
+
+    #[test]
+    fn copy_into_zip_refuses_the_archive_itself_through_another_path() {
+        let t = Tmp::new("zw_copy_self");
+        let through_alias = zip_behind_alias(&t);
+        let z = t.path("real\\box\\a.zip");
+        let out = run(
+            into_zip(vec![wp(&z)], &through_alias, "", Kind::Copy),
+            no_questions,
+        );
+        assert_eq!(out.summary.failed, vec![(wp(&z), E_SAME_FILE)]);
+        assert_eq!(zip_names(&z), ["doc.txt"], "the archive is as it was");
+    }
+
+    #[test]
+    fn move_into_zip_refuses_a_folder_holding_the_archive_through_another_path() {
+        let t = Tmp::new("zw_move_self_dir");
+        let through_alias = zip_behind_alias(&t);
+        t.file("real\\free.txt", b"free");
+        let out = run(
+            into_zip(
+                vec![t.w("real\\box"), t.w("real\\free.txt")],
+                &through_alias,
+                "",
+                Kind::Move,
+            ),
+            no_questions,
+        );
+        assert_eq!(out.summary.failed, vec![(t.w("real\\box"), E_SAME_FILE)]);
+        let z = t.path("real\\box\\a.zip");
+        assert_eq!(
+            zip_names(&z),
+            ["doc.txt", "free.txt"],
+            "nothing of the folder holding the archive went in; the other item did"
+        );
+        assert_eq!(
+            std::fs::read(t.path("real\\box\\other.txt")).unwrap(),
+            b"other"
+        );
+        assert!(!t.path("real\\free.txt").exists(), "moved in");
+    }
+
     #[test]
     fn conflict_in_zip_asks() {
         let t = Tmp::new("zw_conflict");
@@ -4087,6 +4207,86 @@ mod tests {
             "skipped: stays in the zip"
         );
         assert_eq!(std::fs::read(t.path("dst\\b.txt")).unwrap(), b"mine");
+    }
+
+    fn zip_names(p: &Path) -> Vec<String> {
+        let za = zip::ZipArchive::new(std::fs::File::open(p).unwrap()).unwrap();
+        let mut names: Vec<String> = za.file_names().map(|n| n.unwrap().to_string()).collect();
+        names.sort();
+        names
+    }
+
+    /// F6 of folder `A` out of a zip whose `A\sub` cannot be created in the target (a file
+    /// has that name) and is skipped.
+    fn move_out_with_skipped_folder(t: &Tmp, entries: &[(&str, &[u8])], mask: &str) -> Outcome {
+        let z = t.path("a.zip");
+        zip_with(&z, entries);
+        t.file("dst\\A\\sub", b"a file named sub");
+        let mut spec = archive_spec(&z, &["A"], t.w("dst"), OverwriteMode::Ask);
+        spec.kind = Kind::Move;
+        spec.mask = MaskSet::parse(mask);
+        let out = run(spec, |h, ev| {
+            if let JobEvent::Error(_) = ev {
+                h.answer_error(ErrorAnswer::Skip);
+            }
+        });
+        assert_eq!(out.errors.len(), 1, "one question, for A\\sub: {out:?}");
+        assert_eq!(
+            std::fs::read(t.path("dst\\A\\sub")).unwrap(),
+            b"a file named sub"
+        );
+        out
+    }
+
+    #[test]
+    fn move_out_of_zip_keeps_files_of_a_skipped_folder() {
+        let t = Tmp::new("zw_move_out_skipdir");
+        let entries: [(&str, &[u8]); 3] = [
+            ("A/top.txt", b"top"),
+            ("A/sub/keep.txt", b"precious"),
+            ("A/sub/deep/more.txt", b"more"),
+        ];
+        move_out_with_skipped_folder(&t, &entries, "*.*");
+        assert_eq!(std::fs::read(t.path("dst\\A\\top.txt")).unwrap(), b"top");
+        assert_eq!(
+            zip_names(&t.path("a.zip")),
+            ["A/sub/deep/more.txt", "A/sub/keep.txt"],
+            "extracted files leave the zip; the skipped folder's files stay"
+        );
+        assert_eq!(
+            zip_read(&t.path("a.zip"), "A/sub/keep.txt").unwrap(),
+            b"precious"
+        );
+    }
+
+    #[test]
+    fn move_out_of_zip_by_mask_keeps_files_of_a_skipped_folder() {
+        let t = Tmp::new("zw_move_out_skipdir_mask");
+        let entries: [(&str, &[u8]); 3] = [
+            ("A/top.txt", b"top"),
+            ("A/other.bin", b"bin"),
+            ("A/sub/keep.txt", b"precious"),
+        ];
+        move_out_with_skipped_folder(&t, &entries, "*.txt");
+        assert_eq!(std::fs::read(t.path("dst\\A\\top.txt")).unwrap(), b"top");
+        assert_eq!(
+            zip_names(&t.path("a.zip")),
+            ["A/other.bin", "A/sub/keep.txt"],
+            "only the extracted file leaves the zip"
+        );
+    }
+
+    #[test]
+    fn move_out_of_zip_keeps_an_empty_folder_that_was_skipped() {
+        let t = Tmp::new("zw_move_out_skipdir_empty");
+        let entries: [(&str, &[u8]); 3] = [("A/", b""), ("A/top.txt", b"top"), ("A/sub/", b"")];
+        move_out_with_skipped_folder(&t, &entries, "*.*");
+        assert_eq!(std::fs::read(t.path("dst\\A\\top.txt")).unwrap(), b"top");
+        assert_eq!(
+            zip_names(&t.path("a.zip")),
+            ["A/", "A/sub/"],
+            "the folder that was not created stays, and so does its parent"
+        );
     }
 
     #[test]
