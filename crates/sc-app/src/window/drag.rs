@@ -98,24 +98,53 @@ impl ListDropTarget {
     }
 }
 
+/// Called from the shell's `IDropTarget`, a COM callback: a panic must not unwind into
+/// Windows (see `crash`), so each runs under the panic guard.
 impl DropHandler for ListDropTarget {
     fn enter(&self, files: DragFiles, keys: u32, pt: POINT, allowed: DROPEFFECT) -> DROPEFFECT {
+        crate::crash::guard(DROPEFFECT_NONE, || self.on_enter(files, keys, pt, allowed))
+    }
+
+    fn over(&self, keys: u32, pt: POINT, allowed: DROPEFFECT) -> DROPEFFECT {
+        crate::crash::guard(DROPEFFECT_NONE, || self.on_over(keys, pt, allowed))
+    }
+
+    fn leave(&self) {
+        crate::crash::guard((), || self.on_leave())
+    }
+
+    fn dropped(
+        &self,
+        paths: Option<Vec<Vec<u16>>>,
+        hold: Option<AsyncDrop>,
+        keys: u32,
+        pt: POINT,
+        allowed: DROPEFFECT,
+    ) -> DROPEFFECT {
+        crate::crash::guard(DROPEFFECT_NONE, || {
+            self.on_dropped(paths, hold, keys, pt, allowed)
+        })
+    }
+}
+
+impl ListDropTarget {
+    fn on_enter(&self, files: DragFiles, keys: u32, pt: POINT, allowed: DROPEFFECT) -> DROPEFFECT {
         *self.files.borrow_mut() = files;
         self.right.set(dnd::right_button(keys));
         self.last_scroll.set(None);
         self.effect_at(keys, pt, allowed)
     }
 
-    fn over(&self, keys: u32, pt: POINT, allowed: DROPEFFECT) -> DROPEFFECT {
+    fn on_over(&self, keys: u32, pt: POINT, allowed: DROPEFFECT) -> DROPEFFECT {
         self.app().drag_autoscroll(self.idx, pt, &self.last_scroll);
         self.effect_at(keys, pt, allowed)
     }
 
-    fn leave(&self) {
+    fn on_leave(&self) {
         self.app().set_drop_hover(None);
     }
 
-    fn dropped(
+    fn on_dropped(
         &self,
         paths: Option<Vec<Vec<u16>>>,
         hold: Option<AsyncDrop>,
@@ -419,7 +448,6 @@ impl MainWindow {
                 None => return,
             }
         }
-        let target = folder_text(&drop.target.to_string());
         let mut items = match drop.items {
             Dropped::Panel(d) => CopyItems::listed(d.panel, d.base, d.names, d.archive),
             Dropped::Files(sources) => {
@@ -443,7 +471,7 @@ impl MainWindow {
             }
         };
         items.hold = drop.hold;
-        self.copy_or_move_items(items, is_move, &target);
+        self.copy_or_move_items(items, is_move, Some(&drop.target));
     }
 
     /// The menu of a right-button drop: Some(false) copy, Some(true) move, None cancel.

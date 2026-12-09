@@ -87,7 +87,8 @@ const COLUMNS: [Column; 4] = [
     ("Modified", 128, false),
 ];
 
-/// Results above this count are re-sorted at most once a second while streaming.
+/// Results above this count are put in order at most once a second while streaming (new
+/// ones are sorted on their own and merged in, see `settle`).
 const RESORT_EVERY_BATCH_BELOW: usize = 50_000;
 /// Hard cap so a "*" search over a full disk cannot eat all memory.
 const MAX_HITS: u64 = 2_000_000;
@@ -124,6 +125,9 @@ struct State {
     root: RefCell<Option<WPath>>,
     title: RefCell<String>,
     hits: RefCell<Vec<Hit>>,
+    /// How many of `hits` (from the start) are in `sort` order; newer ones follow unsorted
+    /// until they are merged in (`order_new_hits`).
+    sorted: Cell<usize>,
     sort: Cell<Option<(usize, bool)>>,
     last_sort: Cell<Instant>,
     icons: RefCell<Option<Icons>>,
@@ -179,6 +183,7 @@ pub fn open(main: HWND, root: &WPath, theme: &Theme, dark: &DarkMode) {
         root: RefCell::new(None),
         title: RefCell::new(String::new()),
         hits: RefCell::new(Vec::new()),
+        sorted: Cell::new(0),
         sort: Cell::new(None),
         last_sort: Cell::new(Instant::now()),
         icons: RefCell::new(None),
@@ -715,6 +720,7 @@ fn start(dlg: HWND, st: &State) {
     *st.root.borrow_mut() = query.roots.first().cloned();
     *st.title.borrow_mut() = title;
     st.hits.borrow_mut().clear();
+    st.sorted.set(0);
     let list = st.list.get();
     listview::set_count(list, 0, false);
     let id = st.id.get() + 1;
@@ -772,15 +778,63 @@ fn compare(a: &Hit, b: &Hit, col: usize) -> Ordering {
     }
 }
 
+/// Brings `items` into order when its first `sorted` items already are: only the newer
+/// tail is sorted, then merged in. The result is what a stable sort of all of `items` gives,
+/// at the cost of sorting the tail and one pass of moves (not a sort of everything).
+fn settle<T>(items: &mut Vec<T>, sorted: usize, cmp: &dyn Fn(&T, &T) -> Ordering) {
+    let mut tail = items.split_off(sorted.min(items.len()));
+    if tail.is_empty() {
+        return;
+    }
+    tail.sort_by(|a, b| cmp(a, b));
+    if items.is_empty() {
+        *items = tail;
+        return;
+    }
+    // Where each new item goes: after the items in order that are not greater (stable).
+    // The tail is in order, so each search starts where the last one ended.
+    let mut cuts = Vec::with_capacity(tail.len());
+    let mut at = 0;
+    for t in &tail {
+        at += items[at..].partition_point(|h| cmp(h, t) != Ordering::Greater);
+        cuts.push(at);
+    }
+    let mut head = std::mem::take(items).into_iter();
+    let mut out = Vec::with_capacity(head.len() + tail.len());
+    let mut taken = 0;
+    for (t, cut) in tail.into_iter().zip(cuts) {
+        out.extend(head.by_ref().take(cut - taken));
+        taken = cut;
+        out.push(t);
+    }
+    out.extend(head);
+    *items = out;
+}
+
+/// While streaming, results are put in order after every batch while there are few, and
+/// at most once a second when there are many (each merge moves all of them).
+fn order_due(len: usize, done: bool, since_last: Duration) -> bool {
+    done || len < RESORT_EVERY_BATCH_BELOW || since_last >= Duration::from_secs(1)
+}
+
+/// Sorts all results (the sort order changed).
 fn sort_hits(st: &State) {
+    st.sorted.set(0);
+    order_new_hits(st);
+}
+
+/// Merges the results that arrived since the last time into the sorted ones.
+fn order_new_hits(st: &State) {
     let Some((col, desc)) = st.sort.get() else {
         return;
     };
     let mut hits = st.hits.borrow_mut();
-    hits.sort_by(|a, b| {
+    let cmp = |a: &Hit, b: &Hit| {
         let o = compare(a, b, col);
         if desc { o.reverse() } else { o }
-    });
+    };
+    settle(&mut hits, st.sorted.get(), &cmp);
+    st.sorted.set(hits.len());
     st.last_sort.set(Instant::now());
 }
 
@@ -815,11 +869,9 @@ fn on_events(dlg: HWND, st: &State) {
     let list = st.list.get();
     if appended || done.is_some() {
         let len = st.hits.borrow().len();
-        let resort = done.is_some()
-            || len < RESORT_EVERY_BATCH_BELOW
-            || st.last_sort.get().elapsed() >= Duration::from_secs(1);
+        let resort = order_due(len, done.is_some(), st.last_sort.get().elapsed());
         if resort {
-            sort_hits(st);
+            order_new_hits(st);
         }
         listview::set_count(list, len, true);
         if resort && st.sort.get().is_some() {
@@ -1079,6 +1131,15 @@ fn result(dlg: HWND, value: isize) -> isize {
 }
 
 unsafe extern "system" fn dlg_proc(dlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
+    // SAFETY: the arguments go on as Windows gave them. The guard keeps a panic from
+    // unwinding into Windows, which would end the process (see `crash`).
+    crate::crash::guard(0, || unsafe {
+        dlg_proc_unguarded(dlg, msg, wparam, lparam)
+    })
+}
+
+/// The body of `dlg_proc`, run under its panic guard.
+unsafe fn dlg_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
     if msg == WM_INITDIALOG {
         // SAFETY: lparam is the Box<State> pointer from `open`; ownership moves to the
         // dialog and is released in WM_NCDESTROY.
@@ -1228,6 +1289,59 @@ mod tests {
 
     fn rel(root: &str, h: &Hit) -> Option<String> {
         relative_name(&WPath::parse(root).unwrap(), h).map(|v| String::from_utf16_lossy(&v))
+    }
+
+    /// (key, arrival number): the key is compared, the number shows stability.
+    fn settled(items: &[(u32, u32)], sorted: usize, desc: bool) -> Vec<(u32, u32)> {
+        let mut v = items.to_vec();
+        let cmp = |a: &(u32, u32), b: &(u32, u32)| {
+            let o = a.0.cmp(&b.0);
+            if desc { o.reverse() } else { o }
+        };
+        settle(&mut v, sorted, &cmp);
+        v
+    }
+
+    #[test]
+    fn settling_merges_the_new_tail_like_a_stable_sort() {
+        let mut seed = 1u32;
+        let items: Vec<(u32, u32)> = (0..500)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                ((seed >> 16) % 40, i)
+            })
+            .collect();
+        for desc in [false, true] {
+            for sorted in [0, 1, 37, 250, 499, 500] {
+                // The head is in order already, as after an earlier merge.
+                let mut v = items.clone();
+                v[..sorted].sort_by(|a, b| {
+                    let o = a.0.cmp(&b.0);
+                    if desc { o.reverse() } else { o }
+                });
+                let mut want = v.clone();
+                want.sort_by(|a, b| {
+                    let o = a.0.cmp(&b.0);
+                    if desc { o.reverse() } else { o }
+                });
+                assert_eq!(
+                    settled(&v, sorted, desc),
+                    want,
+                    "sorted {sorted}, desc {desc}"
+                );
+            }
+        }
+        assert!(settled(&[], 0, false).is_empty());
+    }
+
+    #[test]
+    fn many_results_are_ordered_at_most_once_a_second() {
+        let soon = Duration::from_millis(200);
+        let later = Duration::from_secs(1);
+        assert!(order_due(10, false, soon), "few: after every batch");
+        assert!(!order_due(RESORT_EVERY_BATCH_BELOW, false, soon));
+        assert!(order_due(RESORT_EVERY_BATCH_BELOW, false, later));
+        assert!(order_due(1_000_000, true, soon), "always at the end");
     }
 
     #[test]

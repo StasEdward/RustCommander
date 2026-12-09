@@ -124,23 +124,39 @@ fn wpath_of(p: &Path) -> Option<WPath> {
     WPath::parse(&p.to_string_lossy())
 }
 
-/// Runs `f` with a `rars` cancellation token that follows our cancel flag.
-fn with_cancel<T>(cancel: &AtomicBool, f: impl FnOnce(&rars::ReadCancellation) -> T) -> T {
+/// Runs `f` with a `rars` cancellation token that is cancelled once `stop` says so (the
+/// job's own cancel, read on the calling thread). `f` runs on a worker thread while this
+/// one watches; the worker's channel closes however it ends, so a panic in `f` is noticed
+/// at once and goes on here (for `guarded` to catch) instead of leaving a watcher waiting.
+fn with_cancel<T: Send>(
+    stop: &dyn Fn() -> bool,
+    f: impl FnOnce(&rars::ReadCancellation) -> T + Send,
+) -> T {
+    use std::sync::mpsc::RecvTimeoutError;
     let token = rars::ReadCancellation::new();
-    let done = AtomicBool::new(false);
     std::thread::scope(|s| {
-        s.spawn(|| {
-            while !done.load(Ordering::Relaxed) {
-                if cancel.load(Ordering::Relaxed) {
-                    token.cancel();
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let token = &token;
+        let worker = s.spawn(move || {
+            let _ = tx.send(f(token));
         });
-        let result = f(&token);
-        done.store(true, Ordering::Relaxed);
-        result
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(result) => return result,
+                Err(RecvTimeoutError::Timeout) => {
+                    if stop() {
+                        token.cancel();
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    let payload: Box<dyn std::any::Any + Send> = match worker.join() {
+                        Err(p) => p,
+                        Ok(()) => Box::new("the archive reader ended without a result"),
+                    };
+                    std::panic::resume_unwind(payload);
+                }
+            }
+        }
     })
 }
 
@@ -165,13 +181,14 @@ pub(crate) fn first_volume(entered: &Path) -> PathBuf {
 }
 
 /// Opens the archive or volume set `entered` belongs to. Volumes are read in order until
-/// the set ends or a volume is missing (later volumes are not looked for).
+/// the set ends or a volume is missing (later volumes are not looked for). Reading stops
+/// (`E_ABORTED`) once `stop` says so.
 pub(crate) fn open_set(
     entered: &WPath,
     password: Option<&Password>,
-    cancel: &AtomicBool,
+    stop: &dyn Fn() -> bool,
 ) -> Result<RarSet, i32> {
-    with_cancel(cancel, |token| {
+    with_cancel(stop, |token| {
         // The password only for encrypted names: rars also checks it against encrypted
         // files while parsing, and a wrong one must not hide a listing it is not needed for
         // (it is checked again when a file is extracted).
@@ -241,7 +258,8 @@ pub(crate) fn read_rar(
     password: Option<&Password>,
     cancel: &AtomicBool,
 ) -> Result<(Vec<RawEntry>, RarInfo, RarSet), i32> {
-    let (set, members, incomplete) = open_listed(path, password, cancel)?;
+    let stop = || cancel.load(Ordering::Relaxed);
+    let (set, members, incomplete) = open_listed(path, password, &stop)?;
     let mut raw: Vec<RawEntry> = members
         .iter()
         .enumerate()
@@ -291,7 +309,7 @@ pub(crate) fn read_rar(
 pub(crate) fn open_listed(
     path: &WPath,
     password: Option<&Password>,
-    cancel: &AtomicBool,
+    stop: &dyn Fn() -> bool,
 ) -> Result<
     (
         RarSet,
@@ -300,7 +318,7 @@ pub(crate) fn open_listed(
     ),
     i32,
 > {
-    let mut set = open_set(path, password, cancel)?;
+    let mut set = open_set(path, password, stop)?;
     // Members split into a missing volume (or starting in one) cannot be read: list them
     // apart and let the rest be read normally.
     let incomplete = if set.missing.is_some() {
@@ -322,7 +340,7 @@ pub(crate) fn open_listed(
     } else {
         set.archives[0].members().collect()
     };
-    if cancel.load(Ordering::Relaxed) {
+    if stop() {
         return Err(E_ABORTED);
     }
     set.names = members.iter().map(|m| m.meta.name.clone()).collect();
@@ -432,6 +450,48 @@ mod tests {
 
     fn fx(name: &str) -> WPath {
         WPath::parse(&rar_fixture(name).to_string_lossy()).unwrap()
+    }
+
+    /// Runs `f` on a thread of its own and gives its result, or None if it is still
+    /// running after 10 s (a hang).
+    fn within_10s<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10)).ok()
+    }
+
+    #[test]
+    fn with_cancel_returns_when_the_reader_panics() {
+        let got = within_10s(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_cancel(&|| false, |_| -> u32 { panic!("a decoder bug") })
+            }))
+            .is_err()
+        });
+        assert_eq!(got, Some(true), "the panic comes through, nothing hangs");
+    }
+
+    #[test]
+    fn with_cancel_cancels_the_reader_when_told_to_stop() {
+        let got = within_10s(|| {
+            let asked = std::sync::atomic::AtomicUsize::new(0);
+            // The job's stop, read on the calling thread: true from its second look on.
+            let stop = || asked.fetch_add(1, Ordering::Relaxed) >= 1;
+            with_cancel(&stop, |token| {
+                while !token.is_cancelled() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                "cancelled"
+            })
+        });
+        assert_eq!(got, Some("cancelled"));
+    }
+
+    #[test]
+    fn with_cancel_gives_the_result() {
+        assert_eq!(with_cancel(&|| false, |_| 7), 7);
     }
 
     fn list(name: &str, pw: Option<&str>) -> Result<(Vec<RawEntry>, RarInfo), i32> {

@@ -57,7 +57,8 @@ pub fn scan(sources: &[WPath], target: &Target, mask: &MaskSet, cancel: &AtomicB
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let md = match std::fs::symlink_metadata(source.to_string_lossy()) {
+        // `\\?\` like the rest of the engine: the plain form would lose a trailing dot.
+        let md = match std::fs::symlink_metadata(source.to_extended_os()) {
             Ok(md) => md,
             Err(e) => {
                 plan.unreadable.push((source.clone(), hresult(&e)));
@@ -335,6 +336,28 @@ mod tests {
                     .to_string()
             })
             .collect()
+    }
+
+    #[test]
+    fn a_selected_file_whose_name_ends_with_a_dot_is_itself() {
+        let t = Tmp::new("dot");
+        t.file("src/x", 3);
+        // `x.` next to `x`, created through `\\?\` (WSL, git, a stick from elsewhere).
+        let dotted = t.w("src").join(&"x.".encode_utf16().collect::<Vec<u16>>());
+        let ext = dotted.to_extended();
+        let os = <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(
+            &ext[..ext.len() - 1],
+        );
+        std::fs::write(&os, vec![b'y'; 7]).unwrap();
+        t.dir("dst");
+        let plan = run(
+            std::slice::from_ref(&dotted),
+            &Target::Into(t.w("dst")),
+            &all(),
+        );
+        assert_eq!(plan.files.len(), 1, "{plan:?}");
+        assert_eq!(plan.files[0].size, 7, "the size of x., not of x");
+        let _ = std::fs::remove_file(&os);
     }
 
     #[test]

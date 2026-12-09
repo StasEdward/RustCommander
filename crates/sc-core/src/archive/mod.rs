@@ -13,7 +13,7 @@ mod tar_reader;
 mod zip_reader;
 pub mod zip_write;
 
-pub use cache::{forget_password, index_for};
+pub use cache::{cached_index, forget_password, index_for};
 pub use index::{ArchiveIndex, IndexEntry, LinkKind, Locator, build_index};
 
 use crate::path::WPath;
@@ -49,6 +49,9 @@ pub const E_DUPLICATE_NAMES: i32 = 0xA000_001C_u32 as i32;
 /// A volume of a multi-volume archive is not there (callers add its name when they know it).
 pub const E_VOLUME_MISSING: i32 = 0xA000_001A_u32 as i32;
 pub const E_MEMORY_LIMIT: i32 = 0xA000_001B_u32 as i32;
+/// The archive's list of contents is larger than we read (too many entries, too many
+/// bytes of names or headers): a hostile archive would exhaust memory.
+pub const E_TOO_LARGE: i32 = 0xA000_001D_u32 as i32;
 
 /// A password typed for an archive: the UTF-8 bytes, wiped from memory when the last copy
 /// goes away, never shown by `Debug`.
@@ -104,6 +107,7 @@ pub fn error_text(hr: i32) -> Option<&'static str> {
         E_WRONG_PASSWORD_OR_DAMAGED => "Wrong password or the archive is damaged",
         E_VOLUME_MISSING => "A volume of the archive is missing",
         E_MEMORY_LIMIT => "Needs more memory than allowed (dictionary over 4 GB)",
+        E_TOO_LARGE => "The archive lists more entries than can be read",
         extract::E_LINK_NOT_COPIED => "Symbolic link inside the archive, not copied",
         _ => return None,
     })
@@ -668,6 +672,7 @@ pub(crate) mod tests {
             E_WRONG_PASSWORD_OR_DAMAGED,
             E_VOLUME_MISSING,
             E_MEMORY_LIMIT,
+            E_TOO_LARGE,
         ] {
             assert!(error_text(hr).is_some_and(|t| !t.is_empty()));
         }

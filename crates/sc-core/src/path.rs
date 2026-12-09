@@ -195,6 +195,15 @@ impl WPath {
         out
     }
 
+    /// The `\\?\` form as an `OsString`, for `std::fs`: unlike `to_string_lossy`, it keeps
+    /// unpaired surrogates, a trailing dot or space, and paths beyond `MAX_PATH`.
+    #[cfg(windows)]
+    pub fn to_extended_os(&self) -> std::ffi::OsString {
+        use std::os::windows::ffi::OsStringExt;
+        let ext = self.to_extended();
+        std::ffi::OsString::from_wide(&ext[..ext.len() - 1])
+    }
+
     /// `\\?\<path>\*`, NUL-terminated: the pattern for listing this directory.
     pub fn to_search_pattern(&self) -> Vec<u16> {
         let mut out = self.to_extended();

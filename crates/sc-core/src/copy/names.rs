@@ -22,6 +22,39 @@ pub fn is_inside(path: &WPath, folder: &WPath) -> bool {
     p.len() == f.len() || f.last() == Some(&BACKSLASH) || p[f.len()] == BACKSLASH
 }
 
+/// Expands `%NAME%` in a typed target with `lookup` (the environment), as Explorer and
+/// cmd do; an unknown name or a lone `%` stays as typed.
+pub fn expand_vars(text: &str, lookup: &dyn Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%') {
+            Some(end) if end > 0 => match lookup(&after[..end]) {
+                Some(value) => {
+                    out.push_str(&value);
+                    rest = &after[end + 1..];
+                }
+                None => {
+                    out.push('%');
+                    rest = after;
+                }
+            },
+            Some(_) => {
+                out.push_str("%%");
+                rest = &after[1..];
+            }
+            None => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Decides what the user's target text means. `is_dir` tells whether a path is an existing folder.
 pub fn resolve_target(
     input: &str,
@@ -49,6 +82,13 @@ pub fn resolve_target(
         return Err("nothing to copy".to_string());
     };
 
+    // The engine creates these names through `\\?\`, which would keep `x.`, `x ` or `con`
+    // as typed: refuse them here.
+    if let Target::Into(p) | Target::As(p) = &target
+        && let Err((name, problem)) = crate::filename::check_path(p)
+    {
+        return Err(format!("\"{name}\": {problem}"));
+    }
     match &target {
         Target::Into(folder) => {
             if eq_ignore_case(folder.as_wide(), base.as_wide()) {
@@ -184,6 +224,43 @@ mod tests {
     }
     fn no_dirs(_: &WPath) -> bool {
         false
+    }
+
+    #[test]
+    fn target_names_windows_cannot_handle_are_refused() {
+        let src = [p("C:\\a\\f.txt")];
+        for t in [
+            "D:\\backup \\",
+            "D:\\dest.",
+            "D:\\x\\con",
+            "D:\\x\\nul.txt\\",
+            "con",
+            "f.",
+        ] {
+            let r = resolve_target(t, &p("C:\\a"), &src, &no_dirs);
+            assert!(r.is_err(), "{t}: {r:?}");
+        }
+        let r = resolve_target("D:\\x\\con\\", &p("C:\\a"), &src, &no_dirs);
+        assert!(r.unwrap_err().contains("\"con\""), "names the component");
+    }
+
+    #[test]
+    fn environment_variables_in_the_target_are_expanded() {
+        let env = |v: &str| match v.to_uppercase().as_str() {
+            "TEMP" => Some(r"C:\Users\me\AppData\Local\Temp".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            expand_vars(r"%TEMP%\x", &env),
+            r"C:\Users\me\AppData\Local\Temp\x"
+        );
+        assert_eq!(
+            expand_vars(r"%temp%\x", &env),
+            r"C:\Users\me\AppData\Local\Temp\x"
+        );
+        assert_eq!(expand_vars(r"D:\100%\x", &env), r"D:\100%\x", "a lone %");
+        assert_eq!(expand_vars(r"D:\%NOPE%\x", &env), r"D:\%NOPE%\x", "unknown");
+        assert_eq!(expand_vars(r"D:\a%%b", &env), r"D:\a%%b");
     }
 
     #[test]

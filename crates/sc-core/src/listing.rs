@@ -180,7 +180,8 @@ fn enumerate_by_handle(path: &WPath, f: &mut dyn FnMut(Entry) -> bool) -> Option
     };
     use windows::core::PCWSTR;
 
-    let wide = path.to_wide_nul();
+    // `\\?\` like the copy engine: a plain path would lose a trailing dot or space.
+    let wide = path.to_extended();
     // SAFETY: wide is NUL-terminated and outlives the call; the handle is closed below.
     let handle = unsafe {
         CreateFileW(
@@ -377,6 +378,44 @@ mod tests {
 
     fn wpath(p: &std::path::Path) -> WPath {
         WPath::parse(&p.to_string_lossy()).unwrap()
+    }
+
+    /// Creates `name` under `dir` through `\\?\`, which keeps a trailing dot.
+    fn create_dir_literally(dir: &std::path::Path, name: &str) -> WPath {
+        let p = wpath(dir).join(&name.encode_utf16().collect::<Vec<u16>>());
+        let ext = p.to_extended();
+        let os = <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(
+            &ext[..ext.len() - 1],
+        );
+        std::fs::create_dir(&os).unwrap();
+        std::fs::write(std::path::Path::new(&os).join("inside_dot.txt"), b"x").unwrap();
+        p
+    }
+
+    #[test]
+    fn a_folder_whose_name_ends_with_a_dot_lists_its_own_content() {
+        let dir = temp_tree("dot", 0);
+        std::fs::create_dir(dir.join("foo")).unwrap();
+        std::fs::write(dir.join("foo").join("inside_plain.txt"), b"y").unwrap();
+        let dotted = create_dir_literally(&dir, "foo.");
+        type Lister = fn(&WPath, &mut dyn FnMut(Entry) -> bool) -> Result<(), i32>;
+        let names = |lister: Lister| {
+            let mut v = Vec::new();
+            lister(&dotted, &mut |e| {
+                v.push(String::from_utf16_lossy(&e.name));
+                true
+            })
+            .unwrap();
+            v
+        };
+        assert_eq!(names(enumerate), ["inside_dot.txt"]);
+        assert_eq!(names(enumerate_find), ["inside_dot.txt"]);
+        let ext = dotted.to_extended();
+        let os = <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(
+            &ext[..ext.len() - 1],
+        );
+        let _ = std::fs::remove_dir_all(&os);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The handle-based listing must report exactly what FindFirstFileExW reports.

@@ -1097,6 +1097,15 @@ unsafe extern "system" fn progress_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> isize {
+    // SAFETY: the arguments go on as Windows gave them. The guard keeps a panic from
+    // unwinding into Windows, which would end the process (see `crash`).
+    crate::crash::guard(0, || unsafe {
+        progress_proc_unguarded(dlg, msg, wparam, lparam)
+    })
+}
+
+/// The body of `progress_proc`, run under its panic guard.
+unsafe fn progress_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
     if msg == WM_INITDIALOG {
         // SAFETY: lparam is the Box<State> pointer from `open`; ownership moves to the
         // dialog and is released in WM_NCDESTROY.
@@ -1403,6 +1412,15 @@ unsafe extern "system" fn question_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> isize {
+    // SAFETY: the arguments go on as Windows gave them. The guard keeps a panic from
+    // unwinding into Windows, which would end the process (see `crash`).
+    crate::crash::guard(0, || unsafe {
+        question_proc_unguarded(dlg, msg, wparam, lparam)
+    })
+}
+
+/// The body of `question_proc`, run under its panic guard.
+unsafe fn question_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
     if msg == WM_INITDIALOG {
         // SAFETY: lparam is the Box<QState> pointer from `ask`; ownership moves to the
         // dialog and is released in WM_NCDESTROY.

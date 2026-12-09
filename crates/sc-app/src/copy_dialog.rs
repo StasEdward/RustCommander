@@ -6,7 +6,7 @@ use crate::darkmode::DarkMode;
 use crate::dialog::{
     BUTTON, COMBO, DialogColors, EDIT, STATIC, TemplateItem, item_hwnd, set_item_text, template,
 };
-use sc_core::copy::OverwriteMode;
+use sc_core::copy::{OverwriteMode, Target};
 use sc_core::path::WPath;
 use sc_core::sort::starts_with_ignore_case;
 use std::cell::Cell;
@@ -83,6 +83,42 @@ pub fn prompt_text(verb: &str, single: Option<&str>, files: usize, folders: usiz
     } else {
         format!("{verb} {} to:", parts.join(", "))
     }
+}
+
+/// A folder as F5/F6 shows it: with a trailing `\`, which means "into this folder".
+pub fn folder_text(path: &str) -> String {
+    if path.ends_with('\\') {
+        path.to_string()
+    } else {
+        format!("{path}\\")
+    }
+}
+
+/// The target as the user meant it, where text could not carry it. The dialog edits text,
+/// and a path holding unpaired UTF-16 surrogates (legal in NTFS names) comes back with
+/// U+FFFD in their place: copying there would create a new folder next to the one shown.
+/// An untouched default target (`typed` is `default` as the dialog showed it) is the
+/// folder itself; any other target that holds U+FFFD is refused.
+pub fn exact_target(
+    target: Target,
+    typed: &str,
+    default: Option<&WPath>,
+) -> Result<Target, String> {
+    if let (Some(shown), Target::Into(_)) = (default, &target)
+        && typed.trim() == folder_text(&shown.to_string())
+    {
+        return Ok(Target::Into(shown.clone()));
+    }
+    let path = match &target {
+        Target::Into(p) | Target::As(p) => p,
+        Target::Mirror { to, .. } => to,
+    };
+    if path.as_wide().contains(&0xFFFD) {
+        return Err("the target path holds characters that cannot be typed \
+                    (unpaired UTF-16 surrogates); pick the folder in the other panel"
+            .to_string());
+    }
+    Ok(target)
 }
 
 /// Makes a relative target that contains a separator absolute against `base` (the source
@@ -216,6 +252,15 @@ fn build_template(title: &str) -> Vec<u32> {
 /// F2 anywhere in the dialog (whatever control has focus) means Queue. A message filter
 /// hook sees every message of the dialog's modal loop before the focused control does.
 unsafe extern "system" fn f2_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: the arguments go on as Windows gave them. The guard keeps a panic from
+    // unwinding into Windows, which would end the process (see `crash`).
+    crate::crash::guard(LRESULT(0), || unsafe {
+        f2_hook_unguarded(code, wparam, lparam)
+    })
+}
+
+/// The body of `f2_hook`, run under its panic guard.
+unsafe fn f2_hook_unguarded(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // SAFETY: for WH_MSGFILTER, lparam points to the MSG being dispatched (valid for the
     // call); the dialog HWND was stored by dlg_proc on this thread.
     unsafe {
@@ -281,6 +326,15 @@ fn add_string(combo: HWND, s: &str) {
 }
 
 unsafe extern "system" fn dlg_proc(dlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
+    // SAFETY: the arguments go on as Windows gave them. The guard keeps a panic from
+    // unwinding into Windows, which would end the process (see `crash`).
+    crate::crash::guard(0, || unsafe {
+        dlg_proc_unguarded(dlg, msg, wparam, lparam)
+    })
+}
+
+/// The body of `dlg_proc`, run under its panic guard.
+unsafe fn dlg_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
     // SAFETY: GWLP_USERDATA holds the State pointer set in WM_INITDIALOG; it lives on the
     // stack of `show` for the whole modal loop. Single-threaded access.
     unsafe {
@@ -387,6 +441,43 @@ mod tests {
 
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
+    }
+
+    /// `C:\x\ab` with an unpaired surrogate between `a` and `b`: a legal NTFS name that
+    /// text cannot carry.
+    fn odd_folder() -> WPath {
+        wp(r"C:\x").join(&[u16::from(b'a'), 0xD800, u16::from(b'b')])
+    }
+
+    #[test]
+    fn untouched_default_target_is_the_folder_shown() {
+        let shown = odd_folder();
+        let text = folder_text(&shown.to_string());
+        let lossy = WPath::parse(text.trim_end_matches('\\')).unwrap();
+        let got = exact_target(Target::Into(lossy), &text, Some(&shown));
+        assert_eq!(got, Ok(Target::Into(shown)));
+    }
+
+    #[test]
+    fn edited_target_that_lost_characters_is_refused() {
+        let shown = odd_folder();
+        let typed = format!("{}\\sub\\", shown);
+        let lossy = WPath::parse(typed.trim_end_matches('\\')).unwrap();
+        assert!(exact_target(Target::Into(lossy.clone()), &typed, Some(&shown)).is_err());
+        assert!(exact_target(Target::As(lossy), &typed, None).is_err());
+    }
+
+    #[test]
+    fn ordinary_targets_pass_unchanged() {
+        let t = Target::Into(wp(r"D:\dest"));
+        assert_eq!(exact_target(t.clone(), r"D:\dest\", None), Ok(t.clone()));
+        let shown = wp(r"D:\dest");
+        assert_eq!(exact_target(t.clone(), r"D:\dest\", Some(&shown)), Ok(t));
+        let renamed = Target::As(wp(r"C:\x\new.txt"));
+        assert_eq!(
+            exact_target(renamed.clone(), "new.txt", Some(&shown)),
+            Ok(renamed)
+        );
     }
 
     #[test]

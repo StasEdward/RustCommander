@@ -10,6 +10,7 @@ pub mod copy;
 pub mod dirsize;
 pub mod entry;
 pub mod filediff;
+pub mod filename;
 pub mod format;
 pub mod ini;
 pub mod listing;

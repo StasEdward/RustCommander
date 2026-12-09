@@ -403,7 +403,7 @@ impl Settings {
 
     /// Loads settings. A missing file gives defaults and is created with them.
     pub fn load_or_create(path: &Path) -> io::Result<Self> {
-        match std::fs::read_to_string(path) {
+        match read_text(path) {
             Ok(text) => Ok(Settings::from_ini(&Ini::parse(&text))),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let s = Settings::default();
@@ -414,14 +414,81 @@ impl Settings {
         }
     }
 
-    /// Saves settings, preserving unknown keys already in the file.
-    pub fn save(&self, path: &Path) -> io::Result<()> {
-        let mut ini = std::fs::read_to_string(path)
-            .map(|t| Ini::parse(&t))
-            .unwrap_or_default();
-        self.write_to(&mut ini);
-        std::fs::write(path, ini.to_string())
+    /// `load_or_create` for start-up: a file that cannot be read is renamed to
+    /// `<name>.unreadable` and defaults are used, so the next save does not destroy the
+    /// tabs, history and editor in it. The second value says what happened, for the user.
+    pub fn load_or_set_aside(path: &Path) -> (Self, Option<String>) {
+        let err = match Settings::load_or_create(path) {
+            Ok(s) => return (s, None),
+            Err(e) => e,
+        };
+        let mut aside = path.as_os_str().to_owned();
+        aside.push(".unreadable");
+        let aside = std::path::PathBuf::from(aside);
+        let note = match std::fs::rename(path, &aside) {
+            Ok(()) => format!(
+                "The settings file could not be read ({err}). It was kept as {} and the \
+                 defaults are used.",
+                aside.display()
+            ),
+            Err(e) => format!(
+                "The settings file could not be read ({err}) nor set aside ({e}). The \
+                 defaults are used."
+            ),
+        };
+        (Settings::default(), Some(note))
     }
+
+    /// Saves settings, preserving unknown keys already in the file. The file is written
+    /// whole to a temporary file that then replaces it, so a failure midway never leaves
+    /// it empty or cut short. A file that exists but cannot be read is not written over:
+    /// its unknown keys would be lost.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let mut ini = match read_text(path) {
+            Ok(t) => Ini::parse(&t),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ini::new(),
+            Err(e) => return Err(e),
+        };
+        self.write_to(&mut ini);
+        let mut temp = path.as_os_str().to_owned();
+        temp.push(format!(".tmp-{}", std::process::id()));
+        let temp = std::path::PathBuf::from(temp);
+        let written = (|| {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&temp)?;
+            f.write_all(ini.to_string().as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            // MoveFileExW with MOVEFILE_REPLACE_EXISTING on Windows.
+            std::fs::rename(&temp, path)
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        written
+    }
+}
+
+/// The text of a settings file: UTF-8 with or without a BOM, or UTF-16 LE with a BOM (as
+/// Notepad may save it). Anything else is `InvalidData`: guessing a code page could
+/// garble paths.
+fn read_text(path: &Path) -> io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        if rest.len() % 2 != 0 {
+            return Err(bad("odd length for UTF-16"));
+        }
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        return String::from_utf16(&units).map_err(|_| bad("invalid UTF-16"));
+    }
+    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    String::from_utf8(body.to_vec()).map_err(|_| bad("not UTF-8 or UTF-16 text"))
 }
 
 fn parse_bool(s: &str) -> Option<bool> {
@@ -766,6 +833,93 @@ Bottom=620
         assert_eq!(again.left_path, r"D:\Work");
         assert_eq!(again.right_path, "");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A fresh folder for one test, removed at the end.
+    struct Dir(std::path::PathBuf);
+    impl Dir {
+        fn new(tag: &str) -> Dir {
+            let p = std::env::temp_dir().join(format!("sc-settings-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Dir(p)
+        }
+        fn names(&self) -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir(&self.0)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        }
+    }
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn save_goes_through_a_temp_file_and_leaves_none() {
+        let d = Dir::new("atomic");
+        let path = d.0.join("s.ini");
+        let s = Settings {
+            left_path: r"D:\Work".into(),
+            ..Settings::default()
+        };
+        s.save(&path).unwrap();
+        s.save(&path).unwrap();
+        assert_eq!(d.names(), ["s.ini"]);
+        let again = Settings::load_or_create(&path).unwrap();
+        assert_eq!(again.left_path, r"D:\Work");
+    }
+
+    #[test]
+    fn save_never_writes_over_a_file_it_could_not_read() {
+        let d = Dir::new("unreadable");
+        let path = d.0.join("s.ini");
+        // ANSI text with a cp1251 byte: not UTF-8, so its keys cannot be kept.
+        let before = b"[User]\nname=\xCF\xF0\xE8\n".to_vec();
+        std::fs::write(&path, &before).unwrap();
+        assert!(Settings::default().save(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn files_saved_by_editors_as_utf16_or_with_a_bom_load() {
+        let d = Dir::new("encodings");
+        let text = "[Panels]\r\nLeftPath=D:\\Work\r\n";
+        let utf16: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        let bom8: Vec<u8> = [0xEF, 0xBB, 0xBF].into_iter().chain(text.bytes()).collect();
+        for (name, bytes) in [("u16.ini", utf16), ("bom8.ini", bom8)] {
+            let path = d.0.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let s = Settings::load_or_create(&path).unwrap();
+            assert_eq!(s.left_path, "D:\\Work", "{name}");
+        }
+    }
+
+    #[test]
+    fn unreadable_settings_are_set_aside_not_overwritten() {
+        let d = Dir::new("aside");
+        let path = d.0.join("s.ini");
+        let before = b"[User]\nname=\xCF\xF0\xE8\n".to_vec();
+        std::fs::write(&path, &before).unwrap();
+        let (s, warning) = Settings::load_or_set_aside(&path);
+        assert_eq!(s, Settings::default());
+        let warning = warning.expect("the user is told");
+        let kept = d.0.join("s.ini.unreadable");
+        assert!(warning.contains("s.ini.unreadable"), "{warning}");
+        assert_eq!(std::fs::read(&kept).unwrap(), before, "kept as it was");
+        // A missing file is no problem: defaults, created, nothing to say.
+        let fresh = d.0.join("new.ini");
+        let (_, warning) = Settings::load_or_set_aside(&fresh);
+        assert_eq!(warning, None);
+        assert!(fresh.exists());
     }
 
     #[test]

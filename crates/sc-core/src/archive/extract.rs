@@ -31,12 +31,12 @@ pub struct ZipPool {
 }
 
 impl ZipPool {
-    /// The RAR set of `archive`, opened on first use.
+    /// The RAR set of `archive`, opened on first use (given up once `stop` says so).
     pub(crate) fn rar_set(
         &self,
         archive: &WPath,
         password: Option<&super::Password>,
-        cancel: &std::sync::atomic::AtomicBool,
+        stop: &dyn Fn() -> bool,
     ) -> Result<std::sync::Arc<super::rar_reader::RarSet>, i32> {
         let mut slot = self
             .rar
@@ -45,7 +45,7 @@ impl ZipPool {
         if let Some(set) = slot.as_ref() {
             return Ok(set.clone());
         }
-        let (set, _, _) = super::rar_reader::open_listed(archive, password, cancel)?;
+        let (set, _, _) = super::rar_reader::open_listed(archive, password, stop)?;
         let set = std::sync::Arc::new(set);
         *slot = Some(set.clone());
         Ok(set)
@@ -110,9 +110,24 @@ fn carried_hr(e: &std::io::Error) -> Option<i32> {
 }
 
 /// `extract_entry` reusing parsed zips from `zips` (one pool per archive), with the
-/// archive's password if it has one (RAR only).
+/// archive's password if it has one (RAR only). A panic in a decoder (a bug a hostile
+/// archive can reach) is reported as damage, with no file left behind.
 #[allow(clippy::too_many_arguments)]
 pub fn extract_entry_with(
+    archive: &WPath,
+    index: &ArchiveIndex,
+    inner: &[u16],
+    dst: &WPath,
+    ctl: &Control,
+    counters: &Counters,
+    zips: &ZipPool,
+    password: Option<&super::Password>,
+) -> Result<(), i32> {
+    super::guarded(|| extract_unguarded(archive, index, inner, dst, ctl, counters, zips, password))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_unguarded(
     archive: &WPath,
     index: &ArchiveIndex,
     inner: &[u16],
@@ -143,7 +158,12 @@ pub fn extract_entry_with(
             zips.give(za);
             result
         }
-        Locator::Tar { data_offset, .. } if index.format == Format::Tar => {
+        // One byte range in a plain tar (a sparse file is not: it goes the long way below).
+        Locator::Tar {
+            data_offset,
+            sparse: false,
+            ..
+        } if index.format == Format::Tar => {
             let mut file = BufReader::new(open_read(archive).map_err(|e| io_hr(&e))?);
             file.seek(SeekFrom::Start(data_offset))
                 .map_err(|e| io_hr(&e))?;
@@ -157,8 +177,8 @@ pub fn extract_entry_with(
             )
         }
         Locator::Tar { .. } | Locator::SevenZ(_) => {
-            // Compressed tar and 7z can only be read front to back: one pass that stops at
-            // this entry (or at Cancel).
+            // Compressed tar, 7z and sparse files can only be read front to back: one pass
+            // that stops at this entry (or at Cancel).
             let mut result = Err(E_DAMAGED);
             for_each_in_order(
                 archive,
@@ -177,11 +197,9 @@ pub fn extract_entry_with(
             }
             result
         }
-        Locator::Rar(i) => super::guarded(|| {
-            super::rar_extract::extract_member(
-                index, i, entry, archive, dst, ctl, counters, zips, password,
-            )
-        }),
+        Locator::Rar(i) => super::rar_extract::extract_member(
+            index, i, entry, archive, dst, ctl, counters, zips, password,
+        ),
         Locator::NeedsVolume => Err(super::E_VOLUME_MISSING),
         Locator::Missing | Locator::Folder => Err(E_DAMAGED),
     }
@@ -344,14 +362,35 @@ pub fn write_entry(
         .create_new(true)
         .open(&dst_str)
         .map_err(|e| io_hr(&e))?;
+    // From here until it is complete the file is ours to remove: on an error and on a
+    // panic in the decoder alike, nothing truncated stays under the final name.
+    let mut partial = PartialFile {
+        path: Some(&dst_str),
+        counters,
+    };
     let result =
         stream(src, out, size, ctl, counters).and_then(|out| finish(out, entry, archive, &dst_str));
-    if result.is_err() {
-        let done = counters.file_done.swap(0, Ordering::Relaxed);
-        counters.bytes_done.fetch_sub(done, Ordering::Relaxed);
-        let _ = std::fs::remove_file(&dst_str);
+    if result.is_ok() {
+        partial.path = None;
     }
     result
+}
+
+/// A target file being written: removed when dropped still armed, with its bytes taken
+/// back out of the progress.
+struct PartialFile<'a> {
+    path: Option<&'a str>,
+    counters: &'a Counters,
+}
+
+impl Drop for PartialFile<'_> {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let done = self.counters.file_done.swap(0, Ordering::Relaxed);
+            self.counters.bytes_done.fetch_sub(done, Ordering::Relaxed);
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 /// Copies exactly `size` bytes from `src` into `out` in chunks, honouring pause and cancel.
@@ -455,7 +494,20 @@ pub(crate) fn tests_set_attributes(path: &std::path::Path, attrs: u32) {
 /// One pass over the archive in its stored order, for formats that can only be read
 /// front to back (compressed tar, solid 7z). `wanted` picks the entries to hand to `f`
 /// (by locator); `f` gets the item number and the entry's data, and returns false to stop.
+/// A panic in a decoder ends the pass as damage (`E_DAMAGED`).
 pub fn for_each_in_order(
+    archive: &WPath,
+    index: &ArchiveIndex,
+    wanted: &dyn Fn(&Locator) -> Option<usize>,
+    stop: &dyn Fn() -> bool,
+    pause: &dyn Fn() -> bool,
+    password: Option<&super::Password>,
+    f: &mut dyn FnMut(usize, &mut dyn Read) -> Result<bool, i32>,
+) -> Result<(), i32> {
+    super::guarded(|| pass_unguarded(archive, index, wanted, stop, pause, password, f))
+}
+
+fn pass_unguarded(
     archive: &WPath,
     index: &ArchiveIndex,
     wanted: &dyn Fn(&Locator) -> Option<usize>,
@@ -467,24 +519,19 @@ pub fn for_each_in_order(
     check_unchanged(index)?;
     match index.format {
         Format::Rar => {
-            // Its own set for this pass, closed when the pass ends.
+            // Its own set for this pass, closed when the pass ends; opening it stops with
+            // the pass.
             let pool = ZipPool::default();
-            let set = pool.rar_set(
-                archive,
+            let set = pool.rar_set(archive, password, stop)?;
+            super::rar_extract::rar_pass(
+                &set,
+                index.solid,
+                &|k| wanted(&Locator::Rar(k)),
+                stop,
+                pause,
                 password,
-                &std::sync::atomic::AtomicBool::new(false),
-            )?;
-            super::guarded(|| {
-                super::rar_extract::rar_pass(
-                    &set,
-                    index.solid,
-                    &|k| wanted(&Locator::Rar(k)),
-                    stop,
-                    pause,
-                    password,
-                    f,
-                )
-            })
+                f,
+            )
         }
         Format::SevenZ => for_each_7z(archive, wanted, stop, f),
         Format::Zip => {
@@ -519,10 +566,7 @@ pub fn for_each_in_order(
                 #[cfg(test)]
                 ENTRIES_SEEN.with(|n| n.set(n.get() + 1));
                 let mut e = e.map_err(|_| E_DAMAGED)?;
-                let locator = Locator::Tar {
-                    ordinal: ordinal as u64,
-                    data_offset: e.raw_file_position(),
-                };
+                let locator = tar_reader::locator(ordinal, &e);
                 match wanted(&locator) {
                     Some(item) => {
                         remaining -= 1;
@@ -647,6 +691,124 @@ mod tests {
             extract(p, "a\\b\\c.txt", &dst).unwrap();
             assert_eq!(std::fs::read(&dst).unwrap(), b"hello c", "{p:?}");
         }
+    }
+
+    /// A plain tar holding a GNU sparse file (`holes.bin`: 512 × 'a', a 3 KiB hole, 512 ×
+    /// 'b'; 1 KiB stored) and then `after.txt`. The tar crate cannot write sparse entries,
+    /// so the header is made by hand.
+    fn sparse_tar() -> (Vec<u8>, Vec<u8>) {
+        let mut h = tar::Header::new_gnu();
+        h.set_path("holes.bin").unwrap();
+        h.set_entry_type(tar::EntryType::GNUSparse);
+        h.set_mode(0o644);
+        h.set_size(1024);
+        {
+            let g = h.as_gnu_mut().unwrap();
+            g.sparse[0].set_offset(0);
+            g.sparse[0].set_length(512);
+            g.sparse[1].set_offset(3584);
+            g.sparse[1].set_length(512);
+            g.set_real_size(4096);
+        }
+        h.set_cksum();
+        let mut tar = h.as_bytes().to_vec();
+        tar.extend(std::iter::repeat_n(b'a', 512));
+        tar.extend(std::iter::repeat_n(b'b', 512));
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_ustar();
+        h.set_size(5);
+        h.set_cksum();
+        b.append_data(&mut h, "after.txt", &b"after"[..]).unwrap();
+        tar.extend(b.into_inner().unwrap());
+        let mut expanded = vec![b'a'; 512];
+        expanded.extend(vec![0u8; 3072]);
+        expanded.extend(vec![b'b'; 512]);
+        (tar, expanded)
+    }
+
+    /// Gives `good` bytes, then panics: a decoder bug part way through an entry.
+    struct PanicsPartWay {
+        good: usize,
+    }
+
+    impl Read for PanicsPartWay {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.good == 0 {
+                panic!("a decoder bug");
+            }
+            let n = self.good.min(buf.len());
+            buf[..n].fill(b'x');
+            self.good -= n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn a_panic_while_writing_leaves_no_partial_file() {
+        let t = TempDir::new("x-panic-write");
+        let zp = t.file("t.zip");
+        make_zip(&zp);
+        let ix = index_of(&zp);
+        let mut entry = ix.get(&w("d.txt")).unwrap().clone();
+        entry.entry.size = 1 << 20;
+        let dst = t.file("half.bin");
+        let counters = Counters::default();
+        let hit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            write_entry(
+                &mut PanicsPartWay { good: 1000 },
+                &entry,
+                &wpath(&zp),
+                &wpath(&dst),
+                &Control::default(),
+                &counters,
+            )
+        }));
+        assert!(hit.is_err());
+        assert!(!dst.exists(), "no truncated file under the final name");
+        assert_eq!(counters.bytes_done.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_panic_in_a_pass_is_an_error() {
+        let t = TempDir::new("x-panic-pass");
+        let gp = t.file("t.tgz");
+        {
+            let mut e = flate2::write::GzEncoder::new(
+                std::fs::File::create(&gp).unwrap(),
+                flate2::Compression::default(),
+            );
+            e.write_all(&tar_tree()).unwrap();
+            e.finish().unwrap();
+        }
+        let ix = index_of(&gp);
+        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for_each_in_order(
+                &wpath(&gp),
+                &ix,
+                &|_| Some(0),
+                &|| false,
+                &|| false,
+                None,
+                &mut |_, _| panic!("a decoder bug"),
+            )
+        }));
+        assert_eq!(got.ok(), Some(Err(E_DAMAGED)));
+    }
+
+    #[test]
+    fn sparse_file_in_a_plain_tar_extracts_expanded() {
+        let t = TempDir::new("x-sparse");
+        let (tar, expanded) = sparse_tar();
+        let p = t.file("s.tar");
+        std::fs::write(&p, &tar).unwrap();
+        let ix = index_of(&p);
+        assert_eq!(ix.get(&w("holes.bin")).unwrap().entry.size, 4096);
+        let dst = t.file("holes.bin");
+        extract(&p, "holes.bin", &dst).unwrap();
+        assert!(std::fs::read(&dst).unwrap() == expanded, "holes in place");
+        let dst = t.file("after.txt");
+        extract(&p, "after.txt", &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"after");
     }
 
     #[test]

@@ -4277,6 +4277,26 @@ mod tests {
     }
 
     #[test]
+    fn move_out_of_zip_of_a_folder_keeps_a_file_of_the_same_name() {
+        // The panel shows the folder `x` (holding `y`) and the file `x` as `x (2)`: moving
+        // the folder must not take the file with it.
+        let t = Tmp::new("zw_move_out_clash");
+        let z = t.path("a.zip");
+        zip_with(&z, &[("x", b"file x"), ("x/y", b"y"), ("other.txt", b"o")]);
+        let mut spec = archive_spec(&z, &["x"], t.w("dst"), OverwriteMode::Ask);
+        spec.kind = Kind::Move;
+        let out = run(spec, no_questions);
+        assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        assert_eq!(std::fs::read(t.path("dst\\x\\y")).unwrap(), b"y");
+        assert_eq!(
+            zip_names(&z),
+            ["other.txt", "x"],
+            "the folder left the zip, the file of the same name stayed"
+        );
+        assert_eq!(zip_read(&z, "x").unwrap(), b"file x");
+    }
+
+    #[test]
     fn move_out_of_zip_keeps_an_empty_folder_that_was_skipped() {
         let t = Tmp::new("zw_move_out_skipdir_empty");
         let entries: [(&str, &[u8]); 3] = [("A/", b""), ("A/top.txt", b"top"), ("A/sub/", b"")];

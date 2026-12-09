@@ -1,7 +1,7 @@
 //! Catalogue reader for tar archives, plain or compressed with gzip, bzip2 or xz.
 
 use super::index::{Locator, RawEntry, RawKind};
-use super::{E_DAMAGED, Format, io_hr, open_read};
+use super::{E_DAMAGED, E_TOO_LARGE, Format, io_hr, open_read};
 use crate::copy::file::E_ABORTED;
 use crate::path::WPath;
 use std::io::{BufReader, Read};
@@ -23,10 +23,11 @@ pub(crate) fn open_stream(path: &WPath, format: Format) -> Result<Box<dyn Read>,
 const MAX_META: u64 = 1 << 20;
 
 /// Watches the tar headers going past and fails the stream (as damage) on a metadata
-/// header larger than `MAX_META`. It follows the stream block by block: data lengths come
-/// from each header, with a PAX `size=` record applied to the next entry and old GNU
-/// sparse extension blocks skipped. If it ever reads something that is not a valid header
-/// where one should be, it stops checking and passes the rest through unchanged.
+/// header larger than `MAX_META`. It follows the stream block by block the way the `tar`
+/// crate does: data lengths come from each header, read with the crate's own rules, a PAX
+/// `size=` record applies to the next entry, and GNU sparse extension blocks are skipped.
+/// It fails closed: a header it cannot verify fails the stream, so it can never lose step
+/// with the crate and stop checking.
 pub(crate) struct HeaderGuard<R> {
     inner: R,
     block: [u8; 512],
@@ -41,32 +42,46 @@ pub(crate) struct HeaderGuard<R> {
     pax_left: u64,
     /// A PAX size for the next entry.
     next_size: Option<u64>,
-    lost: bool,
 }
 
 fn padded(size: u64) -> u64 {
     size.div_ceil(512).saturating_mul(512)
 }
 
-/// A numeric header field: octal text, or base-256 when the top bit is set.
+/// An octal header field as the `tar` crate reads it: up to the first NUL, whitespace
+/// trimmed. None where the crate fails too.
+fn octal_field(field: &[u8]) -> Option<u64> {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    let text = std::str::from_utf8(&field[..end]).ok()?;
+    u64::from_str_radix(text.trim(), 8).ok()
+}
+
+/// A numeric header field as the `tar` crate reads it: base-256 when the top bit is set
+/// (only the last 8 bytes of a longer field count), else octal.
 fn header_number(field: &[u8]) -> Option<u64> {
     if field.first().is_some_and(|b| b & 0x80 != 0) {
-        let mut v: u64 = u64::from(field[0] & 0x7f);
-        for &b in &field[1..] {
-            v = v.checked_mul(256)?.checked_add(u64::from(b))?;
+        let (mut v, rest) = if field.len() == 8 {
+            (u64::from(field[0] ^ 0x80), &field[1..])
+        } else {
+            (0, &field[field.len().saturating_sub(8)..])
+        };
+        for &b in rest {
+            v = (v << 8) | u64::from(b);
         }
         return Some(v);
     }
-    let text = std::str::from_utf8(field).ok()?;
-    let text = text.trim_matches(|c: char| c == '\0' || c == ' ');
-    if text.is_empty() {
-        return Some(0);
-    }
-    u64::from_str_radix(text, 8).ok()
+    octal_field(field)
+}
+
+/// The header block says ustar or GNU: only then does the `tar` crate treat `L`, `K` and
+/// `x` entries as metadata for the next entry (and read them whole).
+fn recognized(block: &[u8; 512]) -> bool {
+    let (magic, version) = (&block[257..263], &block[263..265]);
+    (magic == b"ustar\0" && version == b"00") || (magic == b"ustar " && version == b" \0")
 }
 
 fn checksum_ok(block: &[u8; 512]) -> bool {
-    let Some(stored) = header_number(&block[148..156]) else {
+    let Some(stored) = octal_field(&block[148..156]) else {
         return false;
     };
     let sum: u64 = block
@@ -83,13 +98,26 @@ fn checksum_ok(block: &[u8; 512]) -> bool {
     sum == stored
 }
 
-/// The `size` record of PAX header contents ("<len> size=<n>\n" ...), if any.
+/// The `size` record of PAX header contents ("<len> size=<n>\n" ...), read as the `tar`
+/// crate reads it: records in order, the first malformed one ends the search.
 fn pax_size(data: &[u8]) -> Option<u64> {
-    let text = std::str::from_utf8(data).ok()?;
-    text.lines().find_map(|line| {
-        let (_, kv) = line.split_once(' ')?;
-        kv.strip_prefix("size=")?.trim().parse().ok()
-    })
+    for line in data.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            return None;
+        }
+        let space = line.iter().position(|&b| b == b' ')?;
+        let len: usize = std::str::from_utf8(&line[..space]).ok()?.parse().ok()?;
+        if line.len() + 1 != len {
+            return None;
+        }
+        let kv = &line[space + 1..];
+        let eq = kv.iter().position(|&b| b == b'=')?;
+        if &kv[..eq] != b"size" {
+            continue;
+        }
+        return std::str::from_utf8(&kv[eq + 1..]).ok()?.parse().ok();
+    }
+    None
 }
 
 impl<R: Read> HeaderGuard<R> {
@@ -104,14 +132,14 @@ impl<R: Read> HeaderGuard<R> {
             pax: None,
             pax_left: 0,
             next_size: None,
-            lost: false,
         }
     }
 
     fn on_block(&mut self) -> std::io::Result<()> {
+        let damaged = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, what);
         let b = &self.block;
         if self.in_sparse_ext {
-            self.in_sparse_ext = b[504] != 0;
+            self.in_sparse_ext = b[504] == 1;
             if !self.in_sparse_ext {
                 self.skip = self.after_sparse;
             }
@@ -121,22 +149,21 @@ impl<R: Read> HeaderGuard<R> {
             return Ok(()); // end-of-archive blocks
         }
         if !checksum_ok(b) {
-            self.lost = true;
-            return Ok(());
+            return Err(damaged("tar header checksum mismatch"));
         }
         let Some(mut size) = header_number(&b[124..136]) else {
-            self.lost = true;
-            return Ok(());
+            return Err(damaged("tar header size unreadable"));
         };
         match b[156] {
             kind @ (b'L' | b'K' | b'x' | b'g') => {
-                if size > MAX_META {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "tar metadata header too large",
-                    ));
+                let metadata = recognized(b) && kind != b'g';
+                if (metadata || kind == b'g') && size > MAX_META {
+                    return Err(damaged("tar metadata header too large"));
                 }
-                if kind == b'x' {
+                if !metadata {
+                    // Handed out as an entry of its own: a pending PAX size is spent.
+                    self.next_size = None;
+                } else if kind == b'x' {
                     self.pax = Some(Vec::new());
                     self.pax_left = size;
                     if size == 0 {
@@ -149,7 +176,7 @@ impl<R: Read> HeaderGuard<R> {
                 if let Some(s) = self.next_size.take() {
                     size = s;
                 }
-                if kind == b'S' && b[482] != 0 {
+                if kind == b'S' && b[482] == 1 {
                     self.in_sparse_ext = true;
                     self.after_sparse = padded(size);
                 } else {
@@ -172,11 +199,8 @@ impl<R: Read> HeaderGuard<R> {
 impl<R: Read> Read for HeaderGuard<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
-        if self.lost {
-            return Ok(n);
-        }
         let mut i = 0;
-        while i < n && !self.lost {
+        while i < n {
             if self.skip > 0 {
                 let k = (self.skip.min((n - i) as u64)) as usize;
                 if self.pax_left > 0
@@ -206,16 +230,54 @@ impl<R: Read> Read for HeaderGuard<R> {
     }
 }
 
+/// The locator of the `ordinal`th entry of a tar stream (the same for listing and reading).
+pub(crate) fn locator<R: Read>(ordinal: usize, e: &tar::Entry<'_, R>) -> Locator {
+    Locator::Tar {
+        ordinal: ordinal as u64,
+        data_offset: e.raw_file_position(),
+        sparse: e.header().entry_type() == tar::EntryType::GNUSparse,
+    }
+}
+
+/// Limits on reading a tar's list of contents: a small compressed tar can unpack to
+/// millions of headers, and every listed entry is kept in memory.
+pub(crate) struct TocLimits {
+    /// Entries handed out by the tar reader.
+    pub entries: u64,
+    /// Bytes of names and link targets kept.
+    pub bytes: u64,
+}
+
+/// The limits for real use, as RAR's (`rar_reader::MAX_HEADERS`, `MAX_HEADER_BYTES`).
+const TOC_LIMITS: TocLimits = TocLimits {
+    entries: 1_000_000,
+    bytes: 256 << 20,
+};
+
 pub(crate) fn read_tar(
     path: &WPath,
     format: Format,
     cancel: &AtomicBool,
 ) -> Result<Vec<RawEntry>, i32> {
+    read_tar_within(path, format, cancel, &TOC_LIMITS)
+}
+
+/// `read_tar` with the given limits; `E_TOO_LARGE` past them.
+pub(crate) fn read_tar_within(
+    path: &WPath,
+    format: Format,
+    cancel: &AtomicBool,
+    limits: &TocLimits,
+) -> Result<Vec<RawEntry>, i32> {
     let mut archive = tar::Archive::new(open_stream(path, format)?);
     let mut out = Vec::new();
+    let mut bytes = 0u64;
     for (ordinal, e) in archive.entries().map_err(|_| E_DAMAGED)?.enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err(E_ABORTED);
+        }
+        if ordinal as u64 >= limits.entries {
+            return Err(E_TOO_LARGE);
         }
         let e = e.map_err(|_| E_DAMAGED)?;
         let h = e.header();
@@ -234,8 +296,17 @@ pub(crate) fn read_tar(
             _ => RawKind::Special,
         };
         let readonly = h.mode().is_ok_and(|m| m & 0o222 == 0);
+        let name = String::from_utf8_lossy(&e.path_bytes()).into_owned();
+        let link_len = match &kind {
+            RawKind::Symlink(t) | RawKind::HardLink(t) => t.len(),
+            _ => 0,
+        };
+        bytes = bytes.saturating_add((name.len() + link_len) as u64);
+        if bytes > limits.bytes {
+            return Err(E_TOO_LARGE);
+        }
         out.push(RawEntry {
-            name: String::from_utf8_lossy(&e.path_bytes()).into_owned(),
+            name,
             kind,
             size: e.size(),
             mtime: h.mtime().map_or(0, |s| super::unix_to_filetime(s as i64)),
@@ -244,12 +315,56 @@ pub(crate) fn read_tar(
             } else {
                 0
             },
-            locator: Locator::Tar {
-                ordinal: ordinal as u64,
-                data_offset: e.raw_file_position(),
-            },
+            locator: locator(ordinal, &e),
             encrypted: false,
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::index::tests::{TempDir, tar_tree, wpath};
+
+    fn tar_file(t: &TempDir) -> WPath {
+        let p = t.file("t.tar");
+        std::fs::write(&p, tar_tree()).unwrap();
+        wpath(&p)
+    }
+
+    #[test]
+    fn more_entries_than_the_limit_are_refused() {
+        let t = TempDir::new("tar-count");
+        let p = tar_file(&t); // three entries
+        let no = AtomicBool::new(false);
+        let limits = |entries| TocLimits {
+            entries,
+            bytes: 1 << 20,
+        };
+        assert_eq!(
+            read_tar_within(&p, Format::Tar, &no, &limits(2)).err(),
+            Some(E_TOO_LARGE)
+        );
+        assert_eq!(
+            read_tar_within(&p, Format::Tar, &no, &limits(3)).map(|r| r.len()),
+            Ok(3)
+        );
+    }
+
+    #[test]
+    fn more_name_bytes_than_the_limit_are_refused() {
+        let t = TempDir::new("tar-bytes");
+        let p = tar_file(&t); // "a/b/c.txt", "d.txt", "e/": 16 bytes of names
+        let no = AtomicBool::new(false);
+        let limits = |bytes| TocLimits {
+            entries: 100,
+            bytes,
+        };
+        assert_eq!(
+            read_tar_within(&p, Format::Tar, &no, &limits(15)).err(),
+            Some(E_TOO_LARGE)
+        );
+        assert!(read_tar_within(&p, Format::Tar, &no, &limits(16)).is_ok());
+    }
 }

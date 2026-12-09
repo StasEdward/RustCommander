@@ -23,6 +23,12 @@ pub fn index_for(
     global().get(path, password, cancel)
 }
 
+/// The index of the archive at `path` if the cache already holds a valid one; never reads
+/// the archive. For the UI thread, which must not wait for a large archive to be indexed.
+pub fn cached_index(path: &WPath, password: Option<&Password>) -> Option<Arc<ArchiveIndex>> {
+    global().peek(path, password)
+}
+
 /// The password of `path` was forgotten: drop what the cache keeps with it (the password
 /// and, for encrypted names, the decrypted listing).
 pub fn forget_password(path: &WPath) {
@@ -74,6 +80,17 @@ impl Cache {
             let same = WPath::parse_wide(k).is_some_and(|p| key_of(&super::set_key(&p)) == set);
             !same || pw.is_none()
         });
+    }
+
+    /// The cached index of `path`, if there is a valid one for `password`; never builds.
+    pub fn peek(&self, path: &WPath, password: Option<&Password>) -> Option<Arc<ArchiveIndex>> {
+        let key = key_of(path);
+        let slot = {
+            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries.iter().find(|(k, _, _)| *k == key).cloned()?
+        };
+        let same_password = !slot.2.headers_encrypted || slot.1.as_ref() == password;
+        (same_password && unchanged(&slot.2)).then_some(slot.2)
     }
 
     pub fn new(capacity: usize) -> Self {
@@ -141,6 +158,22 @@ mod tests {
             .unwrap();
         z.write_all(b"x").unwrap();
         z.finish().unwrap();
+    }
+
+    #[test]
+    fn peek_gives_only_what_is_already_indexed() {
+        let t = TempDir::new("cache-peek");
+        let cache = Cache::new(CAPACITY);
+        let p = t.file("a.zip");
+        make_zip(&p);
+        assert!(cache.peek(&wpath(&p), None).is_none(), "never builds one");
+        let built = cache
+            .get(&wpath(&p), None, &AtomicBool::new(false))
+            .unwrap();
+        let seen = cache.peek(&wpath(&p), None).expect("indexed now");
+        assert!(Arc::ptr_eq(&built, &seen));
+        zip_with(&p, "changed.txt");
+        assert!(cache.peek(&wpath(&p), None).is_none(), "stale once changed");
     }
 
     #[test]
