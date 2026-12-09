@@ -8,8 +8,7 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
 > Status: early development (version 0.1.0). Usable for daily navigation and file operations,
 > but expect rough edges. See [Status and roadmap](#status-and-roadmap).
 
-<!-- Screenshot: add docs/screenshot.png and uncomment the line below. -->
-<!-- ![Rust Commander](docs/screenshot.png) -->
+![Rust Commander: two panels, marked files in the left one](docs/screenshot.png)
 
 ## Features
 
@@ -34,6 +33,12 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
   the desktop or another program, the items are handled by that program. Items inside an
   archive can be dragged into the other panel only. Holding a drag over a taskbar button
   brings that window forward, as everywhere in Windows.
+
+  <img src="docs/screenshots/drag-drop.png" alt="Three marked files dragged onto the Photos folder of the other panel, which is highlighted" width="49%"> <img src="docs/screenshots/drop-dialog.png" alt="After the drop: the Copy dialog with X:\Backup\Photos\ filled in" width="49%">
+
+  *Left: three marked files dragged onto a folder of the other panel. Right: the drop opens the
+  F5 dialog with that folder filled in.*
+
 - **Archives as folders.** Enter on a `.zip`, `.7z`, `.tar`, `.tar.gz`/`.tgz`,
   `.tar.bz2`/`.tbz2`/`.tbz` or `.tar.xz`/`.txz` opens it in the same tab like a folder;
   Ctrl+PgDn opens any file whose content is one of these formats. Inside, Enter runs a file,
