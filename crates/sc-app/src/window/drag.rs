@@ -338,6 +338,10 @@ impl MainWindow {
     pub(super) fn begin_drag(&self, idx: usize, row: usize) {
         self.disarm_slow_click();
         self.end_inline_rename(true, None);
+        // Computers and shares in a network place are no files to drag.
+        if self.refuse_in_network(idx) {
+            return;
+        }
         let items = {
             let Some(st) = self.panels[idx].try_st() else {
                 return;

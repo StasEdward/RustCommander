@@ -15,6 +15,15 @@ const DOT: u16 = b'.' as u16;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WPath(Vec<u16>);
 
+/// The network places a panel can show besides folders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetLevel {
+    /// `\\`: the computers of the network.
+    Network,
+    /// `\\server`: the shares of a computer.
+    Computer,
+}
+
 fn is_sep(c: u16) -> bool {
     c == BACKSLASH || c == SLASH
 }
@@ -62,8 +71,16 @@ impl WPath {
                 // UNC: \\server\share[\...]
                 let body = if unc_from_prefix { s } else { &s[2..] };
                 let mut parts = body.split(|&c| is_sep(c)).filter(|p| !p.is_empty());
-                let server = parts.next()?;
-                let share = parts.next()?;
+                // The network itself, and a computer without a share: places to list,
+                // not folders (see `net_level`).
+                let Some(server) = parts.next() else {
+                    return Some(WPath(vec![BACKSLASH, BACKSLASH]));
+                };
+                let Some(share) = parts.next() else {
+                    let mut computer = vec![BACKSLASH, BACKSLASH];
+                    computer.extend_from_slice(server);
+                    return Some(WPath(computer));
+                };
                 let mut root = vec![BACKSLASH, BACKSLASH];
                 root.extend_from_slice(server);
                 root.push(BACKSLASH);
@@ -129,12 +146,46 @@ impl WPath {
         self.0.starts_with(&[BACKSLASH, BACKSLASH])
     }
 
-    /// Drive root (`C:\`) or UNC share root (`\\server\share`).
+    /// The network (`\\`).
+    pub fn network() -> WPath {
+        WPath(vec![BACKSLASH, BACKSLASH])
+    }
+
+    /// For the network (`\\`) and a computer (`\\server`): which of them. These
+    /// list computers and shares; they are not folders, and no file operation takes them.
+    pub fn net_level(&self) -> Option<NetLevel> {
+        if !self.is_unc() || self.0[2..].contains(&BACKSLASH) {
+            return None;
+        }
+        Some(if self.0.len() == 2 {
+            NetLevel::Network
+        } else {
+            NetLevel::Computer
+        })
+    }
+
+    /// Drive root (`C:\`), UNC share root (`\\server\share`), or a network place
+    /// (`\\`, `\\server`), which has nothing above it either for file operations.
     pub fn is_root(&self) -> bool {
         if self.is_unc() {
-            self.0[2..].iter().filter(|&&c| c == BACKSLASH).count() == 1
+            self.0[2..].iter().filter(|&&c| c == BACKSLASH).count() <= 1
         } else {
             self.0.len() == 3
+        }
+    }
+
+    /// Where "up" goes in a panel, with the name to put the cursor on: the parent folder,
+    /// and above a share root its computer, above a computer the network. File operations
+    /// use `parent`, which stops at the share.
+    pub fn up(&self) -> Option<(WPath, Vec<u16>)> {
+        match self.net_level() {
+            Some(NetLevel::Network) => None,
+            Some(NetLevel::Computer) => Some((WPath::network(), self.0[2..].to_vec())),
+            None if self.is_unc() && self.is_root() => {
+                let pos = self.0.iter().rposition(|&c| c == BACKSLASH)?;
+                Some((WPath(self.0[..pos].to_vec()), self.0[pos + 1..].to_vec()))
+            }
+            None => self.parent(),
         }
     }
 
@@ -245,6 +296,38 @@ mod tests {
     }
 
     #[test]
+    fn the_network_and_a_computer_are_paths_of_their_own() {
+        assert_eq!(p(r"\\").net_level(), Some(NetLevel::Network));
+        assert_eq!(p(r"\\").to_string(), r"\\");
+        assert_eq!(p(r"\\srv").net_level(), Some(NetLevel::Computer));
+        assert_eq!(p(r"\\10.20.150.22\").to_string(), r"\\10.20.150.22");
+        assert_eq!(p(r"//srv").to_string(), r"\\srv");
+        assert_eq!(p(r"\\srv\share").net_level(), None);
+        assert_eq!(p(r"C:\x").net_level(), None);
+        assert_eq!(WPath::network(), p(r"\\"));
+        // Roots: nothing above them for file operations.
+        assert!(p(r"\\").is_root() && p(r"\\srv").is_root());
+        assert_eq!(p(r"\\srv").parent(), None);
+        assert_eq!(p(r"\\srv").root(), p(r"\\srv"));
+        // Entering: the network → a computer → one of its shares.
+        assert_eq!(p(r"\\").join(&w("srv")), p(r"\\srv"));
+        assert_eq!(p(r"\\srv").join(&w("c$")), p(r"\\srv\c$"));
+    }
+
+    #[test]
+    fn up_climbs_from_a_share_to_its_computer_and_the_network() {
+        assert_eq!(p(r"C:\x\y").up(), Some((p(r"C:\x"), w("y"))));
+        assert_eq!(p(r"C:\").up(), None);
+        assert_eq!(
+            p(r"\\srv\c$\Windows").up(),
+            Some((p(r"\\srv\c$"), w("Windows")))
+        );
+        assert_eq!(p(r"\\srv\c$").up(), Some((p(r"\\srv"), w("c$"))));
+        assert_eq!(p(r"\\srv").up(), Some((p(r"\\"), w("srv"))));
+        assert_eq!(p(r"\\").up(), None);
+    }
+
+    #[test]
     fn parse_normalizes() {
         assert_eq!(p("c:").to_string(), r"C:\");
         assert_eq!(p(r"c:\").to_string(), r"C:\");
@@ -262,7 +345,7 @@ mod tests {
         assert!(WPath::parse("foo").is_none());
         assert!(WPath::parse(r"\foo").is_none());
         assert!(WPath::parse("C:foo").is_none());
-        assert!(WPath::parse(r"\\srv").is_none());
+        // `\\srv` is a computer now (see `net_level`), not a relative path.
         assert!(WPath::parse("").is_none());
     }
 
