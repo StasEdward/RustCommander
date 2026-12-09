@@ -88,9 +88,17 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
   to the next / previous difference. The two marked files of a panel are compared, or the
   file under the cursor in each panel (or the one with the same name in the other panel).
 - **Command line** under the panels. `cd` changes the panel folder; other commands run in it.
+  A folder typed alone opens in the active panel too, as in Total Commander: a share such as
+  `\\10.20.150.22\c$` or a full path such as `D:\Work` (Shift+Enter runs it instead).
   History is kept between sessions. Typing in a panel goes to the command line.
-- **Drive bar** with drive icons. An info bar shows the drive label and free space and has
-  `\` and `..` buttons. F-key button bar at the bottom.
+- **Drive bar** with drive icons. A drive button (or Alt+F1/F2) opens, as in Total
+  Commander, the folder the other panel shows on that drive, else the panel's last folder
+  there; the drive the panel already shows goes to its root. The network button opens the
+  network in the panel: its computers (found by network discovery, of connected network
+  drives, and visited this session), then a computer's shares (`c$` included), then the
+  share's folders; `..` climbs back. `cd \\computer` goes straight to a computer. An info
+  bar shows the drive label and free space and has `\` and `..` buttons. F-key button bar
+  at the bottom.
 - **Marking:**
   - Insert, Space, Shift+arrows.
   - Right mouse button, as in Total Commander: a click marks or unmarks the file, dragging

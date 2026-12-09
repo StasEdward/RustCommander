@@ -43,7 +43,33 @@ pub fn parse(line: &str, current: &WPath) -> Command {
         };
     }
     let (program, args) = split_program(line);
+    // A share typed alone (`\\server\share`, `\\10.20.150.22\c$`) can only be a folder:
+    // it opens in the panel, as `cd` would, instead of in Explorer. Other folders typed
+    // alone are recognized by the caller, which can ask the disk (`folder_typed_alone`).
+    if args.is_empty()
+        && let Some(path) = share_root(&program)
+    {
+        return Command::ChangeDir(path);
+    }
     Command::Run { program, args }
+}
+
+/// `text` as the root of a network share (`\\server\share`, with or without a trailing
+/// `\`), else None.
+fn share_root(text: &str) -> Option<WPath> {
+    let path = WPath::parse(text.trim_end_matches(['\\', '/']))?;
+    (text.starts_with(r"\\") && path.is_root()).then_some(path)
+}
+
+/// For a command line that names one full path and nothing else: that path, which the
+/// caller opens in the panel when it is a folder (TC opens a folder typed alone; Windows
+/// would show it in Explorer).
+pub fn folder_typed_alone(line: &str) -> Option<WPath> {
+    let (program, args) = split_program(line);
+    if !args.is_empty() {
+        return None;
+    }
+    WPath::parse(program.trim_end_matches(['\\', '/']).trim())
 }
 
 /// The text after `cd`/`chdir` if `line` is one of those commands. Like cmd.exe, the
@@ -104,9 +130,6 @@ pub fn resolve_dir(current: &WPath, target: &str) -> Option<WPath> {
     if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
         // "C:dir" (drive-relative): we keep no per-drive folder, so use the root.
         return WPath::parse(&format!("{}\\{}", &t[..2], &t[2..]));
-    }
-    if t.starts_with("\\\\") {
-        return None; // incomplete UNC path such as "\\server"
     }
     let base = if t.starts_with('\\') {
         current.root().to_string()
@@ -221,7 +244,67 @@ mod tests {
         assert_eq!(cd("cd", cur), Command::Nothing);
         assert_eq!(cd("cd   ", cur), Command::Nothing);
         assert_eq!(cd(r"cd ..\..\..\..", cur), Command::ChangeDir(p(r"C:\")));
-        assert_eq!(cd(r"cd \\srv", cur), Command::BadDir(r"\\srv".into()));
+        // A computer: its shares are listed, as in Total Commander.
+        assert_eq!(cd(r"cd \\srv", cur), Command::ChangeDir(p(r"\\srv")));
+        assert_eq!(
+            cd(r"\\10.20.150.22", cur),
+            Command::ChangeDir(p(r"\\10.20.150.22"))
+        );
+    }
+
+    #[test]
+    fn cd_to_an_admin_share_by_ip() {
+        assert_eq!(
+            cd(r"cd \\10.20.150.22\c$", r"C:\x"),
+            Command::ChangeDir(p(r"\\10.20.150.22\c$"))
+        );
+        assert_eq!(
+            cd(r"cd \\10.20.150.22\c$\Windows", r"C:\x"),
+            Command::ChangeDir(p(r"\\10.20.150.22\c$\Windows"))
+        );
+        assert_eq!(
+            cd(r#"cd "\\srv\My Share\a b""#, r"C:\x"),
+            Command::ChangeDir(p(r"\\srv\My Share\a b"))
+        );
+    }
+
+    #[test]
+    fn a_share_typed_alone_opens_in_the_panel() {
+        // A share or a folder in it cannot be a program: like `cd`, not Explorer.
+        assert_eq!(
+            cd(r"\\10.20.150.22\c$", r"C:\x"),
+            Command::ChangeDir(p(r"\\10.20.150.22\c$"))
+        );
+        assert_eq!(
+            cd(r"\\10.20.150.22\c$\", r"C:\x"),
+            Command::ChangeDir(p(r"\\10.20.150.22\c$"))
+        );
+        // A program on a share still runs.
+        assert_eq!(
+            cd(r"\\srv\tools\x.exe /q", r"C:\x"),
+            Command::Run {
+                program: r"\\srv\tools\x.exe".into(),
+                args: "/q".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_full_path_typed_alone_is_offered_as_a_folder() {
+        assert_eq!(
+            folder_typed_alone(r"\\10.20.150.22\c$\Windows"),
+            Some(p(r"\\10.20.150.22\c$\Windows"))
+        );
+        assert_eq!(
+            folder_typed_alone(r#""D:\My Work\""#),
+            Some(p(r"D:\My Work"))
+        );
+        assert_eq!(
+            folder_typed_alone(r"D:\tools\x.exe /q"),
+            None,
+            "arguments: a program"
+        );
+        assert_eq!(folder_typed_alone("notepad"), None, "not a full path");
     }
 
     #[test]

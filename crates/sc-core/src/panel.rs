@@ -69,8 +69,10 @@ impl PanelModel {
         self.sort
     }
 
+    /// A ".." row wherever "up" leads somewhere: also on a share root (to its computer) and
+    /// on a computer (to the network).
     fn has_parent_row(&self) -> bool {
-        self.path.as_ref().is_some_and(|p| !p.is_root())
+        self.path.as_ref().is_some_and(|p| p.up().is_some())
     }
 
     fn row_offset(&self) -> usize {
@@ -418,6 +420,15 @@ mod tests {
         assert_eq!(m.row_count(), 3);
         m.set_hide_hidden(false);
         assert_eq!(m.row_count(), 5);
+    }
+
+    #[test]
+    fn a_share_and_a_computer_have_a_parent_row_the_network_has_none() {
+        let mut m = PanelModel::default();
+        for (path, rows) in [(r"\\srv\c$", 2), (r"\\srv", 2), (r"\\", 1)] {
+            m.reset(WPath::parse(path).unwrap(), vec![e("a", 1, true)]);
+            assert_eq!(m.row_count(), rows, "{path}");
+        }
     }
 
     #[test]

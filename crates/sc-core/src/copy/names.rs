@@ -82,6 +82,12 @@ pub fn resolve_target(
         return Err("nothing to copy".to_string());
     };
 
+    // The network and a computer list computers and shares; nothing can go into them.
+    if let Target::Into(p) | Target::As(p) = &target
+        && p.net_level().is_some()
+    {
+        return Err("the network or a computer is not a folder: pick one of its shares".into());
+    }
     // The engine creates these names through `\\?\`, which would keep `x.`, `x ` or `con`
     // as typed: refuse them here.
     if let Target::Into(p) | Target::As(p) = &target
@@ -242,6 +248,21 @@ mod tests {
         }
         let r = resolve_target("D:\\x\\con\\", &p("C:\\a"), &src, &no_dirs);
         assert!(r.unwrap_err().contains("\"con\""), "names the component");
+    }
+
+    #[test]
+    fn the_network_and_a_computer_are_no_target() {
+        let src = [p("C:\\a\\f.txt")];
+        for t in ["\\\\", "\\\\srv", "\\\\srv\\"] {
+            let r = resolve_target(t, &p("C:\\a"), &src, &no_dirs);
+            assert!(r.is_err(), "{t}: {r:?}");
+        }
+        let share = resolve_target("\\\\srv\\c$\\", &p("C:\\a"), &src, &no_dirs);
+        assert_eq!(
+            share,
+            Ok(Target::Into(p("\\\\srv\\c$"))),
+            "a share is a folder"
+        );
     }
 
     #[test]

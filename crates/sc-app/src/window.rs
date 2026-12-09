@@ -49,7 +49,7 @@ use sc_core::format::{attr_string, group_thousands, short_size};
 use sc_core::listing::{ListEvent, ListRequest, spawn_listing};
 use sc_core::mask::MaskSet;
 use sc_core::panel::{PanelModel, Row};
-use sc_core::path::WPath;
+use sc_core::path::{NetLevel, WPath};
 use sc_core::portable::{self, LocationKind, SettingsLocation};
 use sc_core::settings::{
     PanelSession, Settings, TabSession, ThemeMode, WindowPlacement, push_copy_history,
@@ -501,6 +501,7 @@ impl TabState {
             return t.clone();
         }
         match self.shown_path() {
+            Some(p) if p.net_level() == Some(NetLevel::Network) => "Network".into(),
             Some(p) => match p.parent() {
                 Some((_, name)) => String::from_utf16_lossy(&name),
                 None => p.to_string().trim_end_matches('\\').to_string(),
@@ -2333,38 +2334,23 @@ impl MainWindow {
         None
     }
 
-    /// A drive button: the drive's last folder in this panel (its root for the drive
-    /// already shown); the network button asks for a share.
+    /// A drive button (or Alt+F1/F2): see `drive_target` for the folder it opens; the
+    /// network button asks for a share.
     fn drive_click(&self, idx: usize, slot: DriveSlot) {
         match slot {
-            DriveSlot::Network => {
-                let Some(text) = self.ask(
-                    "Network share",
-                    r"Folder on a network share (\\server\share\folder):",
-                    r"\\",
-                    None,
-                ) else {
-                    return;
-                };
-                match WPath::parse(&text) {
-                    Some(p) => self.go(idx, p),
-                    None => self.set_error(idx, format!("Not a valid path: {text}")),
-                }
-            }
+            // The network, as in Total Commander: its computers, then their shares.
+            DriveSlot::Network => self.go(idx, WPath::network()),
             DriveSlot::Drive(letter) => {
-                let Some(root) = WPath::parse(&format!("{letter}:\\")) else {
-                    return;
-                };
-                let target = if self.current_slot(idx) == Some(slot) {
-                    root
-                } else {
-                    self.panels[idx]
-                        .last_dir
-                        .borrow()
-                        .get(&letter)
-                        .cloned()
-                        .unwrap_or(root)
-                };
+                let other = self.panels[1 - idx]
+                    .try_st()
+                    .and_then(|st| st.disk_folder());
+                let last = self.panels[idx].last_dir.borrow().get(&letter).cloned();
+                let target = drive_target(
+                    letter,
+                    self.current_slot(idx) == Some(slot),
+                    other.as_ref(),
+                    last.as_ref(),
+                );
                 self.navigate(
                     idx,
                     target,
@@ -2384,7 +2370,17 @@ impl MainWindow {
     /// first result arrives (or, for a quiet refresh, until the listing is complete).
     fn navigate(&self, idx: usize, path: WPath, opts: NavOpts) {
         self.cancel_opening(idx);
-        let archive = self.archive_location(&path);
+        let net = path.net_level();
+        let archive = if net.is_some() {
+            None
+        } else {
+            self.archive_location(&path)
+        };
+        let visited = if net == Some(NetLevel::Network) {
+            self.visited_computers()
+        } else {
+            Vec::new()
+        };
         let index_slot = IndexSlot::default();
         let request = {
             let hide = !self.settings.borrow().show_hidden;
@@ -2423,6 +2419,9 @@ impl MainWindow {
         let (cancel, request) = request;
         let hwnd_raw = self.hwnd().0 as isize;
         match archive {
+            None if net.is_some() => {
+                spawn_network_listing(request, visited, self.tx.clone(), hwnd_raw);
+            }
             Some(loc) => {
                 let password = self.password_for(&loc.archive);
                 spawn_archive_listing(
@@ -2500,6 +2499,9 @@ impl MainWindow {
 
     /// Inside an archive that is not a zip: says so and returns true (nothing is changed).
     fn refuse_unless_zip(&self, idx: usize) -> bool {
+        if self.refuse_in_network(idx) {
+            return true;
+        }
         if self.panels[idx].st().archive.is_none() || self.zip_panel(idx).is_some() {
             return false;
         }
@@ -3130,8 +3132,49 @@ impl MainWindow {
         }
     }
 
+    /// Says so and returns true when panel `idx` shows the network or a computer: they
+    /// list computers and shares, which no file operation takes.
+    fn refuse_in_network(&self, idx: usize) -> bool {
+        let net = self.panels[idx]
+            .st()
+            .model
+            .path()
+            .is_some_and(|p| p.net_level().is_some());
+        if net {
+            self.set_error(idx, NETWORK_READ_ONLY_TEXT.to_string());
+        }
+        net
+    }
+
+    /// Computers this session has shown in either panel (tabs and their history), for the
+    /// network place: where discovery is off, they are what it can offer.
+    fn visited_computers(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for panel in &self.panels {
+            let Ok(tabs) = panel.tabs.try_borrow() else {
+                continue;
+            };
+            let paths = tabs.iter().flat_map(|t| {
+                t.shown_path()
+                    .into_iter()
+                    .chain(t.history.iter().map(|(p, _)| p))
+            });
+            for p in paths {
+                if let Some(name) = sc_core::network::computer_of(&p.to_string())
+                    && !names.iter().any(|n| n.eq_ignore_ascii_case(&name))
+                {
+                    names.push(name);
+                }
+            }
+        }
+        names
+    }
+
     /// Shows "Archives are read-only" and returns true when panel `idx` is inside one.
     fn refuse_in_archive(&self, idx: usize) -> bool {
+        if self.refuse_in_network(idx) {
+            return true;
+        }
         if self.panels[idx].st().archive.is_none() {
             return false;
         }
@@ -3510,6 +3553,14 @@ impl MainWindow {
                 if remarked {
                     listview::invalidate(list);
                 }
+                let empty_network = {
+                    let st = panel.st();
+                    st.model.path().and_then(|p| p.net_level()) == Some(NetLevel::Network)
+                        && st.model.entries().is_empty()
+                };
+                if empty_network {
+                    self.set_error(idx, NETWORK_EMPTY_TEXT.to_string());
+                }
                 self.focus_pending_name(idx);
                 let top = {
                     let mut st = panel.st_mut();
@@ -3699,7 +3750,8 @@ impl MainWindow {
         self.next_watch_id.set(id);
         let path = {
             let mut st = self.panels[idx].st_mut();
-            if st.feed.is_some() || st.archive.is_some() {
+            let net = st.model.path().is_some_and(|p| p.net_level().is_some());
+            if st.feed.is_some() || st.archive.is_some() || net {
                 st.watcher = None;
                 return;
             }
@@ -3828,7 +3880,8 @@ impl MainWindow {
             self.go(idx, root); // leave the search results for their root folder
             return;
         }
-        let up = self.panels[idx].st().model.path().and_then(|p| p.parent());
+        // Above a share root its computer, above a computer the network (`WPath::up`).
+        let up = self.panels[idx].st().model.path().and_then(|p| p.up());
         if let Some((parent, name)) = up {
             self.navigate(
                 idx,
@@ -3987,9 +4040,9 @@ impl MainWindow {
         };
         if (1..=26).contains(&cmd) {
             let letter = char::from(b'A' + (cmd - 1) as u8);
-            if let Some(root) = WPath::parse(&format!("{letter}:\\")) {
-                self.go(idx, root);
-            }
+            // The same folder as the drive's button would open (it activates the panel).
+            self.drive_click(idx, DriveSlot::Drive(letter));
+            return;
         }
         self.activate(idx);
     }
@@ -4398,6 +4451,9 @@ impl MainWindow {
 
     /// Alt+Shift+Enter (all folders in the panel) or F3 on a folder (`names`).
     fn calc_dir_sizes(&self, idx: usize, names: Option<Vec<Vec<u16>>>) {
+        if self.refuse_in_network(idx) {
+            return;
+        }
         let panel = &self.panels[idx];
         let request = {
             let mut st = panel.st_mut();
@@ -5168,6 +5224,9 @@ impl MainWindow {
     fn copy_or_move(&self, idx: usize, is_move: bool) {
         if self.exiting.get() {
             return; // exit is waiting for the running jobs to stop
+        }
+        if self.refuse_in_network(idx) {
+            return;
         }
         let Some((base, names)) = self.selection(idx) else {
             return;
@@ -6513,6 +6572,15 @@ impl MainWindow {
                 self.panels[idx].st_mut().error = Some(format!("cd: not a valid path: {target}"));
                 self.invalidate_chrome(idx);
             }
+            // A full path to a folder typed alone (`\\server\c$\Windows`, `D:\Work`) opens
+            // in the panel, as in TC, instead of in Explorer. Shift+Enter still runs it.
+            Command::Run { .. }
+                if !keep_open
+                    && let Some(path) = command::folder_typed_alone(&line)
+                    && wpath_is_dir(&path) =>
+            {
+                self.go(idx, path)
+            }
             Command::Run { program, args } => {
                 // A folder inside an archive is no working folder: the archive's is.
                 let disk = self.panels[idx].st().disk_folder().unwrap_or(dir);
@@ -7522,6 +7590,93 @@ fn spawn_archive_listing(
     }
 }
 
+/// What the network place shows when it finds no computer.
+const NETWORK_EMPTY_TEXT: &str = "No computers found (network discovery may be off). \
+                                  Type \\\\computer or \\\\computer\\share in the command line.";
+
+const NETWORK_READ_ONLY_TEXT: &str =
+    "The network and computers list places, not files: open a share to work with files";
+
+/// Lists the network (its computers: found by discovery, of connected drives, and
+/// `visited` this session) or a computer (its shares) on a worker thread, like a folder:
+/// the result comes back as list events, checked against the tab's generation.
+fn spawn_network_listing(
+    req: ListRequest,
+    visited: Vec<String>,
+    tx: std::sync::mpsc::Sender<ListEvent>,
+    hwnd_raw: isize,
+) {
+    let ListRequest {
+        tag,
+        generation,
+        path,
+        current,
+        ..
+    } = req;
+    let fail_tx = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("sc-network-list".into())
+        .spawn(move || {
+            let listed = match path.net_level() {
+                Some(NetLevel::Network) => {
+                    let _com = ComApartment::init_sta();
+                    let mut names = sc_shell::network::computers().unwrap_or_default();
+                    for n in sc_core::network::connected_computers()
+                        .into_iter()
+                        .chain(visited)
+                    {
+                        if !names.iter().any(|m| m.eq_ignore_ascii_case(&n)) {
+                            names.push(n);
+                        }
+                    }
+                    const ATTR_DIRECTORY: u32 = 0x10;
+                    Ok(names
+                        .iter()
+                        .map(|n| {
+                            let wide: Vec<u16> = n.encode_utf16().collect();
+                            Entry::new(&wide, 0, 0, ATTR_DIRECTORY)
+                        })
+                        .collect())
+                }
+                _ => sc_core::network::shares(&path),
+            };
+            if current.load(Ordering::Acquire) != generation {
+                return;
+            }
+            let events = match listed {
+                Ok(entries) => vec![
+                    ListEvent::Batch {
+                        tag,
+                        generation,
+                        entries,
+                    },
+                    ListEvent::Done { tag, generation },
+                ],
+                Err(hresult) => vec![ListEvent::Failed {
+                    tag,
+                    generation,
+                    hresult,
+                }],
+            };
+            for ev in events {
+                if tx.send(ev).is_ok() {
+                    post(hwnd_raw, WM_APP_LISTING, 0, 0);
+                }
+            }
+        });
+    if spawned.is_err() {
+        const E_OUTOFMEMORY: i32 = 0x8007_000E_u32 as i32;
+        let failed = ListEvent::Failed {
+            tag,
+            generation,
+            hresult: E_OUTOFMEMORY,
+        };
+        if fail_tx.send(failed).is_ok() {
+            post(hwnd_raw, WM_APP_LISTING, 0, 0);
+        }
+    }
+}
+
 /// PostMessageW from any thread with a window handle carried as isize.
 fn post(hwnd_raw: isize, msg: u32, wparam: usize, lparam: isize) {
     // SAFETY: PostMessageW is thread-safe; a stale HWND after shutdown just fails.
@@ -7886,6 +8041,28 @@ fn wpath_is_dir(path: &WPath) -> bool {
     attrs != INVALID_FILE_ATTRIBUTES && attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0
 }
 
+/// The folder a drive button opens in a panel, as in Total Commander: the root for the
+/// drive the panel already shows; else the folder the other panel shows on that drive
+/// (`other`, on disk); else the panel's own last folder there; else the root.
+fn drive_target(
+    letter: char,
+    shows_this_drive: bool,
+    other: Option<&WPath>,
+    last_here: Option<&WPath>,
+) -> WPath {
+    let root = WPath::parse(&format!("{}:\\", letter.to_ascii_uppercase()))
+        .expect("a drive root is a valid path");
+    if shows_this_drive {
+        return root;
+    }
+    let on_drive = |p: &&WPath| drive_letter(p).is_some_and(|d| d.eq_ignore_ascii_case(&letter));
+    other
+        .filter(on_drive)
+        .or(last_here)
+        .cloned()
+        .unwrap_or(root)
+}
+
 /// The last component of `path` (an archive's file name, say), or the whole path for a
 /// root.
 fn leaf_name(path: &WPath) -> String {
@@ -8097,6 +8274,29 @@ mod tests {
         // A plain navigation puts the cursor where it was asked to and marks nothing.
         let (focus, marks) = restore_after(Some(w("x")), false, true, Some(w("B")), set(&["A"]));
         assert_eq!((focus, marks), (Some(w("x")), None));
+    }
+
+    #[test]
+    fn a_drive_opens_the_folder_the_other_panel_shows_there() {
+        let p = |s: &str| WPath::parse(s).unwrap();
+        let other = p(r"D:\Work\src");
+        let last = p(r"D:\Old");
+        // Like Total Commander: the other panel's folder on that drive comes first.
+        assert_eq!(drive_target('D', false, Some(&other), Some(&last)), other);
+        assert_eq!(drive_target('d', false, Some(&other), None), other);
+        // The other panel is on another drive: this panel's last folder there, else root.
+        let elsewhere = p(r"C:\Users");
+        assert_eq!(
+            drive_target('D', false, Some(&elsewhere), Some(&last)),
+            last
+        );
+        assert_eq!(drive_target('D', false, Some(&elsewhere), None), p(r"D:\"));
+        assert_eq!(drive_target('D', false, None, None), p(r"D:\"));
+        // The drive this panel already shows: its root, as before.
+        assert_eq!(
+            drive_target('D', true, Some(&other), Some(&last)),
+            p(r"D:\")
+        );
     }
 
     #[test]
