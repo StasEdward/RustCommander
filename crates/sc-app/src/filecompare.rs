@@ -1,8 +1,9 @@
 //! Ctrl+Shift+F3: two files side by side, as text (a line diff) or hex (by offset).
 //!
 //! The window opens at once; the files are loaded and compared on a worker thread (Esc
-//! closes the window and stops it). Files are loaded like in the viewer (memory-mapped, or
-//! a bounded snapshot of a file open for writing elsewhere). Text mode needs both files
+//! closes the window and stops it). Files are loaded like in the viewer (memory-mapped from
+//! internal disks, otherwise read into memory up to a limit; a file open for writing
+//! elsewhere is a snapshot). Text mode needs both files
 //! decoded in memory, so it is offered up to `TEXT_LIMIT` bytes per file; larger or binary
 //! files open in hex, and the status line says why.
 //!
@@ -12,7 +13,7 @@
 use crate::darkmode::DarkMode;
 use crate::theme::Theme;
 use crate::util::{app_icons, scale, wide};
-use crate::viewer::{self, Data, Encoding};
+use crate::viewer::{self, Data, Encoding, Part};
 use sc_core::filediff::{self, DIFF_DEADLINE, Row};
 use sc_core::format::group_thousands;
 use sc_core::path::WPath;
@@ -62,7 +63,7 @@ enum NoText {
 struct Side {
     data: Data,
     file_size: u64,
-    snapshot: bool,
+    part: Part,
     encoding: Encoding,
     no_text: Option<NoText>,
     /// Decoded text and its lines as (start, end) in `text` (text mode only).
@@ -228,7 +229,7 @@ fn first_row(mode: Mode, rows: &[Row], first_diff: Option<usize>) -> Option<usiz
 }
 
 fn load_side(path: &WPath) -> Result<Side, String> {
-    let (data, file_size, snapshot) = viewer::load(path)?;
+    let (data, file_size, part) = viewer::load(path)?;
     let (encoding, start) = viewer::detect_encoding(data.bytes());
     let binary = encoding != Encoding::Utf16 && data.bytes().iter().take(64 << 10).any(|&b| b == 0);
     let no_text = if binary {
@@ -241,7 +242,7 @@ fn load_side(path: &WPath) -> Result<Side, String> {
     let mut side = Side {
         data,
         file_size,
-        snapshot,
+        part,
         encoding,
         no_text,
         text: Vec::new(),
@@ -272,7 +273,7 @@ fn compute(a: &WPath, b: &WPath, cancel: &AtomicBool) -> Result<Option<Loaded>, 
     else {
         return Ok(None);
     };
-    let identical = first_diff.is_none() && !sa.snapshot && !sb.snapshot;
+    let identical = first_diff.is_none() && sa.part == Part::Whole && sb.part == Part::Whole;
     let no_text = sa.no_text.or(sb.no_text);
     let (rows, approximate) = if no_text.is_none() {
         let la: Vec<&[u16]> = (0..sa.lines.len()).map(|i| sa.line(i)).collect();
@@ -705,8 +706,8 @@ fn paint(c: &Compare, hwnd: HWND) {
             let mut t = path.to_string();
             if let Some(s) = side {
                 t.push_str(&format!("  ({} bytes)", group_thousands(s.file_size)));
-                if s.snapshot {
-                    t.push_str("  snapshot: open for writing elsewhere");
+                if let Some(note) = viewer::part_note(s.part) {
+                    t.push_str(&format!("  {note}"));
                 }
             }
             let t: Vec<u16> = t.encode_utf16().collect();

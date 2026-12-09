@@ -1,10 +1,15 @@
-//! F3 quick viewer: text or hex view of a file, memory-mapped.
+//! F3 quick viewer: text or hex view of a file, memory-mapped where that is safe.
 //!
-//! Safety of the mapping: the file is opened without FILE_SHARE_WRITE, so no other
-//! process can open it for writing (and truncate it under the mapping, which would
-//! crash us with an in-page error) while it is mapped. A file that another process is
-//! already writing (a live log) cannot be opened that way; it is then read into memory
-//! instead, up to `SNAPSHOT_LIMIT` bytes, and the status line says so.
+//! Safety of the mapping: reading a mapped page that cannot be fetched raises
+//! `EXCEPTION_IN_PAGE_ERROR`, which ends the whole process (copies running included).
+//! Pages fail to come in when the disk goes away: a removed USB stick or disk, a lost
+//! network share, a cloud placeholder that cannot be downloaded. So only files on internal
+//! fixed disks are mapped (`sc_core::storage::may_map`); there a file cannot be cut short
+//! under the view either, as Windows refuses to truncate a file that has a mapped view,
+//! and writes by others show up in it coherently. Every other file is read into memory,
+//! up to `SNAPSHOT_LIMIT` bytes. A file another process is writing (a live log) is never
+//! mapped: it is read the same way, as a snapshot. The status line says when the view
+//! does not hold the whole file.
 //!
 //! Keys: Esc or F3 closes, H (or Tab) switches text/hex, arrows, PgUp/PgDn, Home/End,
 //! mouse wheel.
@@ -70,6 +75,17 @@ impl Encoding {
     }
 }
 
+/// How much of the file a `Data` holds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Part {
+    /// All of it: mapped, or read while nobody could write it.
+    Whole,
+    /// A copy of a file that is open for writing elsewhere (at most `SNAPSHOT_LIMIT`).
+    Snapshot,
+    /// Its first `SNAPSHOT_LIMIT` bytes: a large file on a disk it is not mapped from.
+    Head,
+}
+
 pub(crate) enum Data {
     Empty,
     Mapped {
@@ -89,8 +105,9 @@ impl Data {
     pub(crate) fn bytes(&self) -> &[u8] {
         match self {
             Data::Empty => &[],
-            // SAFETY: the view maps `len` readable bytes and lives as long as `self`;
-            // no other process can write the file (see the module docs).
+            // SAFETY: the view maps `len` readable bytes and lives as long as `self`.
+            // The file cannot be truncated below it, and it is mapped only from a disk
+            // that does not go away under it (see the module docs).
             Data::Mapped { view, len, .. } => unsafe {
                 std::slice::from_raw_parts(view.Value as *const u8, *len)
             },
@@ -122,9 +139,9 @@ pub struct ViewerColors {
 
 struct Viewer {
     data: Data,
-    /// File size on disk (data may be a shorter snapshot).
+    /// File size on disk (data may hold less, see `part`).
     file_size: u64,
-    snapshot: bool,
+    part: Part,
     encoding: Encoding,
     /// Byte offset where text starts (after a BOM).
     text_start: usize,
@@ -325,8 +342,83 @@ pub(crate) fn detect_encoding(bytes: &[u8]) -> (Encoding, usize) {
     (Encoding::Ansi, 0)
 }
 
-/// Opens the file: memory-mapped if nobody writes it, otherwise a bounded snapshot.
-pub(crate) fn load(path: &WPath) -> Result<(Data, u64, bool), String> {
+/// Opens the file: memory-mapped where that is safe and nobody writes it, otherwise read
+/// into memory up to `SNAPSHOT_LIMIT` bytes.
+pub(crate) fn load(path: &WPath) -> Result<(Data, u64, Part), String> {
+    load_with(path, &safe_to_map, SNAPSHOT_LIMIT)
+}
+
+/// What the status line says about data that is not the whole file as it is now.
+pub(crate) fn part_note(part: Part) -> Option<String> {
+    let mb = SNAPSHOT_LIMIT >> 20;
+    match part {
+        Part::Whole => None,
+        Part::Snapshot => Some(format!(
+            "Snapshot (file is open for writing elsewhere; first {mb} MB)"
+        )),
+        Part::Head => Some(format!(
+            "First {mb} MB only (removable or network disk: read into memory)"
+        )),
+    }
+}
+
+/// The display form of a final path from `GetFinalPathNameByHandleW` (`\\?\C:\x`,
+/// `\\?\UNC\srv\share\x`).
+fn display_path(final_path: &[u16]) -> Option<WPath> {
+    let s = String::from_utf16_lossy(final_path);
+    let plain = match s.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => s.strip_prefix(r"\\?\").unwrap_or(&s).to_string(),
+    };
+    WPath::parse(&plain)
+}
+
+/// Whether the open file `file` may be mapped: decided on its final path (links resolved,
+/// so a link to a share is a share) and its attributes (cloud placeholders are not).
+fn safe_to_map(file: HANDLE) -> bool {
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_NAME_NORMALIZED, GETFINALPATHNAMEBYHANDLE_FLAGS,
+        GetFileInformationByHandle, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+    };
+    let mut buf = vec![0u16; 1024];
+    loop {
+        // SAFETY: valid handle; buf is writable for its length.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                file,
+                &mut buf,
+                GETFINALPATHNAMEBYHANDLE_FLAGS(FILE_NAME_NORMALIZED.0 | VOLUME_NAME_DOS.0),
+            )
+        } as usize;
+        if n == 0 {
+            return false;
+        }
+        if n < buf.len() {
+            buf.truncate(n);
+            break;
+        }
+        buf.resize(n + 1, 0);
+    }
+    let Some(path) = display_path(&buf) else {
+        return false;
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: valid handle and out pointer.
+    if unsafe { GetFileInformationByHandle(file, &mut info) }.is_err() {
+        return false;
+    }
+    sc_core::storage::may_map(
+        &sc_core::storage::volume_facts(&path),
+        info.dwFileAttributes,
+    )
+}
+
+/// `load` with the mapping decision and the in-memory limit given.
+pub(crate) fn load_with(
+    path: &WPath,
+    may_map: &dyn Fn(HANDLE) -> bool,
+    limit: u64,
+) -> Result<(Data, u64, Part), String> {
     let ext = path.to_extended();
     let open = |share| {
         // SAFETY: NUL-terminated path; the handle is closed by the caller.
@@ -343,7 +435,7 @@ pub(crate) fn load(path: &WPath) -> Result<(Data, u64, bool), String> {
         }
     };
     let err = |e: windows::core::Error| e.message().trim_end().to_string();
-    let (file, snapshot) = match open(FILE_SHARE_READ | FILE_SHARE_DELETE) {
+    let (file, live) = match open(FILE_SHARE_READ | FILE_SHARE_DELETE) {
         Ok(h) => (h, false),
         Err(_) => (
             open(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).map_err(err)?,
@@ -365,10 +457,10 @@ pub(crate) fn load(path: &WPath) -> Result<(Data, u64, bool), String> {
     unsafe { GetFileSizeEx(file.0, &mut size) }.map_err(err)?;
     let size = size.max(0) as u64;
     if size == 0 {
-        return Ok((Data::Empty, 0, false));
+        return Ok((Data::Empty, 0, Part::Whole));
     }
-    if snapshot {
-        let want = size.min(SNAPSHOT_LIMIT) as usize;
+    if live || !may_map(file.0) {
+        let want = size.min(limit) as usize;
         let mut buf = vec![0u8; want];
         let mut got = 0usize;
         while got < want {
@@ -383,7 +475,14 @@ pub(crate) fn load(path: &WPath) -> Result<(Data, u64, bool), String> {
             got += n as usize;
         }
         buf.truncate(got);
-        return Ok((Data::Owned(buf), size, true));
+        let part = if live {
+            Part::Snapshot
+        } else if (got as u64) < size {
+            Part::Head
+        } else {
+            Part::Whole
+        };
+        return Ok((Data::Owned(buf), size, part));
     }
     let len = usize::try_from(size).map_err(|_| "file too large".to_string())?;
     // SAFETY: valid file handle; a read-only mapping of the whole file. The mapping
@@ -397,7 +496,7 @@ pub(crate) fn load(path: &WPath) -> Result<(Data, u64, bool), String> {
             let _ = CloseHandle(mapping);
             return Err(err(e));
         }
-        Ok((Data::Mapped { mapping, view, len }, size, false))
+        Ok((Data::Mapped { mapping, view, len }, size, Part::Whole))
     }
 }
 
@@ -427,7 +526,7 @@ fn register() {
 /// Opens a viewer window for `path`. Returns a message if the file cannot be read.
 pub fn open(owner: HWND, path: &WPath, theme: &Theme, dark: &DarkMode) -> Result<(), String> {
     register();
-    let (data, file_size, snapshot) = load(path)?;
+    let (data, file_size, part) = load(path)?;
     let (encoding, text_start) = detect_encoding(data.bytes());
     let binary = encoding == Encoding::Ansi && data.bytes().iter().take(8192).any(|&b| b == 0);
     let mode = if file_size > TEXT_DEFAULT_LIMIT || binary {
@@ -439,7 +538,7 @@ pub fn open(owner: HWND, path: &WPath, theme: &Theme, dark: &DarkMode) -> Result
     let viewer = Box::new(Viewer {
         data,
         file_size,
-        snapshot,
+        part,
         encoding,
         text_start,
         mode: Cell::new(mode),
@@ -673,13 +772,9 @@ fn paint(v: &Viewer, hwnd: HWND) {
             group_thousands(v.file_size),
             mode,
             pct,
-            if v.snapshot {
-                format!(
-                    "Snapshot (file is open for writing elsewhere; first {} MB)   ",
-                    SNAPSHOT_LIMIT >> 20
-                )
-            } else {
-                String::new()
+            match part_note(v.part) {
+                Some(note) => format!("{note}   "),
+                None => String::new(),
             }
         );
         let s: Vec<u16> = status.encode_utf16().collect();
@@ -880,6 +975,76 @@ unsafe extern "system" fn wnd_proc(
 mod tests {
     use super::*;
 
+    struct TempFile(std::path::PathBuf);
+    impl TempFile {
+        fn new(tag: &str, data: &[u8]) -> TempFile {
+            let p = std::env::temp_dir().join(format!("sc_viewer_{tag}_{}", std::process::id()));
+            std::fs::write(&p, data).unwrap();
+            TempFile(p)
+        }
+        fn w(&self) -> WPath {
+            WPath::parse(&self.0.to_string_lossy()).unwrap()
+        }
+    }
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn file_on_a_disk_safe_to_map_is_mapped() {
+        let f = TempFile::new("map", b"0123456789");
+        let (data, size, part) = load_with(&f.w(), &|_| true, 1 << 20).unwrap();
+        assert!(matches!(data, Data::Mapped { .. }));
+        assert_eq!(data.bytes(), b"0123456789");
+        assert_eq!((size, part), (10, Part::Whole));
+    }
+
+    #[test]
+    fn file_on_another_disk_is_read_into_memory() {
+        let f = TempFile::new("read", b"0123456789");
+        let (data, size, part) = load_with(&f.w(), &|_| false, 1 << 20).unwrap();
+        assert!(matches!(data, Data::Owned(_)), "never mapped");
+        assert_eq!(data.bytes(), b"0123456789");
+        assert_eq!((size, part), (10, Part::Whole));
+    }
+
+    #[test]
+    fn large_file_on_another_disk_shows_its_beginning() {
+        let f = TempFile::new("head", b"0123456789");
+        let (data, size, part) = load_with(&f.w(), &|_| false, 4).unwrap();
+        assert_eq!(data.bytes(), b"0123");
+        assert_eq!((size, part), (10, Part::Head));
+    }
+
+    #[test]
+    fn file_open_for_writing_elsewhere_is_a_snapshot() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = TempFile::new("live", b"0123456789");
+        let _writer = std::fs::OpenOptions::new()
+            .write(true)
+            .share_mode(0x1 | 0x2) // read | write
+            .open(&f.0)
+            .unwrap();
+        let (data, _, part) = load_with(&f.w(), &|_| true, 1 << 20).unwrap();
+        assert!(matches!(data, Data::Owned(_)), "never mapped");
+        assert_eq!(part, Part::Snapshot);
+    }
+
+    #[test]
+    fn final_paths_as_display_paths() {
+        let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        assert_eq!(
+            display_path(&w(r"\\?\C:\a\b.txt")),
+            WPath::parse(r"C:\a\b.txt")
+        );
+        assert_eq!(
+            display_path(&w(r"\\?\UNC\srv\share\b.txt")),
+            WPath::parse(r"\\srv\share\b.txt")
+        );
+    }
+
     #[test]
     fn encodings() {
         assert!(matches!(
@@ -915,7 +1080,7 @@ mod tests {
         Viewer {
             data: Data::Owned(bytes.to_vec()),
             file_size: bytes.len() as u64,
-            snapshot: false,
+            part: Part::Whole,
             encoding,
             text_start,
             mode: Cell::new(Mode::Text),
