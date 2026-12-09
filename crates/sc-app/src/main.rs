@@ -30,6 +30,8 @@ mod listview;
 #[cfg(windows)]
 mod menu;
 #[cfg(windows)]
+mod programs;
+#[cfg(windows)]
 mod search;
 #[cfg(windows)]
 mod tabs;

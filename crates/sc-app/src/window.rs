@@ -27,6 +27,7 @@ use crate::icons::Icons;
 use crate::inline_edit;
 use crate::listview::{self, COL_ATTR, COL_DATE, COL_EXT, COL_NAME, COL_SIZE};
 use crate::menu::{self, Cmd};
+use crate::programs;
 use crate::search::{self, Feed, WM_APP_SEARCH_FEED, WM_APP_SEARCH_GOTO};
 use crate::tabs;
 use crate::theme::Theme;
@@ -7165,14 +7166,22 @@ fn stat_entry(base: &WPath, name: &[u16]) -> Option<Entry> {
     Some(Entry::new(name, size, mtime, data.dwFileAttributes))
 }
 
-/// Starts `program` with `args` on a separate thread (ShellExecute can block). Windows
-/// shows its own error message if the program cannot be started.
+/// Starts `program` (F4's editor) with `args` on a separate thread (ShellExecute can
+/// block), by its full path: a bare name is never looked up in `dir`, the folder of the
+/// file being edited (see `programs`). Windows shows its own error message if the
+/// program cannot be started.
 fn run_program(program: String, args: String, dir: Option<WPath>) {
     let _ = std::thread::Builder::new()
         .name("sc-run".into())
         .spawn(move || {
             let _com = ComApartment::init_sta();
-            let program = wide(&program);
+            let Some(full) = programs::locate(&program, None) else {
+                error_box(&format!(
+                    "Cannot find the editor {program}.\nGive its full path in the settings."
+                ));
+                return;
+            };
+            let program = wide(&full);
             let args = wide(&args);
             let dir = dir.map(|d| d.to_wide_nul());
             // SAFETY: NUL-terminated strings that outlive the call.
@@ -7260,8 +7269,12 @@ fn shell_execute(file: &str, params: &str, dir: &WPath, show_errors: bool) -> Re
 }
 
 /// Starts a command line program in `dir` on a separate thread (ShellExecute can block).
-/// A program that cannot be found is retried as a cmd.exe command (`dir`, `echo`, ...),
-/// in a console that stays open so the output can be read. `keep_open` goes there directly.
+/// The program is started by its full path: a bare name from the system folders, `PATH`
+/// or App Paths, never from `dir`, where a file of that name may have been planted; only
+/// a name with a folder part (`.\tool`) is taken from `dir`. A URL or protocol
+/// (`https:`, `ms-settings:`) is handed to the shell as typed. Anything else is retried as
+/// a cmd.exe command (`dir`, `echo`, ...), in a console that stays open so the output can
+/// be read. `keep_open` goes there directly.
 fn launch(program: String, args: String, line: String, dir: WPath, keep_open: bool) {
     const NOT_FOUND: [u32; 2] = [0x8007_0002, 0x8007_0003]; // file / path not found
     const CANCELLED: u32 = 0x8007_04C7; // ERROR_CANCELLED (UAC prompt refused)
@@ -7269,34 +7282,24 @@ fn launch(program: String, args: String, line: String, dir: WPath, keep_open: bo
         .name("sc-cmdline".into())
         .spawn(move || {
             let _com = ComApartment::init_sta();
-            if !keep_open {
-                // A program given relative to the panel folder ("tool.exe", "bin\x.exe"):
-                // ShellExecute would look in our own current directory instead.
-                let program = match command::resolve_dir(&dir, &program) {
-                    Some(p) if WPath::parse(&program).is_none() && path_exists(&p) => p.to_string(),
-                    _ => program,
-                };
+            let target = programs::locate(&program, Some(&dir))
+                .or_else(|| program.contains(':').then(|| program.clone()));
+            if let Some(program) = target.filter(|_| !keep_open) {
                 match shell_execute(&program, &args, &dir, false) {
                     Ok(()) => return,
                     Err(e) if NOT_FOUND.contains(&(e.code().0 as u32)) => {}
                     Err(e) if e.code().0 as u32 == CANCELLED => return,
                     Err(e) => {
                         // No association, access denied, ...: say so, no cmd.exe retry.
-                        let text = wide(&format!("Cannot start {program}:\n{}", e.message()));
-                        // SAFETY: NUL-terminated strings that outlive the call.
-                        unsafe {
-                            MessageBoxW(
-                                None,
-                                PCWSTR(text.as_ptr()),
-                                APP_TITLE,
-                                MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
-                            );
-                        }
+                        error_box(&format!("Cannot start {program}:\n{}", e.message()));
                         return;
                     }
                 }
             }
-            let shell = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_string());
+            let Some(shell) = programs::comspec() else {
+                error_box("Cannot find cmd.exe.");
+                return;
+            };
             let _ = shell_execute(&shell, &format!("/K {line}"), &dir, true);
         });
 }
@@ -7388,28 +7391,47 @@ fn desktop_folder() -> Option<WPath> {
 }
 
 /// Opens a console in `dir`: cmd.exe, or PowerShell 7 (pwsh.exe) if installed, else the
-/// Windows PowerShell 5.1 that ships with Windows.
+/// Windows PowerShell 5.1 that ships with Windows. Each is started by its full path, never
+/// looked up in `dir` (see `programs`).
 fn open_console(dir: WPath, powershell: bool) {
     let _ = std::thread::Builder::new()
         .name("sc-console".into())
         .spawn(move || {
             let _com = ComApartment::init_sta();
             if powershell {
-                if shell_execute("pwsh.exe", "-NoLogo", &dir, false).is_err() {
-                    let _ = shell_execute("powershell.exe", "-NoLogo", &dir, true);
+                let pwsh = programs::locate("pwsh.exe", None);
+                if pwsh.is_some_and(|p| shell_execute(&p, "-NoLogo", &dir, false).is_ok()) {
+                    return;
+                }
+                match programs::system_program(r"WindowsPowerShell\v1.0\powershell.exe") {
+                    Some(ps) => {
+                        let _ = shell_execute(&ps, "-NoLogo", &dir, true);
+                    }
+                    None => error_box("Cannot find PowerShell."),
                 }
             } else {
-                let shell = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_string());
-                let _ = shell_execute(&shell, "", &dir, true);
+                match programs::comspec() {
+                    Some(shell) => {
+                        let _ = shell_execute(&shell, "", &dir, true);
+                    }
+                    None => error_box("Cannot find cmd.exe."),
+                }
             }
         });
 }
 
-fn path_exists(path: &WPath) -> bool {
-    use windows::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
-    let p = path.to_extended();
-    // SAFETY: NUL-terminated path.
-    unsafe { GetFileAttributesW(PCWSTR(p.as_ptr())) != INVALID_FILE_ATTRIBUTES }
+/// An error message box of its own (for the worker threads that start programs).
+fn error_box(text: &str) {
+    let text = wide(text);
+    // SAFETY: NUL-terminated strings that outlive the call.
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            APP_TITLE,
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+        );
+    }
 }
 
 fn wpath_is_dir(path: &WPath) -> bool {

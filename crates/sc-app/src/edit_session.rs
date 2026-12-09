@@ -147,7 +147,8 @@ pub fn pending(sessions: &[Session]) -> usize {
 }
 
 /// Starts `editor "file"` in `dir` on a worker thread and calls `on_exit` there when its
-/// process ends (or could not be started).
+/// process ends (or could not be started). The editor is started by its full path, never
+/// looked up in `dir` (see `programs`).
 pub fn launch(
     editor: String,
     file: &WPath,
@@ -159,6 +160,10 @@ pub fn launch(
         .name("sc-edit".into())
         .spawn(move || {
             let _com = sc_shell::ComApartment::init_sta();
+            let Some(editor) = crate::programs::locate(&editor, None) else {
+                on_exit(Exit::Failed);
+                return;
+            };
             let program = wide(&editor);
             let args = wide(&args);
             let dir = dir.map(|d| d.to_wide_nul());

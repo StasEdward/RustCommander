@@ -17,6 +17,7 @@ pub mod mask;
 pub mod panel;
 pub mod path;
 pub mod portable;
+pub mod program;
 pub mod search;
 pub mod settings;
 pub mod sort;
