@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::dnd;
-use sc_shell::dnd::{self as shell_dnd, DropHandler};
+use sc_shell::dnd::{self as shell_dnd, AsyncDrop, DragFiles, DropHandler};
 use std::time::Duration;
 use windows::Win32::System::Ole::{
     DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
@@ -46,17 +46,31 @@ pub(super) struct PendingDrop {
     panel: usize,
     target: WPath,
     is_move: bool,
+    /// Effects the source allows: a copy-only source's files are never moved.
+    allowed: DROPEFFECT,
     /// A right-button drag from another program: ask Copy here / Move here first.
     ask: bool,
+    /// Keeps an asynchronous source's files until our job is done.
+    hold: Option<AsyncDrop>,
+}
+
+/// Where a drop at a point goes.
+struct DropSpot {
+    target: WPath,
+    /// The folder row highlighted (None: the panel's own folder).
+    row: Option<usize>,
+    /// The target is inside the archive the panel shows (not `..` at its root).
+    in_archive: bool,
 }
 
 /// The drop target of one list. `app` is the MainWindow, which outlives the list: the
-/// target is revoked when the list is destroyed, before the window state is dropped.
+/// registration is revoked when the list is destroyed, which also cuts off sources that
+/// still hold a proxy to us, before the window state is dropped.
 struct ListDropTarget {
     app: *const MainWindow,
     idx: usize,
-    /// The drag over us offers real files (checked once, at enter).
-    has_files: Cell<bool>,
+    /// The files the drag over us offers, as known at enter.
+    files: RefCell<DragFiles>,
     /// The drag is driven by the right button.
     right: Cell<bool>,
     last_scroll: Cell<Option<Instant>>,
@@ -70,18 +84,23 @@ impl ListDropTarget {
 
     fn effect_at(&self, keys: u32, pt: POINT, allowed: DROPEFFECT) -> DROPEFFECT {
         let app = self.app();
-        let Some((_, row)) = app.drop_target_ok(self.idx, pt, self.has_files.get()) else {
+        let effect = dnd::effect(dnd::wants_move(keys), allowed);
+        let spot = match self.files.try_borrow() {
+            Ok(files) if effect != DROPEFFECT_NONE => app.drop_target_ok(self.idx, pt, &files),
+            _ => None,
+        };
+        let Some(spot) = spot else {
             app.set_drop_hover(None);
             return DROPEFFECT_NONE;
         };
-        app.set_drop_hover(row.map(|r| (self.idx, r)));
-        dnd::effect(dnd::wants_move(keys), allowed)
+        app.set_drop_hover(spot.row.map(|r| (self.idx, r)));
+        effect
     }
 }
 
 impl DropHandler for ListDropTarget {
-    fn enter(&self, has_files: bool, keys: u32, pt: POINT, allowed: DROPEFFECT) -> DROPEFFECT {
-        self.has_files.set(has_files);
+    fn enter(&self, files: DragFiles, keys: u32, pt: POINT, allowed: DROPEFFECT) -> DROPEFFECT {
+        *self.files.borrow_mut() = files;
         self.right.set(dnd::right_button(keys));
         self.last_scroll.set(None);
         self.effect_at(keys, pt, allowed)
@@ -99,30 +118,37 @@ impl DropHandler for ListDropTarget {
     fn dropped(
         &self,
         paths: Option<Vec<Vec<u16>>>,
+        hold: Option<AsyncDrop>,
         keys: u32,
         pt: POINT,
         allowed: DROPEFFECT,
     ) -> DROPEFFECT {
         let app = self.app();
         app.set_drop_hover(None);
-        let Some((target, _)) = app.drop_target_ok(self.idx, pt, paths.is_some()) else {
+        let effect = dnd::effect(dnd::wants_move(keys), allowed);
+        if effect == DROPEFFECT_NONE {
+            return DROPEFFECT_NONE;
+        }
+        // The files are read now in any case: the refusal rules see them all.
+        let files = paths.clone().map_or(DragFiles::None, DragFiles::Paths);
+        let Some(spot) = app.drop_target_ok(self.idx, pt, &files) else {
             return DROPEFFECT_NONE;
         };
         let internal = app.drag_source.borrow().clone();
         let ask = internal.is_none() && self.right.get();
         let items = match (internal, paths) {
             (Some(items), _) => Dropped::Panel(items),
-            (None, Some(paths)) => {
-                Dropped::Files(paths.iter().filter_map(|p| WPath::parse_wide(p)).collect())
-            }
+            (None, Some(paths)) => Dropped::Files(parse_paths(&paths).unwrap_or_default()),
             (None, None) => return DROPEFFECT_NONE,
         };
         *app.pending_drop.borrow_mut() = Some(PendingDrop {
             items,
             panel: self.idx,
-            target,
-            is_move: dnd::wants_move(keys),
+            target: spot.target,
+            is_move: effect == DROPEFFECT_MOVE,
+            allowed,
             ask,
+            hold,
         });
         post(app.hwnd().0 as isize, WM_APP_DROP, 0, 0);
         // Copy as far as the source knows: the source never deletes anything because of
@@ -135,18 +161,36 @@ impl DropHandler for ListDropTarget {
     }
 }
 
+/// Dropped file paths, or None if any is unusable: not a full path, or a drive root
+/// (copying a whole drive is not something a drop should start).
+fn parse_paths(paths: &[Vec<u16>]) -> Option<Vec<WPath>> {
+    paths
+        .iter()
+        .map(|p| WPath::parse_wide(p).filter(|w| w.parent().is_some()))
+        .collect()
+}
+
 impl MainWindow {
     /// Makes the list of panel `idx` a drop target.
     pub(super) fn register_drop_target(&self, idx: usize) {
         let handler = ListDropTarget {
             app: self as *const Self,
             idx,
-            has_files: Cell::new(false),
+            files: RefCell::new(DragFiles::None),
             right: Cell::new(false),
             last_scroll: Cell::new(None),
         };
         // A failure only loses drops into this list.
-        let _ = shell_dnd::register_drop_target(self.panels[idx].list(), Box::new(handler));
+        let reg = shell_dnd::register_drop_target(self.panels[idx].list(), Box::new(handler));
+        *self.panels[idx].drop_reg.borrow_mut() = reg.ok();
+    }
+
+    /// Ends the list's drop target registration (WM_DESTROY of the list).
+    pub(super) fn revoke_drop_target(&self, idx: usize) {
+        let reg = self.panels[idx].drop_reg.borrow_mut().take();
+        if let Some(reg) = reg {
+            reg.revoke();
+        }
     }
 
     /// LVN_BEGINDRAG on `row` of panel `idx`: drags the marked items if the row is marked,
@@ -223,7 +267,7 @@ impl MainWindow {
 
     /// Where a drop at `pt` (screen) on panel `idx` goes, and the folder row it highlights:
     /// a folder row (or `..`) is the folder itself, anything else the panel's folder.
-    fn drop_target_at(&self, idx: usize, pt: POINT) -> Option<(WPath, Option<usize>)> {
+    fn drop_target_at(&self, idx: usize, pt: POINT) -> Option<DropSpot> {
         let list = self.panels[idx].list();
         let mut client = pt;
         // SAFETY: valid HWND and a local point.
@@ -232,62 +276,71 @@ impl MainWindow {
         }
         let st = self.panels[idx].try_st()?;
         let base = st.model.path()?.clone();
+        let in_archive = st.archive.is_some();
         if let Some((row, _)) = listview::hit_test(list, client) {
             match st.model.row(row) {
                 Some(Row::Parent) => {
                     if let Some((parent, _)) = base.parent() {
-                        return Some((parent, Some(row)));
+                        // `..` at an archive's root is the ordinary folder holding it.
+                        let at_root = st.archive.as_ref().is_some_and(|l| l.inner.is_empty());
+                        return Some(DropSpot {
+                            target: parent,
+                            row: Some(row),
+                            in_archive: in_archive && !at_root,
+                        });
                     }
                 }
                 Some(Row::Entry(_, e)) if e.is_dir() => {
-                    return Some((base.join(&e.name), Some(row)));
+                    return Some(DropSpot {
+                        target: base.join(&e.name),
+                        row: Some(row),
+                        in_archive,
+                    });
                 }
                 _ => {}
             }
         }
-        Some((base, None))
+        Some(DropSpot {
+            target: base,
+            row: None,
+            in_archive,
+        })
     }
 
-    /// `drop_target_at`, or None when nothing may be dropped there: no files offered, into
-    /// a dragged folder or the folder the items are in, into a non-zip archive, or between
-    /// two archives.
-    fn drop_target_ok(
-        &self,
-        idx: usize,
-        pt: POINT,
-        has_files: bool,
-    ) -> Option<(WPath, Option<usize>)> {
-        let (target, row) = self.drop_target_at(idx, pt)?;
+    /// `drop_target_at`, or None when nothing may be dropped there: no files offered, a
+    /// drive root among them, into a dragged folder or the folder the items are in, into a
+    /// non-zip archive, or between two archives.
+    fn drop_target_ok(&self, idx: usize, pt: POINT, files: &DragFiles) -> Option<DropSpot> {
+        let spot = self.drop_target_at(idx, pt)?;
         let drag = self.drag_source.try_borrow().ok()?;
-        if drag.is_none() && !has_files {
-            return None;
-        }
-        {
+        let (sources, source_archive) = match (drag.as_ref(), files) {
+            (Some(items), _) => (Some(items.sources()), items.archive.as_ref()),
+            (None, DragFiles::None) => return None,
+            // Rendered on demand: checked at the drop, when they are read.
+            (None, DragFiles::Unread) => (None, None),
+            (None, DragFiles::Paths(paths)) => (Some(parse_paths(paths)?), None),
+        };
+        if spot.in_archive {
             let st = self.panels[idx].try_st()?;
-            // The archive the target is in: only when the panel shows it (the row's folder is
-            // then inside the same archive).
-            if st.archive.is_some() {
-                let zip = st
-                    .archive_index
-                    .as_ref()
-                    .is_some_and(|ix| ix.format == sc_core::archive::Format::Zip);
-                if !zip {
-                    return None;
-                }
+            let zip = st
+                .archive_index
+                .as_ref()
+                .is_some_and(|ix| ix.format == sc_core::archive::Format::Zip);
+            if !zip {
+                return None;
             }
-            if let (Some(t), Some(s)) =
-                (&st.archive, drag.as_ref().and_then(|d| d.archive.as_ref()))
+            if let (Some(t), Some(s)) = (&st.archive, source_archive)
                 && sc_core::archive::set_key(&t.archive) != sc_core::archive::set_key(&s.archive)
             {
                 return None;
             }
         }
-        if let Some(items) = drag.as_ref()
-            && !dnd::drop_allowed(&target, &items.sources())
+        if let Some(sources) = sources
+            && !dnd::drop_allowed(&spot.target, &sources)
         {
             return None;
         }
-        Some((target, row))
+        Some(spot)
     }
 
     /// Highlights the folder row a drop would go into (None: no row).
@@ -361,21 +414,22 @@ impl MainWindow {
         self.activate(drop.panel);
         let mut is_move = drop.is_move;
         if drop.ask {
-            match self.ask_drop_kind() {
+            match self.ask_drop_kind(drop.allowed) {
                 Some(m) => is_move = m,
                 None => return,
             }
         }
         let target = folder_text(&drop.target.to_string());
-        let items = match drop.items {
+        let mut items = match drop.items {
             Dropped::Panel(d) => CopyItems::listed(d.panel, d.base, d.names, d.archive),
             Dropped::Files(sources) => {
+                // Every path has a parent: drive roots were refused at the drop.
                 let Some((base, _)) = sources.first().and_then(|p| p.parent()) else {
                     return;
                 };
                 let names = sources
                     .iter()
-                    .map(|p| p.parent().map(|(_, leaf)| leaf).unwrap_or_default())
+                    .filter_map(|p| p.parent().map(|(_, leaf)| leaf))
                     .collect();
                 CopyItems {
                     panel: drop.panel,
@@ -384,14 +438,17 @@ impl MainWindow {
                     sources,
                     archive: None,
                     listed: false,
+                    hold: None,
                 }
             }
         };
+        items.hold = drop.hold;
         self.copy_or_move_items(items, is_move, &target);
     }
 
     /// The menu of a right-button drop: Some(false) copy, Some(true) move, None cancel.
-    fn ask_drop_kind(&self) -> Option<bool> {
+    /// What the source does not allow is greyed out.
+    fn ask_drop_kind(&self, allowed: DROPEFFECT) -> Option<bool> {
         const COPY: usize = 1;
         const MOVE: usize = 2;
         const CANCEL: usize = 3;
@@ -401,14 +458,27 @@ impl MainWindow {
         let cmd = unsafe {
             let _ = GetCursorPos(&mut pt);
             let menu = CreatePopupMenu().ok()?;
-            for (id, label) in [(COPY, "&Copy here"), (MOVE, "&Move here")] {
+            for (id, label, effect) in [
+                (COPY, "&Copy here", DROPEFFECT_COPY),
+                (MOVE, "&Move here", DROPEFFECT_MOVE),
+            ] {
                 let w = wide(label);
-                let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(w.as_ptr()));
+                let flags = if allowed.0 & effect.0 != 0 {
+                    MF_STRING
+                } else {
+                    MF_STRING | MF_GRAYED
+                };
+                let _ = AppendMenuW(menu, flags, id, PCWSTR(w.as_ptr()));
             }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let w = wide("Cancel");
             let _ = AppendMenuW(menu, MF_STRING, CANCEL, PCWSTR(w.as_ptr()));
-            let _ = SetMenuDefaultItem(menu, COPY as u32, 0);
+            let default = if allowed.0 & DROPEFFECT_COPY.0 != 0 {
+                COPY
+            } else {
+                MOVE
+            };
+            let _ = SetMenuDefaultItem(menu, default as u32, 0);
             let cmd = TrackPopupMenu(
                 menu,
                 TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
@@ -427,5 +497,24 @@ impl MainWindow {
             MOVE => Some(true),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_paths;
+
+    fn w(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn dropped_paths_refuse_drive_roots_and_relative_paths() {
+        assert_eq!(
+            parse_paths(&[w(r"C:\a\b.txt"), w(r"D:\x")]).map(|v| v.len()),
+            Some(2)
+        );
+        assert!(parse_paths(&[w(r"C:\a\b.txt"), w(r"C:\")]).is_none());
+        assert!(parse_paths(&[w("relative.txt")]).is_none());
     }
 }

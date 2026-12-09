@@ -510,6 +510,8 @@ struct Panel {
     info_again: Cell<bool>,
     /// Last folder shown per drive letter: a drive button goes back there.
     last_dir: RefCell<HashMap<char, WPath>>,
+    /// The list as a drop target, revoked when the list is destroyed.
+    drop_reg: RefCell<Option<sc_shell::dnd::DropRegistration>>,
 }
 
 impl Panel {
@@ -524,6 +526,7 @@ impl Panel {
             info_busy: Cell::new(false),
             info_again: Cell::new(false),
             last_dir: RefCell::new(HashMap::new()),
+            drop_reg: RefCell::new(None),
         }
     }
 
@@ -718,6 +721,8 @@ struct CopyItems {
     archive: Option<ArchiveLoc>,
     /// Items of `panel`'s listing (false: files dropped from another program).
     listed: bool,
+    /// A drop's source keeps its files for us until the job has finished.
+    hold: Option<sc_shell::dnd::AsyncDrop>,
 }
 
 impl CopyItems {
@@ -735,6 +740,7 @@ impl CopyItems {
             sources,
             archive,
             listed: true,
+            hold: None,
         }
     }
 }
@@ -749,6 +755,8 @@ struct CopyJob {
     /// Target folder, and the new name of a single item ("copy under this name").
     dest: WPath,
     new_name: Option<Vec<u16>>,
+    /// The drop this job serves keeps its source's files until the job has finished.
+    hold: Option<sc_shell::dnd::AsyncDrop>,
 }
 
 #[derive(Clone, Copy)]
@@ -1241,7 +1249,7 @@ unsafe extern "system" fn list_subclass(
                 }
             }
             // Before the window goes: the drop target points at the window state.
-            WM_DESTROY => sc_shell::dnd::revoke_drop_target(hwnd),
+            WM_DESTROY => app.revoke_drop_target(id),
             WM_NCDESTROY => {
                 let _ = RemoveWindowSubclass(hwnd, Some(list_subclass), id);
             }
@@ -4916,6 +4924,7 @@ impl MainWindow {
             sources,
             archive: in_archive,
             listed,
+            hold,
         } = items;
         if is_move && in_archive.is_some() && self.zip_panel(idx).is_none() {
             self.set_error(idx, only_zip_text());
@@ -5031,7 +5040,13 @@ impl MainWindow {
             mask: MaskSet::parse(&choice.mask),
             mode: choice.mode,
         };
-        self.start_copy_job(idx, base, spec, choice.queue);
+        let job = self.start_copy_job(idx, base, spec, choice.queue);
+        // Not started: `hold` is dropped here, which tells the source the drop failed.
+        if let (Some(id), Some(hold)) = (job, hold)
+            && let Some(j) = self.copy_jobs.borrow_mut().get_mut(&id)
+        {
+            j.hold = Some(hold);
+        }
     }
 
     /// Starts a copy/move job (or queues it with `queue`) and opens its progress window.
@@ -5100,6 +5115,7 @@ impl MainWindow {
                 base,
                 dest,
                 new_name,
+                hold: None,
             },
         );
         Some(id)
@@ -5128,6 +5144,9 @@ impl MainWindow {
     fn on_copy_finished(&self, job: CopyJob, summary: &Summary) {
         if self.exiting.get() {
             return;
+        }
+        if let Some(hold) = job.hold {
+            hold.finish(summary.state == JobState::Done);
         }
         let idx = job.panel;
         self.request_drive_info(0);

@@ -6,24 +6,24 @@
 
 use std::cell::RefCell;
 use windows::Win32::Foundation::{
-    DV_E_FORMATETC, E_NOTIMPL, HWND, OLE_E_ADVISENOTSUPPORTED, POINT, POINTL,
+    DV_E_FORMATETC, E_ABORT, E_NOTIMPL, HWND, OLE_E_ADVISENOTSUPPORTED, POINT, POINTL, S_OK,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, DVASPECT_CONTENT, FORMATETC,
-    IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA, STGMEDIUM,
-    TYMED_HGLOBAL,
+    CLSCTX_INPROC_SERVER, CoCreateInstance, CoDisconnectObject, CoTaskMemFree, DVASPECT_CONTENT,
+    FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA,
+    STGMEDIUM, TYMED_HGLOBAL,
 };
 use windows::Win32::System::Ole::{
-    CF_HDROP, DROPEFFECT, DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl, OleInitialize,
-    OleUninitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
+    CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl,
+    OleInitialize, OleUninitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    BHID_DataObject, CLSID_DragDropHelper, DragQueryFileW, HDROP, IDropTargetHelper,
-    SHCreateShellItemArrayFromIDLists, SHDoDragDrop, SHParseDisplayName,
+    BHID_DataObject, CLSID_DragDropHelper, DragQueryFileW, HDROP, IDataObjectAsyncCapability,
+    IDropTargetHelper, SHCreateShellItemArrayFromIDLists, SHDoDragDrop, SHParseDisplayName,
 };
-use windows::core::{PCWSTR, Ref, Result, implement};
+use windows::core::{ComObject, IUnknown, Interface, PCWSTR, Ref, Result, implement};
 
 /// Initializes OLE (an STA plus drag and drop and the clipboard) for the current thread and
 /// uninitializes it on drop. Must be created and dropped on the same thread.
@@ -186,18 +186,86 @@ pub fn hdrop_paths(data: &IDataObject) -> Option<Vec<Vec<u16>>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// The files a drag offers, as known when it enters a window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DragFiles {
+    /// No `CF_HDROP` (virtual files, text, our own archive drag).
+    None,
+    /// Files, not read yet: the source renders them on demand (it supports asynchronous
+    /// drops, typically an archiver that extracts on request), so they are read at the drop.
+    Unread,
+    Paths(Vec<Vec<u16>>),
+}
+
+/// A drop the source keeps its data alive for (`IDataObjectAsyncCapability`): until this is
+/// finished or dropped, a source that hands over temporary files does not delete them.
+/// Dropping it unfinished reports a failure to the source.
+pub struct AsyncDrop {
+    op: Option<IDataObjectAsyncCapability>,
+}
+
+impl AsyncDrop {
+    /// Starts an asynchronous operation on `data` if its source supports one.
+    fn begin(data: &IDataObject) -> Option<Self> {
+        let op: IDataObjectAsyncCapability = data.cast().ok()?;
+        // SAFETY: plain COM calls on a live interface.
+        unsafe {
+            if !op.GetAsyncMode().ok()?.as_bool() {
+                return None;
+            }
+            op.StartOperation(None).ok()?;
+        }
+        Some(Self { op: Some(op) })
+    }
+
+    /// True when the source supports asynchronous drops.
+    fn supported(data: &IDataObject) -> bool {
+        let Ok(op) = data.cast::<IDataObjectAsyncCapability>() else {
+            return false;
+        };
+        // SAFETY: plain COM call on a live interface.
+        unsafe { op.GetAsyncMode() }.is_ok_and(|b| b.as_bool())
+    }
+
+    /// Tells the source the operation has ended: done (as a copy: the source never deletes
+    /// anything because of us) or failed/cancelled.
+    pub fn finish(mut self, done: bool) {
+        self.end(done);
+    }
+
+    fn end(&mut self, done: bool) {
+        if let Some(op) = self.op.take() {
+            let (hr, effect) = if done {
+                (S_OK, DROPEFFECT_COPY)
+            } else {
+                (E_ABORT, DROPEFFECT_NONE)
+            };
+            // SAFETY: plain COM call; StartOperation succeeded on this object.
+            let _ = unsafe { op.EndOperation(hr, None, effect.0) };
+        }
+    }
+}
+
+impl Drop for AsyncDrop {
+    fn drop(&mut self) {
+        self.end(false);
+    }
+}
+
 /// What a window does with drags over it. Points are screen coordinates, `keys` the
 /// `MK_*` state, `allowed` the effects the source permits. Each call returns the effect to
 /// show (`DROPEFFECT_NONE` refuses).
 pub trait DropHandler {
-    fn enter(&self, has_files: bool, keys: u32, pt: POINT, allowed: DROPEFFECT) -> DROPEFFECT;
+    fn enter(&self, files: DragFiles, keys: u32, pt: POINT, allowed: DROPEFFECT) -> DROPEFFECT;
     fn over(&self, keys: u32, pt: POINT, allowed: DROPEFFECT) -> DROPEFFECT;
     fn leave(&self);
     /// `paths`: the dropped files, None when the data has no `CF_HDROP` (for example our
-    /// own archive drag). Must not run a modal loop: post the work and return.
+    /// own archive drag). `hold` keeps an asynchronous source's files alive until the work
+    /// is done. Must not run a modal loop: post the work and return.
     fn dropped(
         &self,
         paths: Option<Vec<Vec<u16>>>,
+        hold: Option<AsyncDrop>,
         keys: u32,
         pt: POINT,
         allowed: DROPEFFECT,
@@ -243,7 +311,9 @@ impl<T> Drop for ThreadBound<T> {
 
 struct TargetState {
     hwnd: HWND,
-    handler: Box<dyn DropHandler>,
+    /// Cleared when the registration is revoked: calls a source still sends after that
+    /// (it may hold a proxy to us) reach nothing.
+    handler: RefCell<Option<Box<dyn DropHandler>>>,
     /// Draws the source's drag image over our window (None if it could not be created).
     helper: Option<IDropTargetHelper>,
     /// Data object of the drag in progress, for the helper's Drop.
@@ -259,6 +329,14 @@ impl DropTarget_Impl {
         self.0
             .get()
             .ok_or_else(|| windows::Win32::Foundation::RPC_E_WRONG_THREAD.into())
+    }
+}
+
+impl TargetState {
+    /// Runs `f` with the handler; None once revoked (or re-entered while one runs).
+    fn with<R>(&self, f: impl FnOnce(&dyn DropHandler) -> R) -> Option<R> {
+        let handler = self.handler.try_borrow().ok()?;
+        handler.as_deref().map(f)
     }
 }
 
@@ -293,10 +371,20 @@ impl IDropTarget_Impl for DropTarget_Impl {
     ) -> Result<()> {
         let this = self.state()?;
         let data = pdataobj.as_ref().cloned();
-        let files = data.as_ref().is_some_and(has_files);
+        let files = match &data {
+            Some(d) if has_files(d) => {
+                if AsyncDrop::supported(d) {
+                    DragFiles::Unread
+                } else {
+                    hdrop_paths(d).map_or(DragFiles::None, DragFiles::Paths)
+                }
+            }
+            _ => DragFiles::None,
+        };
+        let allowed = read_effect(pdweffect);
         let effect = this
-            .handler
-            .enter(files, grfkeystate.0, point(pt), read_effect(pdweffect));
+            .with(|h| h.enter(files, grfkeystate.0, point(pt), allowed))
+            .unwrap_or(DROPEFFECT_NONE);
         set_effect(pdweffect, effect);
         if let (Some(helper), Some(d)) = (&this.helper, &data) {
             let p = point(pt);
@@ -314,9 +402,10 @@ impl IDropTarget_Impl for DropTarget_Impl {
         pdweffect: *mut DROPEFFECT,
     ) -> Result<()> {
         let this = self.state()?;
+        let allowed = read_effect(pdweffect);
         let effect = this
-            .handler
-            .over(grfkeystate.0, point(pt), read_effect(pdweffect));
+            .with(|h| h.over(grfkeystate.0, point(pt), allowed))
+            .unwrap_or(DROPEFFECT_NONE);
         set_effect(pdweffect, effect);
         if let Some(helper) = &this.helper {
             let p = point(pt);
@@ -328,7 +417,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
 
     fn DragLeave(&self) -> Result<()> {
         let this = self.state()?;
-        this.handler.leave();
+        this.with(|h| h.leave());
         if let Some(helper) = &this.helper {
             // SAFETY: plain COM call.
             let _ = unsafe { helper.DragLeave() };
@@ -354,30 +443,66 @@ impl IDropTarget_Impl for DropTarget_Impl {
             // SAFETY: live data object, point on the stack.
             let _ = unsafe { helper.Drop(d, &p, effect) };
         }
+        let allowed = read_effect(pdweffect);
         let effect = this
-            .handler
-            .dropped(paths, grfkeystate.0, point(pt), read_effect(pdweffect));
+            .with(|h| {
+                // Started only for a drop someone handles: dropping it unfinished ends it.
+                let hold = data.as_ref().and_then(AsyncDrop::begin);
+                h.dropped(paths, hold, grfkeystate.0, point(pt), allowed)
+            })
+            .unwrap_or(DROPEFFECT_NONE);
         set_effect(pdweffect, effect);
         *this.data.borrow_mut() = None;
         Ok(())
     }
 }
 
-/// Makes `hwnd` a drop target served by `handler` until [`revoke_drop_target`] (call it
-/// before the window is destroyed).
-pub fn register_drop_target(hwnd: HWND, handler: Box<dyn DropHandler>) -> Result<()> {
+/// A window registered as a drop target. [`DropRegistration::revoke`] it before the
+/// window (or anything its handler points to) goes away.
+pub struct DropRegistration {
+    hwnd: HWND,
+    target: ComObject<DropTarget>,
+}
+
+impl DropRegistration {
+    /// Unregisters the window, drops the handler and cuts off any source still holding a
+    /// proxy to the target, so no call reaches the handler afterwards.
+    pub fn revoke(self) {
+        // SAFETY: hwnd was registered with this target (an error otherwise is harmless).
+        let _ = unsafe { RevokeDragDrop(self.hwnd) };
+        if let Some(state) = self.target.0.get() {
+            // Taken outside the borrow: dropping the handler runs no COM.
+            let handler = state
+                .handler
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut h| h.take());
+            drop(handler);
+            *state.data.borrow_mut() = None;
+        }
+        let unknown: IUnknown = self.target.to_interface();
+        // SAFETY: disconnects remote proxies of our own object; the object stays alive
+        // while references remain.
+        let _ = unsafe { CoDisconnectObject(&unknown, None) };
+    }
+}
+
+/// Makes `hwnd` a drop target served by `handler` until the returned registration is
+/// revoked.
+pub fn register_drop_target(hwnd: HWND, handler: Box<dyn DropHandler>) -> Result<DropRegistration> {
     // SAFETY: plain object creation; failure only loses the drag image.
     let helper: Option<IDropTargetHelper> =
         unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) }.ok();
-    let target: IDropTarget = DropTarget(ThreadBound::new(TargetState {
+    let target = ComObject::new(DropTarget(ThreadBound::new(TargetState {
         hwnd,
-        handler,
+        handler: RefCell::new(Some(handler)),
         helper,
         data: RefCell::new(None),
-    }))
-    .into();
+    })));
+    let iface: IDropTarget = target.to_interface();
     // SAFETY: hwnd is a window of this thread; OLE keeps its own reference to the target.
-    unsafe { RegisterDragDrop(hwnd, &target) }
+    unsafe { RegisterDragDrop(hwnd, &iface) }?;
+    Ok(DropRegistration { hwnd, target })
 }
 
 /// Hides or shows the drag image drawn over our windows: hide it around scrolling or
@@ -394,12 +519,6 @@ pub fn show_drag_image(show: bool) {
             let _ = helper.Show(show);
         }
     }
-}
-
-/// Stops `hwnd` being a drop target (releases the handler).
-pub fn revoke_drop_target(hwnd: HWND) {
-    // SAFETY: hwnd was registered by register_drop_target (an error otherwise is harmless).
-    let _ = unsafe { RevokeDragDrop(hwnd) };
 }
 
 #[cfg(test)]
