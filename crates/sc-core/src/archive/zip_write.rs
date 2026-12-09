@@ -408,25 +408,87 @@ pub fn rewrite(
     out.sync_all().map_err(|e| io_hr(&e))?;
     drop(out);
     drop(src); // our read handle on the original
-    replace(&path, &temp)?;
-    guard.0 = None;
-    Ok(())
+    let swapped = swap_in(&path, &temp, &replace_file);
+    // Without the original, the temp file may be the only copy left: it stays.
+    if swapped.is_ok() || !path.exists() {
+        guard.0 = None;
+    }
+    swapped
 }
 
-/// Swaps `temp` in for `original`, keeping the original's attributes, ACL and streams.
+/// `name.rc-bak-<pid>-<n>` next to `original`: where `ReplaceFileW` parks the original.
+fn backup_path(original: &Path) -> PathBuf {
+    let t = temp_path(original);
+    let name = t.file_name().unwrap_or_default().to_string_lossy();
+    t.with_file_name(name.replacen(".rc-tmp-", ".rc-bak-", 1))
+}
+
+/// Swaps the finished `temp` in for `original` with `swap` (`ReplaceFileW`), never losing
+/// both. A failed swap is undone as far as its documented outcomes allow: the original is
+/// moved back from the backup name it may have been given; an original already gone is
+/// replaced by `temp`, which is then success. Err leaves `temp` to the caller.
+fn swap_in(
+    original: &Path,
+    temp: &Path,
+    swap: &dyn Fn(&Path, &Path, &Path) -> Result<(), i32>,
+) -> Result<(), i32> {
+    let backup = backup_path(original);
+    let Err(hr) = swap(original, temp, &backup) else {
+        let _ = std::fs::remove_file(&backup);
+        return Ok(());
+    };
+    if original.exists() {
+        return Err(hr); // 1175, 1176 with a backup name, or nothing done
+    }
+    // 1177: the original went to the backup name and the new file did not follow.
+    if backup.exists() && move_no_replace(&backup, original).is_ok() {
+        return Err(hr);
+    }
+    // The original is gone (1176 without a backup, or the move back failed): the new
+    // file, complete and flushed, takes its place.
+    move_no_replace(temp, original).map_err(|_| hr)
+}
+
+/// Renames `from` to `to`, which must not exist.
 #[cfg(windows)]
-fn replace(original: &Path, temp: &Path) -> Result<(), i32> {
+fn move_no_replace(from: &Path, to: &Path) -> Result<(), i32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    use windows::core::PCWSTR;
+    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain(Some(0)).collect() };
+    let (f, t) = (wide(from), wide(to));
+    // SAFETY: NUL-terminated paths that outlive the call.
+    unsafe {
+        MoveFileExW(
+            PCWSTR(f.as_ptr()),
+            PCWSTR(t.as_ptr()),
+            MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .map_err(|e| e.code().0)
+}
+
+#[cfg(not(windows))]
+fn move_no_replace(from: &Path, to: &Path) -> Result<(), i32> {
+    std::fs::rename(from, to).map_err(|e| io_hr(&e))
+}
+
+/// `ReplaceFileW`: puts `temp` in place of `original`, keeping the original's attributes,
+/// ACL and streams; the original goes to `backup` meanwhile. With a backup name, a failure
+/// never leaves the original deleted (see `swap_in`).
+#[cfg(windows)]
+fn replace_file(original: &Path, temp: &Path, backup: &Path) -> Result<(), i32> {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Storage::FileSystem::{REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW};
     use windows::core::PCWSTR;
     let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain(Some(0)).collect() };
-    let (o, t) = (wide(original), wide(temp));
+    let (o, t, b) = (wide(original), wide(temp), wide(backup));
     // SAFETY: NUL-terminated paths that outlive the call.
     unsafe {
         ReplaceFileW(
             PCWSTR(o.as_ptr()),
             PCWSTR(t.as_ptr()),
-            PCWSTR::null(),
+            PCWSTR(b.as_ptr()),
             REPLACEFILE_IGNORE_MERGE_ERRORS,
             None,
             None,
@@ -436,7 +498,7 @@ fn replace(original: &Path, temp: &Path) -> Result<(), i32> {
 }
 
 #[cfg(not(windows))]
-fn replace(original: &Path, temp: &Path) -> Result<(), i32> {
+fn replace_file(original: &Path, temp: &Path, _backup: &Path) -> Result<(), i32> {
     std::fs::rename(temp, original).map_err(|e| io_hr(&e))
 }
 
@@ -497,6 +559,86 @@ mod tests {
             .unwrap()
             .flatten()
             .all(|e| !e.file_name().to_string_lossy().contains(".rc-tmp-"))
+    }
+
+    fn leftovers(dir: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".rc-"))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// `a.zip` holding "old" and the finished rewrite `a.zip.rc-tmp` holding "new".
+    fn before_swap(t: &TempDir) -> (PathBuf, PathBuf) {
+        let (original, temp) = (t.file("a.zip"), t.file("a.zip.rc-tmp"));
+        std::fs::write(&original, b"old").unwrap();
+        std::fs::write(&temp, b"new").unwrap();
+        (original, temp)
+    }
+
+    const UNABLE_TO_MOVE_REPLACEMENT: i32 = 0x8007_0498u32 as i32; // 1176
+    const UNABLE_TO_MOVE_REPLACEMENT_2: i32 = 0x8007_0499u32 as i32; // 1177
+    const UNABLE_TO_REMOVE_REPLACED: i32 = 0x8007_0497u32 as i32; // 1175
+
+    #[test]
+    fn swap_failure_with_both_names_kept_leaves_the_original() {
+        let t = TempDir::new("zw-swap-kept");
+        let (original, temp) = before_swap(&t);
+        // 1175, and 1176 with a backup name: the files keep their names.
+        for hr in [UNABLE_TO_REMOVE_REPLACED, UNABLE_TO_MOVE_REPLACEMENT] {
+            let got = swap_in(&original, &temp, &|_, _, _| Err(hr));
+            assert_eq!(got, Err(hr));
+            assert_eq!(std::fs::read(&original).unwrap(), b"old");
+            assert_eq!(leftovers(&t.0), ["a.zip.rc-tmp"], "the caller removes it");
+        }
+    }
+
+    #[test]
+    fn swap_failure_after_the_original_went_to_the_backup_puts_it_back() {
+        let t = TempDir::new("zw-swap-backup");
+        let (original, temp) = before_swap(&t);
+        // 1177: the original was renamed to the backup name, the new file did not move.
+        let got = swap_in(&original, &temp, &|o, _, backup| {
+            std::fs::rename(o, backup).unwrap();
+            Err(UNABLE_TO_MOVE_REPLACEMENT_2)
+        });
+        assert_eq!(got, Err(UNABLE_TO_MOVE_REPLACEMENT_2));
+        assert_eq!(std::fs::read(&original).unwrap(), b"old");
+        assert_eq!(leftovers(&t.0), ["a.zip.rc-tmp"], "no backup left");
+    }
+
+    #[test]
+    fn swap_failure_that_lost_the_original_keeps_the_new_file_in_its_place() {
+        let t = TempDir::new("zw-swap-lost");
+        let (original, temp) = before_swap(&t);
+        // 1176 as documented without a backup name: the original is gone.
+        let got = swap_in(&original, &temp, &|o, _, _| {
+            std::fs::remove_file(o).unwrap();
+            Err(UNABLE_TO_MOVE_REPLACEMENT)
+        });
+        assert_eq!(got, Ok(()), "the archive holds the rewrite");
+        assert_eq!(std::fs::read(&original).unwrap(), b"new");
+        assert!(leftovers(&t.0).is_empty(), "{:?}", leftovers(&t.0));
+    }
+
+    #[test]
+    fn rewrite_leaves_no_backup() {
+        let t = TempDir::new("zw-no-backup");
+        let z = t.file("a.zip");
+        zip_of(&z, &[("a.txt", b"a"), ("b.txt", b"b")]);
+        go(
+            &z,
+            &[ZipChange::Delete {
+                inner: "a.txt".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(names(&z), ["b.txt"]);
+        assert!(leftovers(&t.0).is_empty(), "{:?}", leftovers(&t.0));
     }
 
     fn go(p: &std::path::Path, changes: &[ZipChange]) -> Result<(), i32> {
