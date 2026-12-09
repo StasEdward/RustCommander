@@ -216,8 +216,10 @@ impl WPath {
         out
     }
 
-    /// Display form, NUL-terminated (for ShellExecute and similar shell APIs).
-    pub fn to_wide_nul(&self) -> Vec<u16> {
+    /// Display form, NUL-terminated, for ShellExecute and similar shell APIs only. Windows
+    /// normalizes it (a trailing dot or space is dropped) and limits it to `MAX_PATH`: file
+    /// system calls take `to_extended` instead.
+    pub fn to_shell_display_nul(&self) -> Vec<u16> {
         let mut v = self.0.clone();
         v.push(0);
         v

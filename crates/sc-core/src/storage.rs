@@ -34,7 +34,7 @@ fn mount_point(path: &WPath) -> Option<Vec<u16>> {
     use windows::Win32::Storage::FileSystem::GetVolumePathNameW;
     use windows::core::PCWSTR;
     let mut mount = vec![0u16; 1024];
-    let full = path.to_wide_nul();
+    let full = path.to_shell_display_nul();
     // SAFETY: full is NUL-terminated; mount is a writable buffer of the given length.
     unsafe { GetVolumePathNameW(PCWSTR(full.as_ptr()), &mut mount) }.ok()?;
     let mount_len = mount.iter().position(|&c| c == 0)?;
