@@ -27,6 +27,9 @@ Tab0=$t\p\sub1
 Count=1
 Active=0
 Tab0=$t\q
+
+[ButtonBar]
+Show=0
 "@ | Set-Content $ini
 
 Add-Type -Namespace W -Name U -MemberDefinition @'

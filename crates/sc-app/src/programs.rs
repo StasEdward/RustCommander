@@ -32,7 +32,7 @@ fn windows_dir() -> Option<WPath> {
 }
 
 /// `is_file` for a full path as text; false for anything else.
-fn is_file_path(path: &str) -> bool {
+pub fn is_file_path(path: &str) -> bool {
     WPath::parse(path).is_some_and(|p| is_file(&p))
 }
 

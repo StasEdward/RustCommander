@@ -9,6 +9,8 @@ pub mod dnd;
 #[cfg(windows)]
 pub mod fileop;
 #[cfg(windows)]
+pub mod link;
+#[cfg(windows)]
 pub mod network;
 #[cfg(windows)]
 pub mod pick;

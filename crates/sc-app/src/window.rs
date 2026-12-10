@@ -12,11 +12,13 @@
 //! that can re-enter. Handlers that run re-entrantly (list view notifications) use
 //! `try_borrow` and fall back to harmless defaults instead of panicking.
 
+mod bar;
 mod console;
 mod drag;
 mod server;
 
 use crate::archive_temp;
+use crate::bar_dialog;
 use crate::cmdbar::{self, BUTTONS, BarAction};
 use crate::copy_dialog::{self, folder_text};
 use crate::copy_window;
@@ -722,6 +724,8 @@ struct MainWindow {
     pending_drop: RefCell<Option<drag::PendingDrop>>,
     /// Set when a left-button press turned into a drag (no slow-click rename then).
     drag_began: Cell<bool>,
+    /// The button bar's window.
+    bar: bar::ButtonBar,
     /// Files on SSH servers.
     remote: server::Servers,
 }
@@ -975,6 +979,7 @@ pub fn run() -> Result<()> {
         drop_hover: Cell::new(None),
         pending_drop: RefCell::new(None),
         drag_began: Cell::new(false),
+        bar: bar::ButtonBar::new(),
         remote: server::Servers::new(),
     });
 
@@ -1975,6 +1980,8 @@ impl MainWindow {
             }
         }
         self.combo.set(combo);
+        // Without the bar the app works as before it.
+        let _ = self.create_bar(hinstance);
         self.restore_tabs();
         Ok(())
     }
@@ -1992,6 +1999,10 @@ impl MainWindow {
         };
         let old = std::mem::replace(&mut *slot, theme);
         drop(slot);
+        if old.dpi != self.dpi() {
+            self.load_bar_icons();
+        }
+        self.theme_bar();
         {
             // Shared borrow only: re-entrant painting may read the theme meanwhile.
             let theme = self.theme.borrow();
@@ -2047,6 +2058,8 @@ impl MainWindow {
         if width <= 0 || height <= 0 {
             return;
         }
+        self.layout_bar(width);
+        let top = self.bar_height();
         let dpi = self.dpi();
         let split_w = scale(SPLITTER_WIDTH, dpi);
         let avail = (width - split_w).max(0);
@@ -2061,7 +2074,7 @@ impl MainWindow {
         // Bottom bar below both panels: command line, then the button row.
         let cmd_h = scale(cmdbar::CMD_ROW_HEIGHT, dpi);
         let buttons_h = scale(cmdbar::BUTTON_ROW_HEIGHT, dpi);
-        let min_panels = drive_h + info_h + tab_h + bar_h + foot_h;
+        let min_panels = top + drive_h + info_h + tab_h + bar_h + foot_h;
         let panels_bottom = (height - cmd_h - buttons_h).max(min_panels.min(height));
         let height_all = height;
         let height = panels_bottom;
@@ -2079,25 +2092,25 @@ impl MainWindow {
         });
         self.splitter.set(RECT {
             left: left_w,
-            top: 0,
+            top,
             right: left_w + split_w,
             bottom: height,
         });
         let spans = [(0, left_w), (left_w + split_w, width)];
         for (p, (x0, x1)) in self.panels.iter().zip(spans) {
-            let tab_top = drive_h + info_h;
+            let tab_top = top + drive_h + info_h;
             let bar_bottom = tab_top + tab_h + bar_h;
             let list_bottom = (height - foot_h).max(bar_bottom);
             let rects = PanelRects {
                 drivebar: RECT {
                     left: x0,
-                    top: 0,
+                    top,
                     right: x1,
-                    bottom: drive_h,
+                    bottom: top + drive_h,
                 },
                 infobar: RECT {
                     left: x0,
-                    top: drive_h,
+                    top: top + drive_h,
                     right: x1,
                     bottom: tab_top,
                 },
@@ -6937,6 +6950,8 @@ impl MainWindow {
         menu::set_checked(bar, Cmd::DarkMode, dark);
         let show_hidden = self.settings.try_borrow().is_ok_and(|s| s.show_hidden);
         menu::set_checked(bar, Cmd::HiddenFiles, show_hidden);
+        let show_bar = self.settings.try_borrow().is_ok_and(|s| s.show_button_bar);
+        menu::set_checked(bar, Cmd::ButtonBar, show_bar);
         if let Some(st) = self.panels[self.active.get()].try_st() {
             let sort = st.model.sort();
             for (cmd, key) in [
@@ -7022,6 +7037,9 @@ impl MainWindow {
             Cmd::CompareFolders => self.toggle_compare(idx),
             Cmd::SyncFolders => self.start_sync(idx),
             Cmd::CompareFiles => self.compare_files(idx),
+            Cmd::ButtonBar => self.toggle_bar(),
+            Cmd::EditButtonBar => self.edit_bar(bar_dialog::Start::Edit(0)),
+            Cmd::ImportButtonBar => self.import_bar(),
         }
     }
 
@@ -8115,8 +8133,20 @@ fn measure_text(hwnd: HWND, theme: &Theme, text: &str) -> i32 {
     rc.right - rc.left
 }
 
-/// ShellExecuteExW; with `show_errors` false Windows shows no error dialog.
+/// ShellExecuteExW with a normal window; with `show_errors` false Windows shows no error
+/// dialog.
 fn shell_execute(file: &str, params: &str, dir: &WPath, show_errors: bool) -> Result<()> {
+    shell_execute_as(file, params, dir, show_errors, SW_SHOWNORMAL)
+}
+
+/// `shell_execute` with the window `show` asks for.
+fn shell_execute_as(
+    file: &str,
+    params: &str,
+    dir: &WPath,
+    show_errors: bool,
+    show: SHOW_WINDOW_CMD,
+) -> Result<()> {
     let file = wide(file);
     let params = wide(params);
     let dir = dir.to_shell_display_nul();
@@ -8131,7 +8161,7 @@ fn shell_execute(file: &str, params: &str, dir: &WPath, show_errors: bool) -> Re
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: PCWSTR(params.as_ptr()),
         lpDirectory: PCWSTR(dir.as_ptr()),
-        nShow: SW_SHOWNORMAL.0,
+        nShow: show.0,
         ..Default::default()
     };
     // SAFETY: info is fully initialized; its strings outlive the call.

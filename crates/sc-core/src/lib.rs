@@ -3,6 +3,7 @@
 //! Nothing in this crate creates windows, so everything here is unit-testable.
 
 pub mod archive;
+pub mod buttonbar;
 pub mod command;
 pub mod compare;
 pub mod content;
