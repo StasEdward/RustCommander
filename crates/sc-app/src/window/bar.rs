@@ -678,10 +678,7 @@ impl MainWindow {
             Action::Command(c) => expand_env(c, &env),
         };
         self.activate(idx);
-        let Some(shown) = self.panels[idx].st().shown_path().cloned() else {
-            return;
-        };
-        match command::parse(&command, &shown) {
+        match command::parse(&command, &self.folder_or_home(idx)) {
             Command::Nothing => {}
             Command::ChangeDir(path) => self.go(idx, path),
             Command::BadDir(target) => {

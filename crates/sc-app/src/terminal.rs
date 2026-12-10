@@ -54,6 +54,8 @@ pub enum Note {
     NextTab,
     PrevTab,
     OtherPanel,
+    /// Ctrl+Shift+W, or Close Tab in its menu.
+    CloseTab,
 }
 
 impl Note {
@@ -64,6 +66,7 @@ impl Note {
             Note::NextTab,
             Note::PrevTab,
             Note::OtherPanel,
+            Note::CloseTab,
         ]
         .into_iter()
         .find(|n| *n as usize == w)
@@ -87,7 +90,7 @@ const PAD: i32 = 4;
 /// Rows a wheel notch scrolls.
 const WHEEL_ROWS: i32 = 3;
 
-const ENDED: &str = "[The program has ended. Press Enter to start it again.]";
+const ENDED: &str = "[Ended. Enter starts it again, Ctrl+Shift+W closes the tab.]";
 
 /// Size of the screen in cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1036,6 +1039,7 @@ impl View {
     fn menu(&self, pt: POINT) {
         const COPY: usize = 1;
         const PASTE: usize = 2;
+        const CLOSE: usize = 3;
         let selected = self.term.borrow().selection_to_string().is_some();
         let mut pt = pt;
         // SAFETY: the menu is created, shown and destroyed here. It re-enters the window
@@ -1052,6 +1056,8 @@ impl View {
             };
             let _ = AppendMenuW(menu, flags, COPY, w!("&Copy\tCtrl+Shift+C"));
             let _ = AppendMenuW(menu, MF_STRING, PASTE, w!("&Paste\tCtrl+Shift+V"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, CLOSE, w!("Close &Tab\tCtrl+Shift+W"));
             let picked = TrackPopupMenu(
                 menu,
                 TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
@@ -1067,6 +1073,7 @@ impl View {
         match picked {
             COPY => self.copy(),
             PASTE => self.paste(),
+            CLOSE => self.tell(Note::CloseTab),
             _ => {}
         }
     }
@@ -1116,6 +1123,10 @@ impl View {
                 self.paste();
                 true
             }
+            _ if m.ctrl && m.shift && !m.alt && letter(b'W') => {
+                self.tell(Note::CloseTab);
+                true
+            }
             // Alt+F4 and Alt+Space are the window's.
             VK_F4 | VK_SPACE if m.alt => return false,
             _ => false,
@@ -1123,7 +1134,7 @@ impl View {
         if ours {
             // Only these may be followed by a character of their own.
             self.swallow
-                .set(vk == VK_OEM_3 || letter(b'C') || letter(b'V'));
+                .set(vk == VK_OEM_3 || letter(b'C') || letter(b'V') || letter(b'W'));
             return true;
         }
         match keys::key(vk, m, self.mode()) {

@@ -80,6 +80,21 @@ pub fn item_rect(hwnd: HWND, index: usize) -> Option<RECT> {
     (send(hwnd, TCM_GETITEMRECT, index, &mut rc as *mut _ as isize) != 0).then_some(rc)
 }
 
+/// What follows the title of a tab with a × in the control: room for the ×.
+pub const CLOSE_ROOM: &str = "       ";
+
+/// The × of a tab: `tab` is the tab's rectangle, `size` the side of the square.
+pub fn close_rect(tab: RECT, size: i32) -> RECT {
+    let top = tab.top + (tab.bottom - tab.top - size) / 2;
+    let right = tab.right - size / 4;
+    RECT {
+        left: right - size,
+        top,
+        right,
+        bottom: top + size,
+    }
+}
+
 /// Tab under a point in client coordinates.
 pub fn hit_test(hwnd: HWND, pt: POINT) -> Option<usize> {
     let mut info = TCHITTESTINFO {
@@ -88,4 +103,23 @@ pub fn hit_test(hwnd: HWND, pt: POINT) -> Option<usize> {
     };
     let r = send(hwnd, TCM_HITTEST, 0, &mut info as *mut _ as isize);
     (r >= 0).then_some(r as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_close_button_is_inside_its_tab() {
+        let tab = RECT {
+            left: 100,
+            top: 0,
+            right: 180,
+            bottom: 25,
+        };
+        let x = close_rect(tab, 16);
+        assert_eq!((x.right - x.left, x.bottom - x.top), (16, 16));
+        assert!(x.left > tab.left && x.right < tab.right);
+        assert!(x.top >= tab.top && x.bottom <= tab.bottom);
+    }
 }

@@ -71,7 +71,8 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
   and UTF-16), with size, date and depth filters. It runs on several threads, about as fast as
   `fd` on a full system drive in our measurements (see [docs/metrics.md](docs/metrics.md)).
   Results can be opened in a panel as a tab.
-- **Viewer** (F3): text and hex modes. It is memory-mapped, so large files open instantly. It
+- **Viewer** (F3): text and hex modes. It opens where the last one was.
+  It is memory-mapped, so large files open instantly. It
   can open files that another program has open for writing. The mouse selects (a double click
   a word), as do Shift+arrows; Ctrl+A selects all and Ctrl+C copies, in hex mode as hex
   digits. F4 opens the file in an external editor, Notepad by default.
@@ -119,7 +120,8 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
   of the panel; PowerShell and cmd open there too, in the panel's folder. It is a full
   terminal (colors, `vim`, `htop`, 10,000 lines of history), and Windows' own `ssh.exe`
   connects, so your keys and settings work; passwords are never saved. All keys go to the
-  console, except Ctrl+Tab (next tab) and Ctrl+` (the other panel); Ctrl+Shift+C / V copy
+  console, except Ctrl+Tab (next tab), Ctrl+` (the other panel) and Ctrl+Shift+W (closes the
+  tab, as the × on it does); Ctrl+Shift+C / V copy
   and paste. It needs Windows 10 version 1809 or later.
 - **Marking:**
   - Insert, Space, Shift+arrows.

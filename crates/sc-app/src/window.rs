@@ -161,6 +161,8 @@ const SPLITTER_WIDTH: i32 = 5;
 const PATHBAR_HEIGHT: i32 = 26;
 const FOOTER_HEIGHT: i32 = 22;
 const TEXT_PADDING: i32 = 6;
+/// Side of the × on a console's tab (96 DPI).
+const TAB_CLOSE_SIZE: i32 = 16;
 const MIN_PANEL_WIDTH: i32 = 200;
 
 const PANELS: usize = 2;
@@ -524,6 +526,16 @@ impl TabState {
         }
     }
 
+    /// The title as the tab control gets it: a console's tab has room for a ×.
+    fn strip_title(&self) -> String {
+        let room = if self.terminal.is_some() {
+            tabs::CLOSE_ROOM
+        } else {
+            ""
+        };
+        self.title() + room
+    }
+
     /// Name of the entry under `row`, if it is a real entry (not "..").
     fn name_at(&self, row: Option<usize>) -> Option<Vec<u16>> {
         match self.model.row(row?) {
@@ -539,6 +551,9 @@ struct Panel {
     rects: Cell<PanelRects>,
     tabs: RefCell<Vec<TabState>>,
     active_tab: Cell<usize>,
+    /// The tab whose × the mouse is over / was pressed on.
+    close_hot: Cell<Option<usize>>,
+    close_press: Cell<Option<usize>>,
     /// Label and space of the shown volume (None until read).
     drive_info: RefCell<Option<DriveInfo>>,
     /// A drive info read is running / another one is wanted after it.
@@ -558,6 +573,8 @@ impl Panel {
             rects: Cell::new(PanelRects::default()),
             tabs: RefCell::new(vec![TabState::new()]),
             active_tab: Cell::new(0),
+            close_hot: Cell::new(None),
+            close_press: Cell::new(None),
             drive_info: RefCell::new(None),
             info_busy: Cell::new(false),
             info_again: Cell::new(false),
@@ -894,6 +911,7 @@ pub fn run() -> Result<()> {
     let saved_window = settings
         .window
         .map(|p| fit_to_monitor(p, scale(WINDOW_EDGE_SLACK, system_dpi)));
+    viewer::set_placement(settings.viewer);
     let is_dark = effective_dark(settings.theme_mode);
     // Must be set before any window exists so menus pick it up.
     dark.set_app_dark(is_dark);
@@ -1138,11 +1156,11 @@ fn register_class(hinstance: HINSTANCE) -> Result<()> {
 /// How far (96-DPI units) a restored frame may stick out of the work area. The frame
 /// includes invisible resize borders, so a window flush with a screen edge has a slightly
 /// negative left; without slack it would creep a few pixels on every start.
-const WINDOW_EDGE_SLACK: i32 = 16;
+pub const WINDOW_EDGE_SLACK: i32 = 16;
 
 /// The saved frame moved (and shrunk if needed) into the work area of the nearest monitor,
 /// so a window saved on a monitor that is now gone or smaller stays reachable.
-fn fit_to_monitor(p: WindowPlacement, slack: i32) -> WindowPlacement {
+pub fn fit_to_monitor(p: WindowPlacement, slack: i32) -> WindowPlacement {
     let rc = RECT {
         left: p.left,
         top: p.top,
@@ -1467,6 +1485,24 @@ unsafe fn tab_subclass_unguarded(
                 app.paint_tab_strip(id, hwnd);
                 return LRESULT(0);
             }
+            // The × of a console's tab: a press and a release on it close the tab.
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                let hit = app.tab_close_at(id, point_from_lparam(lparam));
+                app.panels[id].close_press.set(hit);
+                if hit.is_some() {
+                    return LRESULT(0);
+                }
+            }
+            WM_LBUTTONUP => {
+                if let Some(tab) = app.panels[id].close_press.take() {
+                    if app.tab_close_at(id, point_from_lparam(lparam)) == Some(tab) {
+                        app.close_tab(id, tab);
+                    }
+                    return LRESULT(0);
+                }
+            }
+            WM_MOUSEMOVE => app.hover_tab_close(id, point_from_lparam(lparam)),
+            WM_MOUSELEAVE => app.set_tab_close_hot(id, None),
             WM_MBUTTONUP => {
                 if let Some(tab) = tabs::hit_test(hwnd, point_from_lparam(lparam)) {
                     app.close_tab(id, tab);
@@ -4234,6 +4270,9 @@ impl MainWindow {
         if placement.is_some() {
             s.window = placement;
         }
+        if let Some(p) = viewer::placement() {
+            s.viewer = Some(p);
+        }
         // One small write at exit; the only disk access on the UI thread besides start-up.
         let Some(loc) = &self.settings_location else {
             return Ok(());
@@ -4891,7 +4930,10 @@ impl MainWindow {
         if strip.is_invalid() {
             return;
         }
-        let title = self.panels[idx].tabs.borrow().get(tab).map(|t| t.title());
+        let title = {
+            let tabs = self.panels[idx].tabs.borrow();
+            tabs.get(tab).map(TabState::strip_title)
+        };
         if let Some(title) = title {
             tabs::set_text(strip, tab, &title);
             invalidate(strip);
@@ -4996,10 +5038,20 @@ impl MainWindow {
 
     /// Ctrl+T: new tab with the current folder, right after the active one.
     fn new_tab(&self, idx: usize) {
-        let path = self.panels[idx].st().shown_path().cloned();
-        if let Some(path) = path {
-            self.new_tab_at(idx, path);
-        }
+        self.new_tab_at(idx, self.folder_or_home(idx));
+    }
+
+    /// The folder panel `idx` shows; the user's, for a console that is about none (opened
+    /// on a server's panel).
+    fn folder_or_home(&self, idx: usize) -> WPath {
+        let shown = self.panels[idx].st().shown_path().cloned();
+        shown
+            .or_else(|| {
+                std::env::var("USERPROFILE")
+                    .ok()
+                    .and_then(|p| WPath::parse(&p))
+            })
+            .unwrap_or_else(|| WPath::parse(r"C:\").expect("valid literal path"))
     }
 
     /// A new tab showing `path`.
@@ -5019,7 +5071,7 @@ impl MainWindow {
         self.refocus(idx);
     }
 
-    /// Ctrl+W / middle click: closes a tab (the last one stays).
+    /// Ctrl+W / middle click / the × of a console / Ctrl+Shift+W there: closes a tab (the last one stays).
     fn close_tab(&self, idx: usize, tab: usize) {
         let panel = &self.panels[idx];
         if tab >= panel.tab_count() || !self.ask_close_console(idx, tab) {
@@ -5033,6 +5085,7 @@ impl MainWindow {
         if count <= 1 {
             return;
         }
+        panel.close_hot.set(None);
         let active = panel.active_tab.get();
         // The active index is right for the list without `tab` before the tab goes: the
         // tab control notifies while it deletes, and the handler reads the active tab.
@@ -5235,13 +5288,60 @@ impl MainWindow {
         }
     }
 
+    /// The tab of panel `idx` whose × is at `pt` (client coordinates of the strip).
+    fn tab_close_at(&self, idx: usize, pt: POINT) -> Option<usize> {
+        let panel = &self.panels[idx];
+        let strip = panel.tab_strip.get();
+        let tab = tabs::hit_test(strip, pt)?;
+        let console = panel.tabs.try_borrow().ok()?.get(tab)?.terminal.is_some();
+        let mut client = RECT::default();
+        // SAFETY: valid HWND and out pointer.
+        unsafe { GetClientRect(strip, &mut client) }.ok()?;
+        // As it is painted: down to the bottom of the strip.
+        let r = RECT {
+            bottom: client.bottom,
+            ..tabs::item_rect(strip, tab)?
+        };
+        let x = tabs::close_rect(r, scale(TAB_CLOSE_SIZE, self.dpi()));
+        (console && contains(&x, pt)).then_some(tab)
+    }
+
+    /// The mouse moved over the tab strip of panel `idx`.
+    fn hover_tab_close(&self, idx: usize, pt: POINT) {
+        let hot = self.tab_close_at(idx, pt);
+        self.set_tab_close_hot(idx, hot);
+        if hot.is_some() {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.panels[idx].tab_strip.get(),
+                dwHoverTime: 0,
+            };
+            // SAFETY: tme is fully initialized for our window.
+            unsafe {
+                let _ = TrackMouseEvent(&mut tme);
+            }
+        }
+    }
+
+    fn set_tab_close_hot(&self, idx: usize, hot: Option<usize>) {
+        let panel = &self.panels[idx];
+        if panel.close_hot.replace(hot) != hot {
+            invalidate(panel.tab_strip.get());
+        }
+    }
+
     fn paint_tab_strip(&self, idx: usize, hwnd: HWND) {
         let panel = &self.panels[idx];
         let Ok(theme) = self.theme.try_borrow() else {
             return;
         };
-        let titles: Vec<String> = match panel.tabs.try_borrow() {
-            Ok(t) => t.iter().map(|t| t.title()).collect(),
+        // Each title, and whether its tab has a ×.
+        let titles: Vec<(String, bool)> = match panel.tabs.try_borrow() {
+            Ok(t) => t
+                .iter()
+                .map(|t| (t.title(), t.terminal.is_some()))
+                .collect(),
             Err(_) => return,
         };
         let active = panel.active_tab.get();
@@ -5262,7 +5362,7 @@ impl MainWindow {
             FillRect(mem, &rc, theme.brushes.window_bg);
             let old_font = SelectObject(mem, HGDIOBJ(theme.font.0));
             SetBkMode(mem, TRANSPARENT);
-            for (i, title) in titles.iter().enumerate() {
+            for (i, (title, closes)) in titles.iter().enumerate() {
                 let Some(mut r) = tabs::item_rect(hwnd, i) else {
                     continue;
                 };
@@ -5287,6 +5387,21 @@ impl MainWindow {
                     right: r.right - pad,
                     ..r
                 };
+                if *closes {
+                    let mut x = tabs::close_rect(r, scale(TAB_CLOSE_SIZE, theme.dpi));
+                    tr.right = x.left;
+                    if panel.close_hot.get() == Some(i) {
+                        FillRect(mem, &x, theme.brushes.splitter);
+                        SetTextColor(mem, pal.text);
+                    }
+                    draw_text(
+                        mem,
+                        "\u{d7}",
+                        &mut x,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    SetTextColor(mem, color);
+                }
                 draw_text(
                     mem,
                     title,
@@ -6825,9 +6940,7 @@ impl MainWindow {
             return;
         }
         let idx = self.active.get();
-        let Some(dir) = self.panels[idx].st().shown_path().cloned() else {
-            return;
-        };
+        let dir = self.folder_or_home(idx);
         let history = {
             let mut s = self.settings.borrow_mut();
             command::push_history(&mut s.cmd_history, &line);

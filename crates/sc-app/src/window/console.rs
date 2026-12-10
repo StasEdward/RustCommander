@@ -127,7 +127,7 @@ impl MainWindow {
         let folder = panel.st().disk_folder();
         tab.lazy = folder.map(|f| (f, NavOpts::default()));
         tab.terminal = Some(terminal);
-        let title = tab.title();
+        let title = tab.strip_title();
         let at = panel.active_tab.get() + 1;
         panel.tabs.borrow_mut().insert(at, tab);
         tabs::insert(panel.tab_strip.get(), at, &title);
@@ -164,6 +164,7 @@ impl MainWindow {
             Note::NextTab => self.cycle_tab(idx, false),
             Note::PrevTab => self.cycle_tab(idx, true),
             Note::OtherPanel => self.activate(1 - idx),
+            Note::CloseTab => self.close_tab(idx, tab),
         }
     }
 
