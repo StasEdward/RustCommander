@@ -14,6 +14,7 @@ use sc_core::remote::{self, Server};
 /// What the menu of the `ssh` button offers.
 #[derive(Clone)]
 enum Choice {
+    Files(Server),
     Console(Server),
     PowerShell,
     Cmd,
@@ -230,7 +231,7 @@ impl MainWindow {
     // ----- the ssh button ------------------------------------------------------------------
 
     /// The servers of the ssh configuration, then ours.
-    fn servers(&self) -> Vec<Server> {
+    pub(super) fn servers(&self) -> Vec<Server> {
         let config = std::env::var("USERPROFILE")
             .ok()
             .and_then(|home| std::fs::read(format!(r"{home}\.ssh\config")).ok())
@@ -243,19 +244,8 @@ impl MainWindow {
     /// The menu of the `ssh` button of panel `idx`.
     pub(super) fn ssh_menu(&self, idx: usize) {
         let servers = self.servers();
-        let mut choices: Vec<(String, Option<Choice>)> = servers
-            .into_iter()
-            .map(|s| (s.label().replace('&', "&&"), Some(Choice::Console(s))))
-            .collect();
-        if !choices.is_empty() {
-            choices.push((String::new(), None));
-        }
-        choices.extend([
-            ("PowerShell".to_string(), Some(Choice::PowerShell)),
-            ("Command Prompt".to_string(), Some(Choice::Cmd)),
-            (String::new(), None),
-            ("Servers...".to_string(), Some(Choice::Servers)),
-        ]);
+        // What an id of the menu (from 1) means.
+        let mut choices: Vec<Choice> = Vec::new();
         let r = self.panels[idx].rects.get().drivebar;
         let button = {
             let drives = self.drives.borrow();
@@ -275,14 +265,27 @@ impl MainWindow {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
             };
-            for (i, (label, choice)) in choices.iter().enumerate() {
-                let _ = if choice.is_some() {
-                    let label = wide(label);
-                    AppendMenuW(menu, MF_STRING, i + 1, PCWSTR(label.as_ptr()))
-                } else {
-                    AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())
+            let mut add = |to: HMENU, label: &str, choice: Choice| {
+                choices.push(choice);
+                let label = wide(label);
+                let _ = AppendMenuW(to, MF_STRING, choices.len(), PCWSTR(label.as_ptr()));
+            };
+            for server in &servers {
+                let Ok(sub) = CreatePopupMenu() else {
+                    continue;
                 };
+                add(sub, "&Files", Choice::Files(server.clone()));
+                add(sub, "&Console", Choice::Console(server.clone()));
+                let label = wide(&server.label().replace('&', "&&"));
+                let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(label.as_ptr()));
             }
+            if !servers.is_empty() {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            }
+            add(menu, "PowerShell", Choice::PowerShell);
+            add(menu, "Command Prompt", Choice::Cmd);
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            add(menu, "Servers...", Choice::Servers);
             let picked = TrackPopupMenu(
                 menu,
                 TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
@@ -297,10 +300,10 @@ impl MainWindow {
         };
         let choice = picked
             .checked_sub(1)
-            .and_then(|i| choices.into_iter().nth(i))
-            .and_then(|(_, c)| c);
+            .and_then(|i| choices.into_iter().nth(i));
         match choice {
-            Some(Choice::Console(server)) => self.ssh_console(idx, &server),
+            Some(Choice::Files(server)) => self.open_server(idx, server),
+            Some(Choice::Console(server)) => self.ssh_console(idx, &server, None),
             Some(Choice::PowerShell) => self.local_console(idx, true),
             Some(Choice::Cmd) => self.local_console(idx, false),
             Some(Choice::Servers) => self.edit_servers(),
@@ -308,19 +311,32 @@ impl MainWindow {
         }
     }
 
-    /// A console on `server` in a new tab of panel `idx`.
-    fn ssh_console(&self, idx: usize, server: &Server) {
-        let ssh = programs::system_program(r"OpenSSH\ssh.exe")
-            .or_else(|| programs::locate("ssh.exe", None));
-        let Some(ssh) = ssh else {
+    /// A console on the server of `place`, in its folder.
+    pub(super) fn server_console(&self, idx: usize, place: &WPath) {
+        let (Some(server), Some((_, path))) = (self.server_of(place), remote::split_place(place))
+        else {
+            self.set_error(idx, "This server is not in the list any more".into());
+            return;
+        };
+        self.ssh_console(idx, &server, Some(&path));
+    }
+
+    /// A console on `server` in a new tab of panel `idx`, in its folder `path` if given.
+    fn ssh_console(&self, idx: usize, server: &Server, path: Option<&[u8]>) {
+        let Some(ssh) = programs::ssh() else {
             self.set_error(
                 idx,
                 "ssh.exe not found: add the OpenSSH Client in Windows' optional features".into(),
             );
             return;
         };
+        let mut args = server.ssh_args();
+        if let Some(path) = path {
+            args.insert(0, "-t".into()); // a terminal, though a command is given
+            args.push(remote::shell_in(path));
+        }
         let spec = Spec {
-            command_line: remote::command_line(&ssh, &server.ssh_args()),
+            command_line: remote::command_line(&ssh, &args),
             dir: std::env::var("USERPROFILE").ok(),
             // What the server is told about us.
             env: vec![("TERM".into(), "xterm-256color".into())],

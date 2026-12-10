@@ -91,6 +91,12 @@ compare and archives on a server; changing permissions; FTP; an embedded console
   painting is ours.
 - Copy jobs get a remote source or target next to their archive ones.
 
+## Changed while building
+- A password is not kept in memory at all: the connection is shared by the tabs and jobs of a
+  server, so it is asked for once for each connection.
+- The Attr column shows permissions as a number (`755`): the column is narrow.
+- The menu has Files and Console under each server.
+
 ## Order
 Two pull requests, each useful alone:
 1. The console, with the button and the servers.

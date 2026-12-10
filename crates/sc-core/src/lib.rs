@@ -23,6 +23,7 @@ pub mod program;
 pub mod remote;
 pub mod search;
 pub mod settings;
+pub mod sftp;
 pub mod sort;
 pub mod storage;
 pub mod watcher;

@@ -116,7 +116,7 @@ try {
   Check 'Enter starts it again' (WaitFile "$t\again.txt") 'again'
 
   # The host: the first item.
-  Menu 0x28, 0x0D
+  Menu 0x28, 0x27, 0x28, 0x0D
   Start-Sleep 4; Shot 'ssh'
   Check 'ssh has a tab of its own' @(Consoles).Count 2
 

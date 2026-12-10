@@ -74,7 +74,7 @@ pub fn locate(
     if name.is_empty() {
         return None;
     }
-    if let Some(full) = WPath::parse(name) {
+    if let Some(full) = WPath::parse(name).filter(|p| !p.is_remote()) {
         return Some(with_extension(&full, exts, is_file).unwrap_or(full));
     }
     if name.contains(['\\', '/', ':']) {
