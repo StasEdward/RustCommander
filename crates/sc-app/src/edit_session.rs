@@ -91,6 +91,9 @@ fn leaf(path: &str) -> &str {
 pub fn question(s: &Session, archive_changed: bool) -> String {
     let inner = String::from_utf16_lossy(&s.inner);
     let archive = s.archive.to_string();
+    if s.archive.is_remote() {
+        return format!("Save {} back to {archive}?", leaf(&inner));
+    }
     let mut q = format!("Update {} in {}?", leaf(&inner), leaf(&archive));
     if archive_changed {
         q.push_str("\n\nThe archive changed on disk since the file was opened.");

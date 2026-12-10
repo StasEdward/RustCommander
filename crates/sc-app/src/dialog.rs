@@ -71,6 +71,12 @@ pub fn password(
     Some(password)
 }
 
+/// Asks for something secret (masked), with no window of ours behind it: in front of all.
+pub fn secret(dark: &DarkMode, colors: DialogColors, title: &str, prompt: &str) -> Option<String> {
+    let none = HWND::default();
+    input_impl(none, dark, colors, title, prompt, "", None, true)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn input_impl(
     owner: HWND,
@@ -235,6 +241,11 @@ unsafe fn dlg_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 Some(WPARAM(st.select.0)),
                 Some(LPARAM(st.select.1 as isize)),
             );
+            if GetWindow(dlg, GW_OWNER).is_err() {
+                let flags = SWP_NOMOVE | SWP_NOSIZE;
+                let _ = SetWindowPos(dlg, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+                let _ = SetForegroundWindow(dlg);
+            }
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(edit));
             return 0; // focus set ourselves
         }

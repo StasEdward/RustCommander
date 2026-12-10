@@ -10,6 +10,7 @@
 //! front when possible, files renamed or copied-then-deleted, emptied sources removed.
 
 mod moves;
+mod remote;
 
 use super::file::{Control, Counters, copy_file};
 use super::names::{Decision, apply_answer, auto_rename, decide};
@@ -73,6 +74,8 @@ pub const E_SAME_FILE: i32 = 0xA000_0001u32 as i32;
 /// evaluation policy will not follow, say): it might be that very file. Another customer
 /// HRESULT with its own text in the UI.
 pub const E_LINK_UNCHECKED: i32 = 0xA000_0002u32 as i32;
+/// A server refused something, or is gone: `ErrorInfo::detail` has its words.
+pub const E_REMOTE: i32 = 0xA000_0003u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_DIRECTORY_NOT_SUPPORTED)`: a file cannot replace a folder.
 const E_IS_FOLDER: i32 = 0x8007_0150u32 as i32;
 
@@ -107,6 +110,9 @@ pub struct JobSpec {
     /// Changes to a zip archive (F8, F7, rename, saving an edited file back): `sources`
     /// are not used.
     pub archive_edit: Option<ArchiveEdit>,
+    /// The connection to the server that the sources, the target or both are on (see
+    /// `crate::remote`); never together with an archive.
+    pub remote: Option<crate::sftp::Sftp>,
     pub target: Target,
     pub mask: MaskSet,
     pub mode: OverwriteMode,
@@ -556,7 +562,14 @@ fn run_job(
     // A folder selected with something inside it is done once, with what it holds.
     let on_disk = spec.source_archive.is_none();
     let outer;
-    let spec = match outermost_sources(&spec.sources, on_disk) {
+    // On a server `a` and `A` are two files, and a selection is of one folder.
+    let on_server = spec.sources.iter().any(WPath::is_remote);
+    let kept = if on_server {
+        None
+    } else {
+        outermost_sources(&spec.sources, on_disk)
+    };
+    let spec = match kept {
         Some(sources) => {
             outer = JobSpec {
                 sources,
@@ -694,6 +707,9 @@ fn run_job_listing(
         .any(|p| p.to_string_lossy().contains("__panic__"))
     {
         panic!("test hook: job panics");
+    }
+    if let Some(sftp) = &spec.remote {
+        return remote::run(id, spec, sh, events, wake, sftp);
     }
     if spec.archive_edit.is_some() || spec.target_archive.is_some() {
         return run_archive_write(id, spec, sh, events, wake);
@@ -1364,6 +1380,8 @@ struct Job<'a> {
     zips: crate::archive::extract::ZipPool,
     /// List the source of every copied file in `Totals::copied`.
     list_copied: bool,
+    /// What the server said about the error being asked about.
+    detail: Mutex<Option<String>>,
 }
 
 impl<'a> Job<'a> {
@@ -1447,6 +1465,7 @@ impl<'a> Job<'a> {
             password: Mutex::new(spec.password.clone()),
             zips: crate::archive::extract::ZipPool::default(),
             list_copied: false,
+            detail: Mutex::new(None),
         }
     }
 
@@ -2098,7 +2117,7 @@ impl<'a> Job<'a> {
             && (0..self.spec.sources.len()).any(|k| {
                 !self.is_link_item(Some(k)) && self.remaining[k].load(Ordering::Relaxed) > 0
             });
-        let detail = error_detail(self.archive.as_ref(), hr);
+        let detail = error_detail(self.archive.as_ref(), hr).or_else(|| lock(&self.detail).clone());
         let info = ErrorInfo {
             path: path.clone(),
             hresult: hr,
@@ -2528,6 +2547,7 @@ mod tests {
             password: None,
             target_archive: None,
             archive_edit: None,
+            remote: None,
             target: Target::Into(into),
             mask: MaskSet::parse("*.*"),
             mode,
@@ -3354,6 +3374,7 @@ mod tests {
             password: None,
             target_archive: None,
             archive_edit: None,
+            remote: None,
             target: Target::Into(into),
             mask: MaskSet::parse(mask),
             mode,
@@ -4184,6 +4205,7 @@ mod tests {
             password: None,
             target_archive: None,
             archive_edit: None,
+            remote: None,
             target: Target::Into(into),
             mask: MaskSet::parse("*.*"),
             mode,
@@ -4434,6 +4456,7 @@ mod tests {
             password: None,
             target_archive: Some(a),
             archive_edit: None,
+            remote: None,
             target: Target::Into(dir),
             mask: MaskSet::parse("*.*"),
             mode: OverwriteMode::Ask,
@@ -4978,6 +5001,7 @@ mod tests {
             source_archive: None,
             password: None,
             target_archive: None,
+            remote: None,
             archive_edit: Some(ArchiveEdit {
                 archive: wp(&z),
                 changes: vec![
@@ -5023,6 +5047,7 @@ mod tests {
             source_archive: None,
             password: None,
             target_archive: None,
+            remote: None,
             archive_edit: Some(ArchiveEdit {
                 archive: wp(&z),
                 changes: vec![ZipChange::Delete {

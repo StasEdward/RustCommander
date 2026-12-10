@@ -90,7 +90,9 @@ pub fn resolve_target(
     }
     // The engine creates these names through `\\?\`, which would keep `x.`, `x ` or `con`
     // as typed: refuse them here.
+    // (On a server other names are fine.)
     if let Target::Into(p) | Target::As(p) = &target
+        && !p.is_remote()
         && let Err((name, problem)) = crate::filename::check_path(p)
     {
         return Err(format!("\"{name}\": {problem}"));

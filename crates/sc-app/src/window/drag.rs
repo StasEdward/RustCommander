@@ -373,7 +373,7 @@ impl MainWindow {
         };
         // Items inside an archive have no file on disk: only our panels take them (the
         // engine extracts them); every other target sees a drag with no data.
-        let (data, effects) = if items.archive.is_some() {
+        let (data, effects) = if items.archive.is_some() || items.base.is_remote() {
             (
                 shell_dnd::empty_data_object(),
                 DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0),

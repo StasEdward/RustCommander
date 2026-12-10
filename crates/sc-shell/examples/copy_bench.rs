@@ -39,6 +39,7 @@ fn main() {
             password: None,
             target_archive: None,
             archive_edit: None,
+            remote: None,
             target: Target::Into(WPath::parse(&dst_dir.to_string_lossy()).expect("dest path")),
             mask: MaskSet::parse("*.*"),
             mode: OverwriteMode::OverwriteAll,

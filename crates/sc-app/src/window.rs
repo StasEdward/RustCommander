@@ -15,6 +15,7 @@
 mod bar;
 mod console;
 mod drag;
+mod server;
 
 use crate::archive_temp;
 use crate::bar_dialog;
@@ -500,7 +501,9 @@ impl TabState {
             .as_ref()
             .or_else(|| self.pending.as_ref().and_then(|p| p.archive.as_ref()))
             .map(|l| &l.archive);
-        self.shown_path().map(|p| working_folder(p, archive))
+        self.shown_path()
+            .filter(|p| !p.is_remote())
+            .map(|p| working_folder(p, archive))
     }
 
     /// Tab caption: last folder name, or the root itself.
@@ -723,6 +726,8 @@ struct MainWindow {
     drag_began: Cell<bool>,
     /// The button bar's window.
     bar: bar::ButtonBar,
+    /// Files on SSH servers.
+    remote: server::Servers,
 }
 
 /// The panel status while Ctrl+Shift+F2 compares.
@@ -975,6 +980,7 @@ pub fn run() -> Result<()> {
         pending_drop: RefCell::new(None),
         drag_began: Cell::new(false),
         bar: bar::ButtonBar::new(),
+        remote: server::Servers::new(),
     });
 
     // SAFETY: no preconditions; NULL module name means the exe itself.
@@ -1783,6 +1789,10 @@ impl MainWindow {
                 self.on_drop();
                 LRESULT(0)
             }
+            server::WM_APP_SERVER => {
+                self.on_server();
+                LRESULT(0)
+            }
             terminal::WM_APP_TERMINAL => {
                 if let Some(note) = terminal::Note::from_wparam(wparam.0) {
                     self.on_terminal(note, HWND(lparam.0 as _));
@@ -2351,6 +2361,9 @@ impl MainWindow {
 
     fn current_slot(&self, idx: usize) -> Option<DriveSlot> {
         let st = self.panels[idx].try_st()?;
+        if st.shown_path()?.is_remote() {
+            return Some(DriveSlot::Ssh);
+        }
         let root = st.shown_path()?.root().to_string();
         if root.starts_with(r"\\") {
             Some(DriveSlot::Network)
@@ -2475,6 +2488,7 @@ impl MainWindow {
         let (cancel, request) = request;
         let hwnd_raw = self.hwnd().0 as isize;
         match archive {
+            None if request.path.is_remote() => self.spawn_server_listing(request),
             None if net.is_some() => {
                 spawn_network_listing(request, visited, self.tx.clone(), hwnd_raw);
             }
@@ -2500,6 +2514,10 @@ impl MainWindow {
     /// The archive location `path` points into, if any. Archives found by extension are
     /// remembered, so later paths below them need no disk access.
     fn archive_location(&self, path: &WPath) -> Option<ArchiveLoc> {
+        // An archive on a server is a file like another.
+        if path.is_remote() {
+            return None;
+        }
         let known = self.known_archives.borrow().clone();
         let is_file = |p: &WPath| {
             let w = p.to_extended();
@@ -2580,6 +2598,7 @@ impl MainWindow {
             source_archive: None,
             password: None,
             target_archive: None,
+            remote: None,
             archive_edit: Some(sc_core::copy::ArchiveEdit {
                 archive: loc.archive.clone(),
                 changes,
@@ -2611,7 +2630,9 @@ impl MainWindow {
                 return Shown::Loading;
             }
             match st.model.path() {
-                Some(p) if st.archive.is_none() && st.feed.is_none() => paths.push(p.clone()),
+                Some(p) if st.archive.is_none() && st.feed.is_none() && !p.is_remote() => {
+                    paths.push(p.clone())
+                }
                 _ => return Shown::Refused,
             }
         }
@@ -2888,6 +2909,7 @@ impl MainWindow {
                 password: None,
                 target_archive: None,
                 archive_edit: None,
+                remote: None,
                 target: Target::Mirror {
                     from: from.clone(),
                     to: to.clone(),
@@ -3000,7 +3022,8 @@ impl MainWindow {
                 return;
             };
             let archive_now = edit_session::stamp(&std::path::PathBuf::from(s.archive.to_string()));
-            edit_session::question(s, archive_now != Some(s.archive_stamp))
+            let changed = !s.archive.is_remote() && archive_now != Some(s.archive_stamp);
+            edit_session::question(s, changed)
         };
         let text = wide(&text);
         // SAFETY: valid HWND and NUL-terminated strings.
@@ -3013,7 +3036,8 @@ impl MainWindow {
             )
         };
         if answer == IDYES {
-            if !self.save_edit(id) {
+            let reason = self.panels[self.active.get()].st().error.clone();
+            if !self.save_edit(id) && self.panels[self.active.get()].st().error == reason {
                 self.set_error(
                     self.active.get(),
                     "The edited file could not be put back into its archive".to_string(),
@@ -3058,7 +3082,15 @@ impl MainWindow {
             };
             (s.panel, loc, change)
         };
-        let Some(job) = self.start_archive_edit(idx, &loc, vec![change]) else {
+        let job = if loc.archive.is_remote() {
+            let ZipChange::AddFile { source, .. } = &change else {
+                return false;
+            };
+            self.save_to_server(idx, source, &loc.archive)
+        } else {
+            self.start_archive_edit(idx, &loc, vec![change])
+        };
+        let Some(job) = job else {
             return false;
         };
         if let Some(s) = self
@@ -3228,7 +3260,7 @@ impl MainWindow {
 
     /// Shows "Archives are read-only" and returns true when panel `idx` is inside one.
     fn refuse_in_archive(&self, idx: usize) -> bool {
-        if self.refuse_in_network(idx) {
+        if self.refuse_in_network(idx) || self.refuse_on_server(idx) {
             return true;
         }
         if self.panels[idx].st().archive.is_none() {
@@ -3496,7 +3528,9 @@ impl MainWindow {
                     continue;
                 }
                 Err(hr) => {
-                    let text = hresult_text(hr);
+                    let text = self
+                        .take_reason(done.token)
+                        .unwrap_or_else(|| hresult_text(hr));
                     self.set_error(idx, format!("Cannot open {shown}: {}", text.trim_end()));
                     continue;
                 }
@@ -3507,7 +3541,8 @@ impl MainWindow {
                     // A program from an archive runs only when the user says so: the zone
                     // mark copied from the archive may be missing (the archive had none, or
                     // writing it failed), and then Windows would not warn.
-                    if runs_code(&shown) {
+                    // (By the name it has here, too: the copy's may differ.)
+                    if runs_code(&shown) || runs_code(&leaf_name(&path)) {
                         use sc_core::archive::extract::{MarkOfTheWeb, mark_of_the_web};
                         let archive = self.panels[idx]
                             .st()
@@ -3533,6 +3568,9 @@ impl MainWindow {
                 }
                 OpenKind::Edit => {
                     let editor = self.settings.borrow().editor.clone();
+                    if self.edit_from_server(idx, &editor, &path, dir.clone(), &done.inner) {
+                        continue;
+                    }
                     if !self.edit_from_zip(idx, &editor, &path, dir.clone(), &done.inner) {
                         run_program(editor, format!("\"{path}\""), dir);
                         self.set_error(idx, "Edited copy is not saved into the archive".into());
@@ -3634,8 +3672,14 @@ impl MainWindow {
                 }
             }
             ListEvent::Failed { hresult, .. } if self.ask_listing_password(idx, hresult) => {}
-            ListEvent::Failed { hresult, .. } => {
-                let message = hresult_text(hresult);
+            ListEvent::Failed {
+                hresult,
+                generation,
+                ..
+            } => {
+                let message = self
+                    .take_reason(generation)
+                    .unwrap_or_else(|| hresult_text(hresult));
                 let next = {
                     let mut st = panel.st_mut();
                     st.loading = false;
@@ -3663,6 +3707,11 @@ impl MainWindow {
                         }
                         // Nothing shown yet (start-up path is gone): fall back to the
                         // drive root, then to C:\. Never retry the same path.
+                        // A server that did not answer: Ctrl+R tries again.
+                        Some(p) if st.model.path().is_none() && p.path.is_remote() => {
+                            st.lazy = Some((p.path, NavOpts::default()));
+                            None
+                        }
                         Some(p) if st.model.path().is_none() => {
                             let root = p.path.root();
                             let next = if root != p.path {
@@ -3806,7 +3855,8 @@ impl MainWindow {
         self.next_watch_id.set(id);
         let path = {
             let mut st = self.panels[idx].st_mut();
-            let net = st.model.path().is_some_and(|p| p.net_level().is_some());
+            let path = st.model.path();
+            let net = path.is_some_and(|p| p.net_level().is_some() || p.is_remote());
             if st.feed.is_some() || st.archive.is_some() || net {
                 st.watcher = None;
                 return;
@@ -3881,6 +3931,7 @@ impl MainWindow {
             EnterArchive(WPath),
             Open(WPath, WPath),
             OpenArchived,
+            OpenRemote,
         }
         let panel = &self.panels[idx];
         let row = listview::cursor(panel.list());
@@ -3892,6 +3943,7 @@ impl MainWindow {
             match st.model.row(row) {
                 Some(Row::Parent) => Action::Up,
                 Some(Row::Entry(_, e)) if e.is_dir() => Action::Enter(base.join(&e.name)),
+                Some(Row::Entry(..)) if base.is_remote() => Action::OpenRemote,
                 Some(Row::Entry(_, e)) if st.archive.is_some() && !e.is_dir() => {
                     Action::OpenArchived
                 }
@@ -3915,6 +3967,7 @@ impl MainWindow {
                 self.go(idx, archive);
             }
             Action::OpenArchived => self.open_from_archive(idx, OpenKind::Run),
+            Action::OpenRemote => self.open_from_server(idx, OpenKind::Run),
             Action::Open(file, base) => {
                 if let Some(problem) = shell_path_problem(file.as_wide()) {
                     self.set_error(idx, format!("Cannot open: {problem}"));
@@ -3974,7 +4027,12 @@ impl MainWindow {
         if !refresh_may_start(panel.st().pending.as_ref().map(|p| p.opts.quiet)) {
             return;
         }
-        let Some(path) = panel.st().model.path().cloned() else {
+        let shown = panel.st().model.path().cloned();
+        let Some(path) = shown else {
+            let waiting = panel.st().lazy.as_ref().map(|(p, _)| p.clone());
+            if let Some(path) = waiting.filter(WPath::is_remote) {
+                self.navigate(idx, path, NavOpts::default());
+            }
             return;
         };
         self.navigate(
@@ -4444,6 +4502,10 @@ impl MainWindow {
             self.open_from_archive(idx, OpenKind::View);
             return;
         }
+        if self.remote_place(idx).is_some() {
+            self.open_from_server(idx, OpenKind::View);
+            return;
+        }
         let Some((path, is_dir, name)) = self.cursor_entry(idx) else {
             return;
         };
@@ -4464,6 +4526,10 @@ impl MainWindow {
     fn edit_cursor(&self, idx: usize) {
         if self.panels[idx].st().archive.is_some() {
             self.open_from_archive(idx, OpenKind::Edit);
+            return;
+        }
+        if self.remote_place(idx).is_some() {
+            self.open_from_server(idx, OpenKind::Edit);
             return;
         }
         let Some((path, is_dir, _)) = self.cursor_entry(idx) else {
@@ -4517,7 +4583,7 @@ impl MainWindow {
 
     /// Alt+Shift+Enter (all folders in the panel) or F3 on a folder (`names`).
     fn calc_dir_sizes(&self, idx: usize, names: Option<Vec<Vec<u16>>>) {
-        if self.refuse_in_network(idx) {
+        if self.refuse_in_network(idx) || self.refuse_on_server(idx) {
             return;
         }
         let panel = &self.panels[idx];
@@ -4664,6 +4730,9 @@ impl MainWindow {
 
     /// Alt+F7: search window, prefilled with the active panel's folder.
     fn open_search(&self, idx: usize) {
+        if self.refuse_on_server(idx) {
+            return;
+        }
         let Some(path) = self.panels[idx].st().model.path().cloned() else {
             return;
         };
@@ -4899,7 +4968,12 @@ impl MainWindow {
         }
         self.invalidate_chrome(idx);
         if let Some((path, opts)) = lazy {
-            self.navigate(idx, path, opts);
+            if path.is_remote() && self.remote.restoring.get() {
+                panel.st_mut().lazy = Some((path, opts));
+                self.set_error(idx, "Not connected. Ctrl+R connects".into());
+            } else {
+                self.navigate(idx, path, opts);
+            }
         } else if refresh {
             self.refresh(idx);
         }
@@ -4922,10 +4996,15 @@ impl MainWindow {
 
     /// Ctrl+T: new tab with the current folder, right after the active one.
     fn new_tab(&self, idx: usize) {
+        let path = self.panels[idx].st().shown_path().cloned();
+        if let Some(path) = path {
+            self.new_tab_at(idx, path);
+        }
+    }
+
+    /// A new tab showing `path`.
+    fn new_tab_at(&self, idx: usize, path: WPath) {
         let panel = &self.panels[idx];
-        let Some(path) = panel.st().shown_path().cloned() else {
-            return;
-        };
         let sort = panel.st().model.sort();
         let at = panel.active_tab.get() + 1;
         let mut tab = TabState::new();
@@ -5083,7 +5162,9 @@ impl MainWindow {
             for (i, title) in titles.iter().enumerate() {
                 tabs::insert(strip, i, title);
             }
+            self.remote.restoring.set(true);
             self.show_active_tab(idx);
+            self.remote.restoring.set(false);
         }
     }
 
@@ -5390,6 +5471,7 @@ impl MainWindow {
         // be the file itself, so resolve_target refuses it below.
         if is_move
             && listed
+            && !base.is_remote()
             && let Some(new_name) = copy_dialog::case_only_rename(&choice.target, &names)
         {
             // Inside a zip it is an archive edit; the shell would get a path into the zip.
@@ -5424,6 +5506,20 @@ impl MainWindow {
         // Into an archive: zip only (the job refuses others), never from another archive.
         let target_dir = target.folder();
         let target_archive = self.archive_location(&target_dir).map(|l| l.archive);
+        let connection = match self.copy_connection(&sources, &target_dir) {
+            Ok(c) => c,
+            Err(e) => {
+                self.set_error(idx, format!("{verb}: {e}"));
+                return;
+            }
+        };
+        if connection.is_some() && (in_archive.is_some() || target_archive.is_some()) {
+            self.set_error(
+                idx,
+                "Between an archive and a server: copy to a folder on disk first".into(),
+            );
+            return;
+        }
         if let (Some(t), Some(s)) = (&target_archive, &in_archive)
             && sc_core::archive::set_key(t) != sc_core::archive::set_key(&s.archive)
         {
@@ -5470,6 +5566,7 @@ impl MainWindow {
             password,
             target_archive,
             archive_edit: None,
+            remote: connection,
             target,
             mask: MaskSet::parse_names(&choice.mask),
             mode: choice.mode,
@@ -5926,6 +6023,10 @@ impl MainWindow {
             );
             return;
         }
+        if r.base.is_remote() {
+            self.rename_on_server(r.panel, &r.base, &r.name, new);
+            return;
+        }
         let op = FileOp::Rename {
             source: r.base.join(&r.name).as_wide().to_vec(),
             new_name: new_w.clone(),
@@ -6207,6 +6308,10 @@ impl MainWindow {
         if self.refuse_unless_zip(idx) {
             return;
         }
+        if self.remote_place(idx).is_some() {
+            self.new_folder_on_server(idx);
+            return;
+        }
         if let Some((loc, _)) = self.zip_panel(idx) {
             let Some(name) = self.ask("New folder", "Folder name:", "", None) else {
                 return;
@@ -6251,6 +6356,10 @@ impl MainWindow {
     /// shell asks for confirmation itself).
     fn delete(&self, idx: usize, permanent: bool) {
         if self.refuse_unless_zip(idx) {
+            return;
+        }
+        if self.remote_place(idx).is_some() {
+            self.delete_on_server(idx);
             return;
         }
         if let Some((loc, ix)) = self.zip_panel(idx) {
@@ -6738,13 +6847,18 @@ impl MainWindow {
             Command::Run { .. }
                 if !keep_open
                     && let Some(path) = command::folder_typed_alone(&line)
-                    && wpath_is_dir(&path) =>
+                    && (wpath_is_dir(&path) || self.server_of(&path).is_some()) =>
             {
                 self.go(idx, path)
             }
             Command::Run { program, args } => {
                 // A folder inside an archive is no working folder: the archive's is.
-                let disk = self.panels[idx].st().disk_folder().unwrap_or(dir);
+                let home = || {
+                    let home = std::env::var("USERPROFILE").ok();
+                    home.and_then(|h| WPath::parse(&h))
+                };
+                let disk = self.panels[idx].st().disk_folder();
+                let disk = disk.or_else(home).unwrap_or(dir);
                 launch(program, args, line, disk, keep_open)
             }
         }
@@ -6931,6 +7045,10 @@ impl MainWindow {
 
     /// F11 / F12: a cmd or PowerShell window in the active tab's folder (on disk).
     fn open_shell(&self, idx: usize, powershell: bool) {
+        if let Some(place) = self.remote_place(idx) {
+            self.server_console(idx, &place);
+            return;
+        }
         let dir = self.panels[idx].st().disk_folder();
         if let Some(dir) = dir {
             open_console(dir, powershell);
@@ -7287,6 +7405,10 @@ impl MainWindow {
             },
             (Row::Entry(_, e), COL_SIZE) => copy_str(item, &group_thousands(e.size)),
             (Row::Entry(_, e), COL_DATE) => copy_str(item, &format_filetime(e.mtime)),
+            // Permissions, as `chmod` takes them.
+            (Row::Entry(_, e), COL_ATTR) if st.model.path().is_some_and(WPath::is_remote) => {
+                copy_str(item, &format!("{:03o}", e.reparse_tag & 0o7777))
+            }
             (Row::Entry(_, e), COL_ATTR) => copy_str(item, &attr_string(e.attrs)),
             _ => copy_text(item, &[]),
         }
@@ -8213,6 +8335,9 @@ fn error_box(text: &str) {
 }
 
 fn wpath_is_dir(path: &WPath) -> bool {
+    if path.is_remote() {
+        return false; // not for Windows to say
+    }
     use windows::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
     };

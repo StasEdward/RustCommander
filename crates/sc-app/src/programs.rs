@@ -109,6 +109,16 @@ pub fn system_program(rel: &str) -> Option<String> {
     is_file(&p).then(|| p.to_string())
 }
 
+/// ssh.exe: the one `RUSTCOMMANDER_SSH` names (a full path), else Windows' own, else one
+/// found like another program.
+pub fn ssh() -> Option<String> {
+    let chosen = std::env::var("RUSTCOMMANDER_SSH").ok();
+    chosen
+        .filter(|p| is_file_path(p))
+        .or_else(|| system_program(r"OpenSSH\ssh.exe"))
+        .or_else(|| locate("ssh.exe", None))
+}
+
 /// cmd.exe: `%ComSpec%` when it is a full path to a file, else the system's own.
 pub fn comspec() -> Option<String> {
     std::env::var("ComSpec")

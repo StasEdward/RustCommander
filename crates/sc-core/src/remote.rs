@@ -3,7 +3,10 @@
 //!
 //! Passwords are never part of this: ssh asks for them.
 
+use crate::entry::{ATTR_DIRECTORY, ATTR_HIDDEN, Entry};
 use crate::ini::Ini;
+use crate::path::WPath;
+use crate::sftp::{Attrs, DirEntry};
 
 /// Most servers kept; also what a corrupt count in the settings is cut to.
 pub const MAX_SERVERS: usize = 200;
@@ -156,6 +159,124 @@ pub fn command_line(program: &str, args: &[String]) -> String {
     out
 }
 
+// ----- places on a server -------------------------------------------------------------------
+
+// A panel shows folders by their `WPath`. A place on a server gets one too, of a form no
+// Windows folder has: `\\sftp:nas\root\home\me` is `/home/me` on the server called `nas`.
+// A server's names are bytes, nearly always UTF-8; what is not, and a backslash, which
+// would look like a separator, is kept in code units that text does not use, so every name
+// comes back as it was.
+
+const ROOT: &str = "root";
+/// Stands for a backslash in a name.
+const BACKSLASH: char = '\u{F05C}';
+/// A byte that is not UTF-8 is this much higher: half of a surrogate pair.
+const ODD_BYTE: u16 = 0xDC00;
+
+/// A name of the server as a panel keeps it.
+pub fn name_to_wide(name: &[u8]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(name.len());
+    for chunk in name.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            let c = if c == '\\' { BACKSLASH } else { c };
+            out.extend_from_slice(c.encode_utf16(&mut [0; 2]));
+        }
+        out.extend(chunk.invalid().iter().map(|b| ODD_BYTE + u16::from(*b)));
+    }
+    out
+}
+
+/// The name of the server that `name_to_wide` made `wide` from.
+pub fn name_to_bytes(wide: &[u16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(wide.len());
+    for c in char::decode_utf16(wide.iter().copied()) {
+        let c = match c {
+            Ok(BACKSLASH) => '\\',
+            Ok(c) => c,
+            Err(e) => match e.unpaired_surrogate().checked_sub(ODD_BYTE) {
+                Some(b @ 0x80..=0xFF) => {
+                    out.push(b as u8);
+                    continue;
+                }
+                _ => char::REPLACEMENT_CHARACTER,
+            },
+        };
+        out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+    }
+    out
+}
+
+/// The part of a place that says which server: its label, without what a path cannot hold.
+pub fn server_key(label: &str) -> String {
+    label.replace(['\\', '/'], "_")
+}
+
+/// The place `path` (absolute) on the server with this key.
+pub fn place(key: &str, path: &[u8]) -> WPath {
+    let root = WPath::parse(&format!(r"\\sftp:{key}\{ROOT}")).unwrap_or_else(WPath::network);
+    path.split(|b| *b == b'/')
+        .filter(|p| !p.is_empty() && *p != b".")
+        .fold(root, |at, part| at.join(&name_to_wide(part)))
+}
+
+/// The server's key and the path on it, if `place` is one on a server.
+pub fn split_place(place: &WPath) -> Option<(String, Vec<u8>)> {
+    if !place.is_remote() {
+        return None;
+    }
+    let mut parts = place.as_wide().split(|c| *c == u16::from(b'\\')).skip(2);
+    let server = String::from_utf16_lossy(parts.next()?);
+    let key = server.strip_prefix("sftp:")?.to_string();
+    parts.next()?; // the root
+    let mut path = Vec::new();
+    for part in parts {
+        path.push(b'/');
+        path.extend(name_to_bytes(part));
+    }
+    if path.is_empty() {
+        path.push(b'/');
+    }
+    Some((key, path))
+}
+
+/// A place as the user sees it: `nas:/home/me`.
+pub fn place_text(place: &WPath) -> Option<String> {
+    let (key, path) = split_place(place)?;
+    Some(format!("{key}:{}", String::from_utf8_lossy(&path)))
+}
+
+/// An entry of a server's folder as a panel lists it. `target`: what a link leads to. The
+/// permissions are kept where a reparse tag would be, which such an entry has none of.
+pub fn entry(e: &DirEntry, target: Option<Attrs>) -> Entry {
+    let a = target.unwrap_or(e.attrs);
+    let mut attrs = 0;
+    if a.is_dir() {
+        attrs |= ATTR_DIRECTORY;
+    }
+    if e.name.starts_with(b".") {
+        attrs |= ATTR_HIDDEN;
+    }
+    let size = if a.is_dir() { 0 } else { a.size };
+    let mut out = Entry::new(&name_to_wide(&e.name), size, filetime(a.mtime), attrs);
+    out.reparse_tag = a.mode;
+    out
+}
+
+/// A time of the server (seconds since 1970) as a Windows one; 0 stays 0: not known.
+pub fn filetime(unix: u32) -> u64 {
+    const EPOCH: u64 = 11_644_473_600;
+    match unix {
+        0 => 0,
+        s => (u64::from(s) + EPOCH) * 10_000_000,
+    }
+}
+
+/// The line for the shell of a server that goes to the folder `path` and starts the user's
+/// own shell there. The path is quoted: whatever it holds, the shell takes it as a name.
+pub fn shell_in(path: &[u8]) -> String {
+    let path = String::from_utf8_lossy(path).replace('\'', r"'\''");
+    format!("cd -- '{path}' && exec \"${{SHELL:-/bin/sh}}\" -l")
+}
 // ----- settings file ---------------------------------------------------------------------
 
 const SECTION: &str = "Servers";
@@ -318,6 +439,107 @@ mod tests {
         let ini = Ini::parse("[Servers]\nCount=4000000000\nHost1=x\nPort1=99999\nHost2=a b\n");
         assert_eq!(read(&ini), [server("x")]);
         assert!(read(&Ini::new()).is_empty());
+    }
+
+    #[test]
+    fn places_round_trip() {
+        for path in [
+            "/",
+            "/home/me",
+            "/a b/\u{44F}.txt",
+            "/back\\slash/x",
+            "/\u{1F600}",
+        ] {
+            let p = place("nas", path.as_bytes());
+            assert!(p.is_remote(), "{path}");
+            let want = ("nas".to_string(), path.as_bytes().to_vec());
+            assert_eq!(split_place(&p), Some(want));
+            assert_eq!(place_text(&p), Some(format!("nas:{path}")));
+        }
+        // Not UTF-8.
+        let odd = b"/x\xFFy\xC3/\x80";
+        assert_eq!(split_place(&place("nas", odd)).unwrap().1, odd);
+        assert_eq!(place("nas", b"//a/./b/"), place("nas", b"/a/b"));
+        let local = WPath::parse(r"\\nas\share\x").unwrap();
+        assert!(!local.is_remote());
+        assert_eq!(split_place(&local), None);
+        assert_eq!(server_key(r"a\b/c"), "a_b_c");
+    }
+
+    #[test]
+    fn going_up_stops_at_the_servers_root() {
+        let p = place("nas", b"/home/me");
+        let (up, name) = p.up().unwrap();
+        assert_eq!(up, place("nas", b"/home"));
+        assert_eq!(String::from_utf16_lossy(&name), "me");
+        let root = place("nas", b"/");
+        assert_eq!(up.up().unwrap().0, root);
+        assert!(root.is_root());
+        assert_eq!(root.up(), None);
+        assert_eq!(p.root(), root);
+        assert_eq!(p.net_level(), None);
+        // Saved and read back as text.
+        assert_eq!(WPath::parse(&p.to_string()), Some(p));
+    }
+
+    #[test]
+    fn places_as_the_user_types_them() {
+        let at = |t| WPath::parse(t);
+        assert_eq!(at(" nas:/home/me/ "), Some(place("nas", b"/home/me")));
+        assert_eq!(at("nas:/"), Some(place("nas", b"/")));
+        assert_eq!(at(r"nas:\home\.\x\..\me"), Some(place("nas", b"/home/me")));
+        assert_eq!(at("nas:/../.."), Some(place("nas", b"/")));
+        assert_eq!(at("my server:/x"), Some(place("my server", b"/x")));
+        assert_eq!(at("nas:x"), None);
+        assert!(!at(r"C:\x").unwrap().is_remote());
+        assert!(!at("C:/x").unwrap().is_remote(), "a drive");
+        assert_eq!(at("https://host/x"), None, "a link");
+        assert!(!at(r"\\srv\share\a:/b").unwrap().is_remote());
+        // The command line's cd, from a folder of the server.
+        use crate::command::resolve_dir;
+        let here = place("nas", b"/home/me");
+        assert_eq!(resolve_dir(&here, ".."), Some(place("nas", b"/home")));
+        assert_eq!(
+            resolve_dir(&here, "a b/c"),
+            Some(place("nas", b"/home/me/a b/c"))
+        );
+        assert_eq!(resolve_dir(&here, "/etc"), Some(place("nas", b"/etc")));
+        assert_eq!(resolve_dir(&here, "web:/x"), Some(place("web", b"/x")));
+    }
+
+    #[test]
+    fn entries_of_a_server() {
+        let e = |name: &str, mode| DirEntry {
+            name: name.into(),
+            attrs: Attrs {
+                size: 7,
+                mode,
+                mtime: 1_000_000_000,
+            },
+        };
+        let f = entry(&e(".profile", 0o100_644), None);
+        assert!(!f.is_dir() && !f.is_link());
+        assert_eq!((f.size, f.attrs), (7, ATTR_HIDDEN));
+        assert_eq!(f.mtime, 126_444_736_000_000_000);
+        let link = e("www", 0o120_777);
+        let dir = Attrs {
+            mode: 0o040_755,
+            ..Attrs::default()
+        };
+        assert!(
+            entry(&link, Some(dir)).is_dir(),
+            "a link to a folder is one"
+        );
+        assert!(!entry(&link, None).is_dir(), "a broken one is a file");
+        assert_eq!(filetime(0), 0);
+    }
+
+    #[test]
+    fn a_shell_in_a_folder() {
+        assert_eq!(
+            shell_in(b"/a b/it's; rm -rf ~"),
+            r#"cd -- '/a b/it'\''s; rm -rf ~' && exec "${SHELL:-/bin/sh}" -l"#
+        );
     }
 
     #[test]

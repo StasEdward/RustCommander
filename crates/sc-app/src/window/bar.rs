@@ -690,10 +690,10 @@ impl MainWindow {
             Command::Run { .. } => {
                 let params = expand(&button.params, &self.bar_params(idx), &env);
                 let own = expand_env(&button.start_dir, &env);
-                // Inside an archive or on the network there is no folder to start in.
+                // Inside an archive, on the network or on a server there is no folder to start in.
                 let dir = WPath::parse(own.trim().trim_matches('"'))
                     .or_else(|| self.panels[idx].st().disk_folder())
-                    .filter(|d| d.net_level().is_none())
+                    .filter(|d| d.net_level().is_none() && !d.is_remote())
                     .or_else(|| env("USERPROFILE").and_then(|p| WPath::parse(&p)));
                 if let Some(dir) = dir {
                     start_program(command, params, dir, button.show);
@@ -710,8 +710,12 @@ impl MainWindow {
                 format!("{}\\", d.to_string().trim_end_matches('\\'))
             })
         };
+        // No program here can open a file on a server, and its bare name could be that of
+        // another file here.
+        let on_server = |i: usize| self.remote_place(i).is_some();
         let name = |i: usize| {
             self.cursor_entry(i)
+                .filter(|_| !on_server(i))
                 .map_or(String::new(), |(_, _, n)| String::from_utf16_lossy(&n))
         };
         Params {
@@ -719,9 +723,12 @@ impl MainWindow {
             target: folder(1 - idx),
             name: name(idx),
             target_name: name(1 - idx),
-            selected: self.selection(idx).map_or(Vec::new(), |(_, names)| {
-                names.iter().map(|n| String::from_utf16_lossy(n)).collect()
-            }),
+            selected: self
+                .selection(idx)
+                .filter(|_| !on_server(idx))
+                .map_or(Vec::new(), |(_, names)| {
+                    names.iter().map(|n| String::from_utf16_lossy(n)).collect()
+                }),
         }
     }
 
