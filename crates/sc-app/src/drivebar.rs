@@ -114,7 +114,7 @@ pub struct IconCache {
 }
 
 impl IconCache {
-    fn get(&self, id: SHSTOCKICONID, large: bool) -> Option<HICON> {
+    pub fn get(&self, id: SHSTOCKICONID, large: bool) -> Option<HICON> {
         if let Some(h) = self.icons.borrow().get(&(id.0, large)) {
             return Some(*h);
         }

@@ -302,7 +302,7 @@ impl MainWindow {
 
     /// True while no drop may be taken: a modal dialog of ours is open (it disables this
     /// window), or an earlier drop still waits for its dialog.
-    fn drops_blocked(&self) -> bool {
+    pub(super) fn drops_blocked(&self) -> bool {
         // SAFETY: valid HWND.
         let enabled = unsafe { IsWindowEnabled(self.hwnd()) }.as_bool();
         let pending = self.pending_drop.try_borrow().map_or(true, |p| p.is_some());

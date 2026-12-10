@@ -280,7 +280,7 @@ unsafe fn f2_hook_unguarded(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
     }
 }
 
-fn text_of(h: HWND) -> String {
+pub(crate) fn text_of(h: HWND) -> String {
     // SAFETY: valid HWND; the buffer is sized from the reported length.
     unsafe {
         let len = GetWindowTextLengthW(h).max(0) as usize;
@@ -291,7 +291,7 @@ fn text_of(h: HWND) -> String {
 }
 
 /// Dark or light theme for one control; for a combo box its dropdown list too.
-fn theme_control(dark: &DarkMode, h: HWND, use_dark: bool, dark_theme: PCWSTR) {
+pub(crate) fn theme_control(dark: &DarkMode, h: HWND, use_dark: bool, dark_theme: PCWSTR) {
     // SAFETY: valid HWNDs; theme names are static. Failure keeps the light look, which is
     // the documented fallback.
     unsafe {
@@ -312,7 +312,7 @@ fn theme_control(dark: &DarkMode, h: HWND, use_dark: bool, dark_theme: PCWSTR) {
     }
 }
 
-fn add_string(combo: HWND, s: &str) {
+pub(crate) fn add_string(combo: HWND, s: &str) {
     let w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
     // SAFETY: NUL-terminated text for the duration of the call.
     unsafe {

@@ -100,6 +100,13 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
   shares (`c$` included), then the share's folders; `..` climbs back. `cd \\computer` goes straight to a computer. An info
   bar shows the drive label and free space and has `\` and `..` buttons. F-key button bar
   at the bottom.
+- **Button bar** under the menu, as in Total Commander: one click opens a folder or starts a
+  program. Drop files, folders, programs or shortcuts on it from a panel, Explorer or the
+  desktop to add buttons, drag a button to move it, right-click to edit or delete it. A
+  button holds a program with parameters (`%P%N` the file under the cursor, `%T` the other
+  panel's folder, `%S` the marked files) and start path, `cd <folder>`, or a command of the
+  app. Configuration > Import Total Commander Button Bar takes over the buttons of
+  `default.bar`; Show > Button Bar hides the bar.
 - **Marking:**
   - Insert, Space, Shift+arrows.
   - Right mouse button, as in Total Commander: a click marks or unmarks the file, dragging

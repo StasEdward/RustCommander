@@ -4,6 +4,10 @@
 #[cfg(windows)]
 mod archive_temp;
 #[cfg(windows)]
+mod bar_dialog;
+#[cfg(windows)]
+mod bar_icons;
+#[cfg(windows)]
 mod cmdbar;
 #[cfg(windows)]
 mod copy_dialog;

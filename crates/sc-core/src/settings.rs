@@ -9,6 +9,7 @@
 //! Values read from the file are not trusted: counts, the saved first visible row and the
 //! window frame are bounded, and anything out of range falls back to its default.
 
+use crate::buttonbar::{self, BarButton};
 use crate::command::MAX_CMD_HISTORY;
 use crate::ini::Ini;
 use crate::sort::SortSpec;
@@ -139,6 +140,9 @@ pub struct Settings {
     pub copy_history: Vec<String>,
     /// Show entries with the hidden or system attribute.
     pub show_hidden: bool,
+    /// Buttons of the button bar, and whether it is shown.
+    pub buttons: Vec<BarButton>,
+    pub show_button_bar: bool,
     /// Last main window position; None: let Windows place it (first start, corrupt values).
     pub window: Option<WindowPlacement>,
 }
@@ -159,6 +163,8 @@ impl Default for Settings {
             cmd_history: Vec::new(),
             copy_history: Vec::new(),
             show_hidden: true,
+            buttons: Vec::new(),
+            show_button_bar: true,
             window: None,
         }
     }
@@ -394,6 +400,10 @@ impl Settings {
                 .get(SEC_PANELS, KEY_SHOW_HIDDEN)
                 .and_then(parse_bool)
                 .unwrap_or(d.show_hidden),
+            buttons: buttonbar::read(ini),
+            show_button_bar: buttonbar::read_shown(ini)
+                .and_then(parse_bool)
+                .unwrap_or(d.show_button_bar),
             window: read_window(ini),
         }
     }
@@ -420,6 +430,7 @@ impl Settings {
         ini.set(SEC_TOOLS, KEY_EDITOR, &self.editor);
         write_cmd_history(ini, &self.cmd_history);
         write_copy_history(ini, &self.copy_history);
+        buttonbar::write(ini, &self.buttons, self.show_button_bar);
         write_panel_session(ini, SEC_LEFT_TABS, &self.left_tabs);
         write_panel_session(ini, SEC_RIGHT_TABS, &self.right_tabs);
         if let Some(p) = &self.window {

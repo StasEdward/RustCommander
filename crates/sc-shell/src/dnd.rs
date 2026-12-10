@@ -957,4 +957,84 @@ mod tests {
         assert!(AsyncDrop::snapshot(&paths, both).is_none());
         let _ = std::fs::remove_dir_all(&src);
     }
+
+    /// Takes any drag of paths as a link and notes what it was given.
+    struct Recorder(std::rc::Rc<RefCell<Vec<DragFiles>>>);
+
+    impl DropHandler for Recorder {
+        fn enter(&self, files: &DragFiles, _: u32, _: POINT, allowed: DROPEFFECT) -> DROPEFFECT {
+            self.0.borrow_mut().push(files.clone());
+            DROPEFFECT(allowed.0 & 4) // DROPEFFECT_LINK
+        }
+        fn over(&self, _: u32, _: POINT, _: DROPEFFECT) -> DROPEFFECT {
+            DROPEFFECT_NONE
+        }
+        fn leave(&self) {}
+        fn dropped(
+            &self,
+            files: DragFiles,
+            hold: Option<AsyncDrop>,
+            _: u32,
+            _: POINT,
+            allowed: DROPEFFECT,
+        ) -> DROPEFFECT {
+            assert!(hold.is_none(), "files that stay need no keeping");
+            self.0.borrow_mut().push(files);
+            DROPEFFECT(allowed.0 & 4)
+        }
+    }
+
+    /// A drag as Explorer and our own panels offer it, through the COM object OLE calls.
+    #[test]
+    fn a_drop_hands_over_the_paths() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+        let _ole = OleApartment::init().unwrap();
+        let dir = temp_dir("target");
+        let file = dir.join("a b.txt");
+        std::fs::write(&file, b"a").unwrap();
+        let paths = vec![wide(&file)];
+        let data = data_object_for_paths(&paths).unwrap();
+        // SAFETY: a plain message-only window, destroyed below.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                windows::core::w!("STATIC"),
+                PCWSTR::null(),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let seen = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let reg = register_drop_target(hwnd, Box::new(Recorder(seen.clone()))).unwrap();
+        let target: IDropTarget = reg.target.to_interface();
+        let all = DROPEFFECT(7);
+        let (mut enter, mut drop_) = (all, all);
+        // SAFETY: live objects of this thread, effects on the stack.
+        unsafe {
+            let keys = MODIFIERKEYS_FLAGS(0);
+            target
+                .DragEnter(&data, keys, POINTL::default(), &mut enter)
+                .unwrap();
+            target
+                .Drop(&data, keys, POINTL::default(), &mut drop_)
+                .unwrap();
+        }
+        assert_eq!((enter.0, drop_.0), (4, 4), "a link, so nothing is deleted");
+        let want = DragFiles::Paths(paths);
+        assert_eq!(*seen.borrow(), vec![want.clone(), want]);
+        reg.revoke();
+        // SAFETY: our window, destroyed once.
+        let _ = unsafe { DestroyWindow(hwnd) };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
