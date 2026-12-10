@@ -3,12 +3,13 @@
 A fast dual-panel file manager for Windows, written in Rust on the native Win32 API
 ([windows-rs](https://github.com/microsoft/windows-rs)): no UI framework, no runtime, one small
 executable. Its keyboard layout follows the classic two-panel file manager tradition (F3 view,
-F5 copy, F6 move, F7 new folder, F8 delete, and so on).
+F5 copy, F6 move, F7 new folder, F8 delete, and so on). Its panels also show zip, 7z, tar and
+RAR archives, the files of SSH servers, and consoles.
 
 > Status: early development (version 0.1.0). Usable for daily navigation and file operations,
 > but expect rough edges. See [Status and roadmap](#status-and-roadmap).
 
-![Rust Commander: two panels, marked files in the left one](docs/screenshot.png)
+![Rust Commander: the button bar over two panels, marked files in the left one](docs/screenshot.png)
 
 ## Features
 
@@ -31,8 +32,8 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
   programs. A drop opens the F5 dialog with the target filled in, or F6 with Shift held. A
   right-button drop from Explorer asks Copy here / Move here first. Dragged out to Explorer,
   the desktop or another program, the items are handled by that program. Items inside an
-  archive can be dragged into the other panel only. Holding a drag over a taskbar button
-  brings that window forward, as everywhere in Windows.
+  archive or on a server can be dragged into the other panel only. Holding a drag over a
+  taskbar button brings that window forward, as everywhere in Windows.
 
   <img src="docs/screenshots/drag-drop.png" alt="Three marked files dragged onto the Photos folder of the other panel, which is highlighted" width="49%"> <img src="docs/screenshots/drop-dialog.png" alt="After the drop: the Copy dialog with X:\Backup\Photos\ filled in" width="49%">
 
@@ -71,11 +72,11 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
   and UTF-16), with size, date and depth filters. It runs on several threads, about as fast as
   `fd` on a full system drive in our measurements (see [docs/metrics.md](docs/metrics.md)).
   Results can be opened in a panel as a tab.
-- **Viewer** (F3): text and hex modes. It opens where the last one was.
-  It is memory-mapped, so large files open instantly. It
-  can open files that another program has open for writing. The mouse selects (a double click
-  a word), as do Shift+arrows; Ctrl+A selects all and Ctrl+C copies, in hex mode as hex
-  digits. F4 opens the file in an external editor, Notepad by default.
+- **Viewer** (F3): text and hex modes. It is memory-mapped, so large files open instantly, and
+  it can open files that another program has open for writing. The mouse selects (a double
+  click selects a word), as do Shift+arrows; Ctrl+A selects all and Ctrl+C copies, in hex mode
+  as hex digits. It opens where the last one was, with the same size, also after a restart.
+  F4 opens the file in an external editor, Notepad by default.
 - **Folder compare and synchronization.** Shift+F2 colors the entries of both panels by how
   they compare with the other side: only here (blue), newer (green), same time but another
   size (orange), older (dim); folders on both sides are compared with all their contents on
@@ -99,9 +100,10 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
   button shows the drive's Explorer context menu (Properties, Eject, Format, ...). The
   network button opens the network in the panel: its computers (found by network
   discovery, of connected network drives, and visited this session), then a computer's
-  shares (`c$` included), then the share's folders; `..` climbs back. `cd \\computer` goes straight to a computer. An info
-  bar shows the drive label and free space and has `\` and `..` buttons. F-key button bar
-  at the bottom.
+  shares (`c$` included), then the share's folders; `..` climbs back. `cd \\computer`
+  goes straight to a computer.
+  The `ssh` button opens SSH servers and consoles (below). An info bar shows the drive label
+  and free space and has `\` and `..` buttons. A row of F-key buttons is at the bottom.
 - **Button bar** under the menu, as in Total Commander: one click opens a folder or starts a
   program. Drop files, folders, programs or shortcuts on it from a panel, Explorer or the
   desktop to add buttons, drag a button to move it, right-click to edit or delete it. A
@@ -109,20 +111,31 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
   panel's folder, `%S` the marked files) and start path, `cd <folder>`, or a command of the
   app. Configuration > Import Total Commander Button Bar takes over the buttons of
   `default.bar`; Show > Button Bar hides the bar.
-- **Files on SSH servers.** The `ssh` button of the drive bar shows a server's files in a tab
-  of the panel: F5 and F6 copy and move both ways (within the server too) with the copy
-  engine, F3 views, F4 edits a file and puts it back, F7, F8 and Shift+F6 work, F11 opens a
-  console in the folder. `nas:/etc` works as a path in the command line and the F5 dialog.
-  The Attr column shows the permissions. Uploads replace a file only once they are whole.
-  A server has no Recycle Bin, so F8 always asks.
-- **Consoles and SSH.** The `ssh` button of the drive bar (also in the Alt+F1/F2 menu) lists
-  the hosts of `~/.ssh/config` and servers of your own, and opens a console on one in a tab
-  of the panel; PowerShell and cmd open there too, in the panel's folder. It is a full
-  terminal (colors, `vim`, `htop`, 10,000 lines of history), and Windows' own `ssh.exe`
-  connects, so your keys and settings work; passwords are never saved. All keys go to the
-  console, except Ctrl+Tab (next tab), Ctrl+` (the other panel) and Ctrl+Shift+W (closes the
-  tab, as the × on it does); Ctrl+Shift+C / V copy
-  and paste. It needs Windows 10 version 1809 or later.
+- **Files on SSH servers.** `ssh` button > a server > Files shows the server's files in a tab of
+  the panel, over SFTP:
+  - F5 and F6 copy and move both ways, and within the server, with the copy engine. An upload
+    replaces a file only once it is whole, so a broken connection leaves the old one.
+  - F3 views a file, F4 edits it and offers to put the changed file back, Enter opens a
+    temporary copy. F7, Shift+F6 and F8 work too; a server has no Recycle Bin, so F8 always
+    asks. F11 opens a console in the folder.
+  - `nas:/etc` is a path like any other, in the command line and in the F5 dialog. The Attr
+    column shows the permissions (`755`).
+  - Tabs with servers are restored on the next start, and Ctrl+R connects them.
+  - Search, folder compare and sizes, attributes and the Explorer menu are not available there.
+- **Consoles in tabs.** The same button opens a console on a server, PowerShell or cmd, in a tab
+  of the panel. It is a full terminal (colors, `vim`, `htop`, 10,000 lines of history). All keys
+  go to the program in it but [a few](#in-a-console). The × on the tab or Ctrl+Shift+W closes
+  it, and asks first if its program still runs. The buttons of the button bar work there too.
+  It needs Windows 10 version 1809 or later.
+- **SSH connections** are made by Windows' own `ssh.exe` (the OpenSSH Client), so your keys and
+  settings work. The `ssh` button lists the hosts of `~/.ssh/config`; `ssh` > Servers... adds
+  servers of your own. A password is asked for once for each connection and never saved. An
+  unknown server is asked about, and one whose key has changed is refused.
+
+  <img src="docs/screenshots/ssh.png" alt="A cmd console in a tab of the left panel, and the files of the server nas in the right one" width="70%">
+
+  *Left: a console in a tab. Right: files on the server `nas`.*
+
 - **Marking:**
   - Insert, Space, Shift+arrows.
   - Right mouse button, as in Total Commander: a click marks or unmarks the file, dragging
@@ -143,7 +156,7 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
 
 - Windows 10 version 1703 or later, or Windows 11, x64.
 - To build:
-  - Rust 1.85 or newer, for edition 2024. Development uses the latest stable release.
+  - Rust 1.93 or newer. Development uses the latest stable release.
   - The MSVC toolchain: Visual Studio Build Tools with the "Desktop development with C++"
     workload, which includes the Windows SDK. The resource compiler (`rc.exe`) from the SDK is
     needed to embed the manifest and icon.
@@ -183,7 +196,9 @@ powershell -File scripts\smoke_all.ps1          # UI smoke tests (see below)
 
 The UI smoke tests in `scripts\` start a build from `target\m4\release`
 (`cargo build --release --target-dir target\m4`) and drive it with window messages. They work
-only in `%TEMP%`, and they back up and restore the INI file.
+only in `%TEMP%`, and they back up and restore the INI file. Leave the mouse and keyboard alone
+while they run: a window that loses the focus fails some checks. `smoke_all.ps1` runs the main
+ones; `smoke_server.ps1` also needs a test SSH server, as its first lines explain.
 
 ## Releases
 
@@ -209,14 +224,14 @@ Pull requests get the same checks and build, with the exe attached to the run as
 | Ctrl+PgDn | Open the file under the cursor as an archive |
 | Ctrl+\ | Root of the drive |
 | Alt+Left / Alt+Right | Back / forward |
-| Alt+F1 / Alt+F2 | Drive menu for the left / right panel |
+| Alt+F1 / Alt+F2 | Drive menu for the left / right panel (SSH and consoles too) |
 | F3 | View file (on a folder: calculate its size) |
 | F4 | Edit file in the external editor |
 | F5 | Copy |
 | F6 / Shift+F6 | Move / rename |
 | F7 | New folder |
-| F8, Del / Shift+Del | Delete to Recycle Bin / delete permanently |
-| F11 / F12 | Open cmd / PowerShell in the current folder |
+| F8, Del / Shift+Del | Delete to Recycle Bin / delete permanently (on a server: always permanently) |
+| F11 / F12 | Open cmd / PowerShell in the current folder (on a server: a console there) |
 | Alt+F7 | Search |
 | Shift+F10, Menu key | Explorer context menu |
 | Alt+Enter | Properties |
@@ -229,14 +244,15 @@ Pull requests get the same checks and build, with the exe attached to the run as
 | Ctrl+Alt+letters | Quick search by name |
 | Ctrl+F3 ... Ctrl+F6 | Sort by name / extension / date / size (again: reverse) |
 | Ctrl+H | Show / hide hidden and system files |
-| Ctrl+R | Refresh |
+| Ctrl+R | Refresh (connects to the server of a restored tab) |
 | Ctrl+L | Calculate occupied space |
 | Alt+Shift+Enter | Calculate sizes of all folders (sorted by Size: folders by that size) |
 | Shift+F2 | Compare the panels' folders (again: off) |
 | Ctrl+Shift+F2 | Synchronize the panels' folders |
 | Ctrl+Shift+F3 | Compare two files by content |
 | Ctrl+U | Swap panels |
-| Ctrl+T / Ctrl+W / Ctrl+Tab | New tab / close tab / next tab |
+| Ctrl+T / Ctrl+W | New tab / close tab (so does a middle click on it) |
+| Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
 | Ctrl+Enter / Ctrl+Shift+Enter | Put name / full path into the command line |
 | Ctrl+Down | Command line history |
 | Shift+Enter (in the command line) | Run in a console that stays open |
@@ -244,16 +260,43 @@ Pull requests get the same checks and build, with the exe attached to the run as
 | F1 | About (with diagnostics for bug reports) |
 | F10, Alt | Menu |
 
+### In a console
+
+Every other key goes to the program in the console, Ctrl+W included.
+
+| Key | Action |
+|---|---|
+| Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
+| Ctrl+`` ` `` | Other panel |
+| Ctrl+Shift+W | Close the console |
+| Ctrl+Shift+C, Ctrl+Insert | Copy the selected text |
+| Ctrl+Shift+V, Shift+Insert | Paste |
+| Shift+PgUp / Shift+PgDn | Scroll through the history |
+| Enter, when the program has ended | Start it again |
+
+### In the viewer
+
+| Key | Action |
+|---|---|
+| Tab, H | Text / hex |
+| Shift+arrows, Shift+PgUp / PgDn / Home / End | Select |
+| Ctrl+A | Select all |
+| Ctrl+C, Ctrl+Insert | Copy the selected text |
+| Esc, F3 | Close |
+
 ## Project structure
 
 ```
 crates/
   sc-core/    UI-independent logic, unit-tested: paths, listing, sorting, panel model,
               masks, search engine, content matching, folder sizes, INI settings,
-              command line parsing, directory watcher
-  sc-shell/   Windows shell COM wrappers: IFileOperation, context menu, COM apartment
+              command line parsing, directory watcher, copy engine, archives, SFTP client,
+              button bar
+  sc-shell/   Windows shell COM wrappers: IFileOperation, context menu, drag and drop,
+              shortcuts, COM apartment
   sc-app/     The executable: main window, panels, tabs, menus, dialogs, viewer, search
-              window, drive bar, command line, dark mode
+              window, drive bar, button bar, consoles, SSH connections, command line,
+              dark mode
 resources/    Application manifest (Common Controls v6, Per-Monitor V2 DPI, long paths)
               and resource script
 scripts/      Check and UI smoke test scripts (PowerShell)
@@ -268,9 +311,10 @@ Done:
 - File operations and the Explorer context menu.
 - Directory watching.
 - Search.
-- Viewer and external editor.
+- Viewer (with selection and copying) and external editor.
 - Quick filter and folder sizes.
 - Command line, menu bar, drive bar, button bar.
+- Files on SSH servers; consoles in the panels' tabs.
 - Dark theme.
 - Browsing zip, 7z, tar and RAR archives, RAR volume sets and passwords.
 - Writing into zip archives: copy, move, new folder, rename, delete, F4 save-back.
