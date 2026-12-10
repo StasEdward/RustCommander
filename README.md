@@ -93,10 +93,11 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
   History is kept between sessions. Typing in a panel goes to the command line.
 - **Drive bar** with drive icons. A drive button (or Alt+F1/F2) opens, as in Total
   Commander, the folder the other panel shows on that drive, else the panel's last folder
-  there; the drive the panel already shows goes to its root. The network button opens the
-  network in the panel: its computers (found by network discovery, of connected network
-  drives, and visited this session), then a computer's shares (`c$` included), then the
-  share's folders; `..` climbs back. `cd \\computer` goes straight to a computer. An info
+  there; the drive the panel already shows goes to its root. A right click on a drive
+  button shows the drive's Explorer context menu (Properties, Eject, Format, ...). The
+  network button opens the network in the panel: its computers (found by network
+  discovery, of connected network drives, and visited this session), then a computer's
+  shares (`c$` included), then the share's folders; `..` climbs back. `cd \\computer` goes straight to a computer. An info
   bar shows the drive label and free space and has `\` and `..` buttons. F-key button bar
   at the bottom.
 - **Marking:**

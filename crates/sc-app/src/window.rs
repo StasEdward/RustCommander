@@ -1719,6 +1719,7 @@ impl MainWindow {
                 self.on_mouse_down(point_from_lparam(lparam));
                 LRESULT(0)
             }
+            WM_RBUTTONUP if self.on_right_click_top(point_from_lparam(lparam)) => LRESULT(0),
             WM_MOUSEMOVE => {
                 let pt = point_from_lparam(lparam);
                 if self.dragging.get() {
@@ -6376,6 +6377,38 @@ impl MainWindow {
         }
     }
 
+    /// A right click on a drive button: the drive's Explorer context menu (Properties,
+    /// Format, Eject, ...), as a right click on a drive in Explorer. False when the click
+    /// was not on a drive button.
+    fn on_right_click_top(&self, pt: POINT) -> bool {
+        let Some((idx, TopHot::Drive(slot))) = self.top_hit(pt) else {
+            return false;
+        };
+        let Some(path) = drive_menu_path(slot) else {
+            return true; // the network button has no menu
+        };
+        let mut screen = pt;
+        let extended = key_down(VK_SHIFT);
+        // SAFETY: valid HWND; `screen` is a writable POINT.
+        unsafe {
+            let _ = ClientToScreen(self.hwnd(), &mut screen);
+        }
+        let result = contextmenu::show(self.hwnd(), &[path], screen, extended, &|h| {
+            // The old handler is released after the borrow ends: its Release may re-enter.
+            let old = self.menu_handler.replace(h);
+            drop(old);
+        });
+        if let Err(e) = result
+            && e.code() != HRESULT(0x800704C7_u32 as i32)
+        {
+            self.set_error(idx, format!("Context menu: {}", e.message().trim_end()));
+        }
+        // A label, a format or an eject changes what the info bars show.
+        self.request_drive_info(0);
+        self.request_drive_info(1);
+        true
+    }
+
     // ----- bottom bar ----------------------------------------------------------------
 
     fn button_at(&self, pt: POINT) -> Option<usize> {
@@ -8041,6 +8074,19 @@ fn wpath_is_dir(path: &WPath) -> bool {
     attrs != INVALID_FILE_ATTRIBUTES && attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0
 }
 
+/// What a drive button's context menu is for: the drive's root (`C:\`); the network
+/// button has none.
+fn drive_menu_path(slot: DriveSlot) -> Option<Vec<u16>> {
+    match slot {
+        DriveSlot::Drive(letter) => Some(
+            format!("{}:\\", letter.to_ascii_uppercase())
+                .encode_utf16()
+                .collect(),
+        ),
+        DriveSlot::Network => None,
+    }
+}
+
 /// The folder a drive button opens in a panel, as in Total Commander: the root for the
 /// drive the panel already shows; else the folder the other panel shows on that drive
 /// (`other`, on disk); else the panel's own last folder there; else the root.
@@ -8274,6 +8320,14 @@ mod tests {
         // A plain navigation puts the cursor where it was asked to and marks nothing.
         let (focus, marks) = restore_after(Some(w("x")), false, true, Some(w("B")), set(&["A"]));
         assert_eq!((focus, marks), (Some(w("x")), None));
+    }
+
+    #[test]
+    fn a_drive_button_has_the_menu_of_its_root() {
+        let w = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+        assert_eq!(drive_menu_path(DriveSlot::Drive('C')), Some(w(r"C:\")));
+        assert_eq!(drive_menu_path(DriveSlot::Drive('e')), Some(w(r"E:\")));
+        assert_eq!(drive_menu_path(DriveSlot::Network), None);
     }
 
     #[test]
