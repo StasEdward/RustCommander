@@ -72,8 +72,9 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
   `fd` on a full system drive in our measurements (see [docs/metrics.md](docs/metrics.md)).
   Results can be opened in a panel as a tab.
 - **Viewer** (F3): text and hex modes. It is memory-mapped, so large files open instantly. It
-  can open files that another program has open for writing. F4 opens the file in an external
-  editor, Notepad by default.
+  can open files that another program has open for writing. The mouse selects (a double click
+  a word), as do Shift+arrows; Ctrl+A selects all and Ctrl+C copies, in hex mode as hex
+  digits. F4 opens the file in an external editor, Notepad by default.
 - **Folder compare and synchronization.** Shift+F2 colors the entries of both panels by how
   they compare with the other side: only here (blue), newer (green), same time but another
   size (orange), older (dim); folders on both sides are compared with all their contents on
