@@ -40,7 +40,11 @@ mod programs;
 #[cfg(windows)]
 mod search;
 #[cfg(windows)]
+mod server_dialog;
+#[cfg(windows)]
 mod tabs;
+#[cfg(windows)]
+mod terminal;
 #[cfg(windows)]
 mod theme;
 #[cfg(windows)]

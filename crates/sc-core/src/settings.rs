@@ -12,6 +12,7 @@
 use crate::buttonbar::{self, BarButton};
 use crate::command::MAX_CMD_HISTORY;
 use crate::ini::Ini;
+use crate::remote::{self, Server};
 use crate::sort::SortSpec;
 use std::io;
 use std::path::Path;
@@ -143,6 +144,8 @@ pub struct Settings {
     /// Buttons of the button bar, and whether it is shown.
     pub buttons: Vec<BarButton>,
     pub show_button_bar: bool,
+    /// SSH servers the user added (those of `~/.ssh/config` are not among them).
+    pub servers: Vec<Server>,
     /// Last main window position; None: let Windows place it (first start, corrupt values).
     pub window: Option<WindowPlacement>,
 }
@@ -165,6 +168,7 @@ impl Default for Settings {
             show_hidden: true,
             buttons: Vec::new(),
             show_button_bar: true,
+            servers: Vec::new(),
             window: None,
         }
     }
@@ -404,6 +408,7 @@ impl Settings {
             show_button_bar: buttonbar::read_shown(ini)
                 .and_then(parse_bool)
                 .unwrap_or(d.show_button_bar),
+            servers: remote::read(ini),
             window: read_window(ini),
         }
     }
@@ -431,6 +436,7 @@ impl Settings {
         write_cmd_history(ini, &self.cmd_history);
         write_copy_history(ini, &self.copy_history);
         buttonbar::write(ini, &self.buttons, self.show_button_bar);
+        remote::write(ini, &self.servers);
         write_panel_session(ini, SEC_LEFT_TABS, &self.left_tabs);
         write_panel_session(ini, SEC_RIGHT_TABS, &self.right_tabs);
         if let Some(p) = &self.window {

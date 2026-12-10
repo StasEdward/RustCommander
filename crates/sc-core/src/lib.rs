@@ -21,6 +21,7 @@ pub mod panel;
 pub mod path;
 pub mod portable;
 pub mod program;
+pub mod remote;
 pub mod search;
 pub mod settings;
 pub mod sort;

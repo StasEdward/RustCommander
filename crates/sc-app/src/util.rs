@@ -154,6 +154,33 @@ pub fn set_clipboard_text(owner: windows::Win32::Foundation::HWND, text: &str) -
     }
 }
 
+/// The text on the clipboard, if there is any.
+pub fn clipboard_text(owner: windows::Win32::Foundation::HWND) -> Option<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    // SAFETY: standard clipboard sequence; the data stays the clipboard's and is read only
+    // while it is locked, up to its size.
+    unsafe {
+        OpenClipboard(Some(owner)).ok()?;
+        let text = (|| {
+            let mem = HGLOBAL(GetClipboardData(CF_UNICODETEXT).ok()?.0);
+            let p = GlobalLock(mem) as *const u16;
+            if p.is_null() {
+                return None;
+            }
+            let units = std::slice::from_raw_parts(p, GlobalSize(mem) / 2);
+            let len = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+            let text = String::from_utf16_lossy(&units[..len]);
+            let _ = GlobalUnlock(mem);
+            Some(text)
+        })();
+        let _ = CloseClipboard();
+        text
+    }
+}
+
 /// Why the shell would misread `path` (a display path), if it would: it takes plain paths,
 /// which Windows normalizes (a trailing dot or space dropped, `con` a device) and limits
 /// to 260 characters, while the panels list such files through `\\?\`. None when fine.

@@ -20,7 +20,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::UI::Shell::{
     SHGSI_ICON, SHGSI_LARGEICON, SHGSI_SMALLICON, SHGetStockIconInfo, SHSTOCKICONID,
     SHSTOCKICONINFO, SIID_DRIVECD, SIID_DRIVEFIXED, SIID_DRIVENET, SIID_DRIVERAM, SIID_DRIVEREMOVE,
-    SIID_MYNETWORK,
+    SIID_MYNETWORK, SIID_SERVER,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DestroyIcon, DrawIconEx, HICON};
 use windows::core::PCWSTR;
@@ -30,6 +30,7 @@ pub const DRIVEBAR_HEIGHT: i32 = 26;
 pub const INFOBAR_HEIGHT: i32 = 22;
 pub const DRIVE_BUTTON_WIDTH: i32 = 40;
 pub const NET_BUTTON_WIDTH: i32 = 40;
+pub const SSH_BUTTON_WIDTH: i32 = 50;
 pub const INFO_BUTTON_WIDTH: i32 = 24;
 const ICON_SIZE: i32 = 16;
 
@@ -67,18 +68,23 @@ pub enum DriveSlot {
     Drive(char),
     /// "\": the network place (its computers, then their shares). No context menu.
     Network,
+    /// Servers and consoles: opens a menu. No context menu.
+    Ssh,
 }
 
-/// Button cells of a drive bar: drives first, then the network button. Cells that do
-/// not fit in `bar` are left out.
+/// Button cells of a drive bar: drives first, then the network and ssh buttons. Cells that
+/// do not fit in `bar` are left out.
 pub fn layout(bar: RECT, drives: &[Drive], dpi: u32) -> Vec<(DriveSlot, RECT)> {
     let s = |v: i32| crate::util::scale(v, dpi);
-    let mut out = Vec::with_capacity(drives.len() + 1);
+    let mut out = Vec::with_capacity(drives.len() + 2);
     let mut x = bar.left + s(2);
     let slots = drives
         .iter()
         .map(|d| (DriveSlot::Drive(d.letter), s(DRIVE_BUTTON_WIDTH)))
-        .chain(Some((DriveSlot::Network, s(NET_BUTTON_WIDTH))));
+        .chain([
+            (DriveSlot::Network, s(NET_BUTTON_WIDTH)),
+            (DriveSlot::Ssh, s(SSH_BUTTON_WIDTH)),
+        ]);
     for (slot, w) in slots {
         if x + w > bar.right {
             break;
@@ -204,6 +210,7 @@ pub fn paint_drive_bar(
                     (stock_id(kind), l.to_ascii_lowercase().to_string())
                 }
                 DriveSlot::Network => (SIID_MYNETWORK, "\\".to_string()),
+                DriveSlot::Ssh => (SIID_SERVER, "ssh".to_string()),
             };
             let x = rc.left + s(3);
             let y = rc.top + (rc.bottom - rc.top - icon) / 2;
@@ -352,7 +359,7 @@ mod tests {
     }
 
     #[test]
-    fn layout_clips_and_ends_with_network() {
+    fn layout_clips_and_ends_with_ssh() {
         let drives: Vec<Drive> = "CDEFG"
             .chars()
             .map(|letter| Drive { letter, kind: 3 })
@@ -364,8 +371,9 @@ mod tests {
             bottom: 26,
         };
         let cells = layout(bar, &drives, 96);
-        assert_eq!(cells.len(), 6);
+        assert_eq!(cells.len(), 7);
         assert_eq!(cells[5].0, DriveSlot::Network);
+        assert_eq!(cells[6].0, DriveSlot::Ssh);
         let narrow = RECT { right: 90, ..bar };
         assert_eq!(layout(narrow, &drives, 96).len(), 2);
     }
