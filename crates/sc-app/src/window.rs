@@ -12,6 +12,7 @@
 //! that can re-enter. Handlers that run re-entrantly (list view notifications) use
 //! `try_borrow` and fall back to harmless defaults instead of panicking.
 
+mod console;
 mod drag;
 
 use crate::archive_temp;
@@ -31,6 +32,7 @@ use crate::menu::{self, Cmd};
 use crate::programs;
 use crate::search::{self, Feed, WM_APP_SEARCH_FEED, WM_APP_SEARCH_GOTO};
 use crate::tabs;
+use crate::terminal::{self, Terminal};
 use crate::theme::Theme;
 use crate::util::{
     app_icons, copy_str, copy_text, format_filetime, hiword, loword, scale, shell_path_problem,
@@ -441,6 +443,9 @@ struct TabState {
     /// The index the archive listing used (encrypted flags, names encrypted, volumes).
     archive_index: Option<Arc<sc_core::archive::ArchiveIndex>>,
     listing_cancel: ListingCancel,
+    /// The tab is a console (see `console`): nothing is listed in it, and `lazy` only says
+    /// which folder it is about.
+    terminal: Option<Terminal>,
 }
 
 impl TabState {
@@ -473,6 +478,7 @@ impl TabState {
             archive: None,
             archive_index: None,
             listing_cancel: ListingCancel::default(),
+            terminal: None,
         }
     }
 
@@ -497,6 +503,9 @@ impl TabState {
 
     /// Tab caption: last folder name, or the root itself.
     fn title(&self) -> String {
+        if let Some(t) = &self.terminal {
+            return t.title();
+        }
         if let Some(t) = &self.feed {
             return t.clone();
         }
@@ -1708,7 +1717,7 @@ impl MainWindow {
             }
             WM_NOTIFY => self.on_notify(wparam, lparam),
             WM_SETFOCUS => {
-                let list = self.panels[self.active.get()].list();
+                let list = self.focus_hwnd(self.active.get());
                 // SAFETY: valid child HWND.
                 unsafe {
                     let _ = SetFocus(Some(list));
@@ -1753,6 +1762,12 @@ impl MainWindow {
             }
             drag::WM_APP_DROP => {
                 self.on_drop();
+                LRESULT(0)
+            }
+            terminal::WM_APP_TERMINAL => {
+                if let Some(note) = terminal::Note::from_wparam(wparam.0) {
+                    self.on_terminal(note, HWND(lparam.0 as _));
+                }
                 LRESULT(0)
             }
             WM_APP_COMPARE => {
@@ -1853,7 +1868,11 @@ impl MainWindow {
                 LRESULT(0)
             }
             WM_CLOSE => {
-                if !self.ask_unsaved_edits() || !self.stop_copy_jobs() || !self.ask_shell_ops() {
+                if !self.ask_unsaved_edits()
+                    || !self.ask_consoles()
+                    || !self.stop_copy_jobs()
+                    || !self.ask_shell_ops()
+                {
                     return LRESULT(0);
                 }
                 if let Err(e) = self.save_settings() {
@@ -1970,6 +1989,7 @@ impl MainWindow {
                 cmdbar::apply_theme(combo, &theme, &self.dark);
             }
         }
+        self.theme_consoles();
         drop(old);
         self.layout();
     }
@@ -2115,6 +2135,9 @@ impl MainWindow {
                 );
             }
             listview::fit_columns(list, dpi);
+        }
+        for idx in 0..PANELS {
+            self.show_tab_window(idx);
         }
         self.layout_cmd_line();
         // SAFETY: valid HWND.
@@ -2341,6 +2364,10 @@ impl MainWindow {
         match slot {
             // The network, as in Total Commander: its computers, then their shares.
             DriveSlot::Network => self.go(idx, WPath::network()),
+            DriveSlot::Ssh => {
+                self.ssh_menu(idx);
+                return;
+            }
             DriveSlot::Drive(letter) => {
                 let other = self.panels[1 - idx]
                     .try_st()
@@ -2370,6 +2397,7 @@ impl MainWindow {
     /// Starts listing `path` in panel `idx`. The current listing stays visible until the
     /// first result arrives (or, for a quiet refresh, until the listing is complete).
     fn navigate(&self, idx: usize, path: WPath, opts: NavOpts) {
+        self.leave_console(idx);
         self.cancel_opening(idx);
         let net = path.net_level();
         let archive = if net.is_some() {
@@ -3971,8 +3999,8 @@ impl MainWindow {
 
     fn activate(&self, idx: usize) {
         self.active.set(idx);
-        let list = self.panels[idx].list();
-        // SAFETY: valid child HWND. NM_SETFOCUS updates the path bars.
+        let list = self.focus_hwnd(idx);
+        // SAFETY: valid child HWND. NM_SETFOCUS (a console's note) updates the path bars.
         unsafe {
             let _ = SetFocus(Some(list));
         }
@@ -4017,6 +4045,12 @@ impl MainWindow {
                 let _ = AppendMenuW(menu, flags, (i + 1) as usize, PCWSTR(label.as_ptr()));
             }
         }
+        const SSH: i32 = 27;
+        // SAFETY: valid menu and static text.
+        unsafe {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, SSH as usize, w!("SSH and consoles..."));
+        }
         let bar = self.panels[idx].rects.get().drivebar;
         let mut pt = POINT {
             x: bar.left,
@@ -4043,6 +4077,10 @@ impl MainWindow {
             let letter = char::from(b'A' + (cmd - 1) as u8);
             // The same folder as the drive's button would open (it activates the panel).
             self.drive_click(idx, DriveSlot::Drive(letter));
+            return;
+        }
+        if cmd == SSH {
+            self.ssh_menu(idx);
             return;
         }
         self.activate(idx);
@@ -4639,7 +4677,7 @@ impl MainWindow {
         // SAFETY: valid HWNDs.
         unsafe {
             let _ = SetForegroundWindow(self.hwnd());
-            let _ = SetFocus(Some(self.panels[idx].list()));
+            let _ = SetFocus(Some(self.focus_hwnd(idx)));
         }
         self.activate(idx);
     }
@@ -4801,6 +4839,15 @@ impl MainWindow {
         let tab = panel.active_tab.get();
         tabs::set_current(strip, tab);
         invalidate(strip);
+        self.show_tab_window(idx);
+        if self.console_hwnd(idx).is_some() {
+            listview::set_count(list, 0, false);
+            self.invalidate_chrome(idx);
+            if self.compare.borrow().is_some() {
+                self.recompare();
+            }
+            return;
+        }
         let (count, row, top, sort, lazy, refresh) = {
             let mut st = panel.st_mut();
             let row = st
@@ -4843,6 +4890,7 @@ impl MainWindow {
         self.park_active_tab(idx);
         panel.active_tab.set(tab);
         self.show_active_tab(idx);
+        self.refocus(idx);
     }
 
     /// Ctrl+T: new tab with the current folder, right after the active one.
@@ -4862,13 +4910,21 @@ impl MainWindow {
         self.park_active_tab(idx);
         panel.active_tab.set(at);
         self.show_active_tab(idx);
+        self.refocus(idx);
     }
 
     /// Ctrl+W / middle click: closes a tab (the last one stays).
     fn close_tab(&self, idx: usize, tab: usize) {
         let panel = &self.panels[idx];
+        if tab >= panel.tab_count() || !self.ask_close_console(idx, tab) {
+            return;
+        }
+        let console = panel.tabs.borrow()[tab].terminal.is_some();
+        if console && panel.tab_count() == 1 {
+            self.new_tab(idx); // files again in place of the last console
+        }
         let count = panel.tab_count();
-        if count <= 1 || tab >= count {
+        if count <= 1 {
             return;
         }
         let active = panel.active_tab.get();
@@ -4881,6 +4937,7 @@ impl MainWindow {
             drop(gone);
             tabs::delete(panel.tab_strip.get(), tab);
             self.show_active_tab(idx);
+            self.refocus(idx);
         } else {
             if tab < active {
                 panel.active_tab.set(active - 1);
@@ -5010,9 +5067,15 @@ impl MainWindow {
         let cursor = listview::cursor(list);
         let top = listview::top_index(list);
         let tabs = panel.tabs.borrow();
-        let sessions = tabs
+        // Consoles are not opened again at the next start.
+        let saved_active = tabs[..active]
+            .iter()
+            .filter(|t| t.terminal.is_none())
+            .count();
+        let sessions: Vec<TabSession> = tabs
             .iter()
             .enumerate()
+            .filter(|(_, t)| t.terminal.is_none())
             .filter_map(|(i, t)| {
                 let path = t.shown_path()?.to_string();
                 let (top, name) = if i == active {
@@ -5059,8 +5122,8 @@ impl MainWindow {
             })
             .collect();
         PanelSession {
+            active: saved_active.min(sessions.len().saturating_sub(1)),
             tabs: sessions,
-            active,
         }
     }
 
@@ -7276,7 +7339,10 @@ impl MainWindow {
                 );
                 SetTextColor(hdc, bar_text);
 
-                let path = st.shown_path().map(|x| x.to_string()).unwrap_or_default();
+                let path = match &st.terminal {
+                    Some(t) => t.caption(),
+                    None => st.shown_path().map(|x| x.to_string()).unwrap_or_default(),
+                };
                 let mut rc = RECT {
                     left: r.pathbar.left + pad,
                     right: r.pathbar.right - pad,
@@ -8083,7 +8149,7 @@ fn drive_menu_path(slot: DriveSlot) -> Option<Vec<u16>> {
                 .encode_utf16()
                 .collect(),
         ),
-        DriveSlot::Network => None,
+        DriveSlot::Network | DriveSlot::Ssh => None,
     }
 }
 
