@@ -23,9 +23,11 @@ mod select;
 use crate::darkmode::DarkMode;
 use crate::theme::Theme;
 use crate::util::{app_icons, scale, set_clipboard_text, wide};
+use crate::window;
 use memchr::memchr_iter;
 use sc_core::format::group_thousands;
 use sc_core::path::WPath;
+use sc_core::settings::WindowPlacement;
 use select::{RowCells, Selection, Step, char_col, hex_col};
 use std::cell::{Cell, RefCell};
 use std::sync::Once;
@@ -716,6 +718,48 @@ fn register() {
     });
 }
 
+thread_local! {
+    /// Where the next viewer opens: the place of the one moved or resized last. The viewers
+    /// are all on the UI thread.
+    static PLACEMENT: Cell<Option<WindowPlacement>> = const { Cell::new(None) };
+}
+
+/// Where the last viewer was, for the settings; None: none was open yet.
+pub fn placement() -> Option<WindowPlacement> {
+    PLACEMENT.get()
+}
+
+/// The place saved in the settings.
+pub fn set_placement(p: Option<WindowPlacement>) {
+    PLACEMENT.set(p);
+}
+
+/// Records where the window `hwnd` is. A maximized one keeps the frame it returns to.
+fn remember_placement(hwnd: HWND) {
+    // SAFETY: valid HWND and out pointer.
+    let (minimized, maximized, rc) = unsafe {
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err() {
+            return;
+        }
+        (IsIconic(hwnd).as_bool(), IsZoomed(hwnd).as_bool(), rc)
+    };
+    if minimized {
+        return;
+    }
+    let frame = WindowPlacement {
+        left: rc.left,
+        top: rc.top,
+        right: rc.right,
+        bottom: rc.bottom,
+        maximized: false,
+    };
+    PLACEMENT.set(Some(WindowPlacement {
+        maximized,
+        ..PLACEMENT.get().filter(|_| maximized).unwrap_or(frame)
+    }));
+}
+
 /// Opens a viewer window for `path`. Returns a message if the file cannot be read.
 pub fn open(owner: HWND, path: &WPath, theme: &Theme, dark: &DarkMode) -> Result<(), String> {
     register();
@@ -752,22 +796,35 @@ pub fn open(owner: HWND, path: &WPath, theme: &Theme, dark: &DarkMode) -> Result
         selecting: Cell::new(false),
         note: RefCell::new(String::new()),
     });
+    // SAFETY: valid HWND.
+    let dpi = unsafe { GetDpiForWindow(owner) };
+    let place = PLACEMENT
+        .get()
+        .map(|p| window::fit_to_monitor(p, scale(window::WINDOW_EDGE_SLACK, dpi)));
+    let (x, y, w, h) = match &place {
+        Some(p) => (p.left, p.top, p.width(), p.height()),
+        None => (
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            scale(1000, dpi),
+            scale(700, dpi),
+        ),
+    };
     let title = wide(&format!("{} - Viewer", path));
     let ptr = Box::into_raw(viewer);
     // SAFETY: class registered; lpParam is our state, taken over in WM_NCCREATE and freed
     // in WM_NCDESTROY.
     let hwnd = unsafe {
-        let dpi = GetDpiForWindow(owner);
         let hinstance = GetModuleHandleW(None).unwrap_or_default();
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             CLASS,
             PCWSTR(title.as_ptr()),
             WS_OVERLAPPEDWINDOW | WS_VSCROLL,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            scale(1000, dpi),
-            scale(700, dpi),
+            x,
+            y,
+            w,
+            h,
             Some(owner),
             None,
             Some(hinstance.into()),
@@ -799,7 +856,12 @@ pub fn open(owner: HWND, path: &WPath, theme: &Theme, dark: &DarkMode) -> Result
     }
     // SAFETY: valid HWND.
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        let show = if place.is_some_and(|p| p.maximized) {
+            SW_SHOWMAXIMIZED
+        } else {
+            SW_SHOW
+        };
+        let _ = ShowWindow(hwnd, show);
         let _ = SetForegroundWindow(hwnd);
     }
     Ok(())
@@ -1509,7 +1571,12 @@ unsafe fn wnd_proc_unguarded(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 make_font(v, hwnd);
                 LRESULT(0)
             }
+            WM_MOVE => {
+                remember_placement(hwnd);
+                LRESULT(0)
+            }
             WM_SIZE => {
+                remember_placement(hwnd);
                 update_scrollbar(v, hwnd);
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)

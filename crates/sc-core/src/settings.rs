@@ -65,7 +65,7 @@ pub struct PanelSession {
     pub active: usize,
 }
 
-/// Main window position: the normal (restored) frame in screen pixels, and whether the
+/// Position of the main window or the viewer: the normal (restored) frame in screen pixels, and whether the
 /// window was maximized. Restoring a maximized window returns it to this frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowPlacement {
@@ -148,6 +148,8 @@ pub struct Settings {
     pub servers: Vec<Server>,
     /// Last main window position; None: let Windows place it (first start, corrupt values).
     pub window: Option<WindowPlacement>,
+    /// The same of the viewer (F3).
+    pub viewer: Option<WindowPlacement>,
 }
 
 /// Default F4 editor: present on every Windows 10/11.
@@ -170,6 +172,7 @@ impl Default for Settings {
             show_button_bar: true,
             servers: Vec::new(),
             window: None,
+            viewer: None,
         }
     }
 }
@@ -186,6 +189,7 @@ const KEY_EDITOR: &str = "Editor";
 const SEC_CMD_HISTORY: &str = "CommandHistory";
 const SEC_COPY_HISTORY: &str = "CopyHistory";
 const SEC_WINDOW: &str = "Window";
+const SEC_VIEWER: &str = "Viewer";
 const SEC_LEFT_TABS: &str = "LeftTabs";
 const SEC_RIGHT_TABS: &str = "RightTabs";
 /// Upper bound when reading, so a corrupt Count cannot make us allocate wildly.
@@ -242,27 +246,27 @@ fn read_panel_session(ini: &Ini, sec: &str) -> PanelSession {
     PanelSession { tabs, active }
 }
 
-fn read_window(ini: &Ini) -> Option<WindowPlacement> {
-    let num = |key: &str| ini.get(SEC_WINDOW, key)?.trim().parse::<i32>().ok();
+fn read_window(ini: &Ini, section: &str) -> Option<WindowPlacement> {
+    let num = |key: &str| ini.get(section, key)?.trim().parse::<i32>().ok();
     let p = WindowPlacement {
         left: num("Left")?,
         top: num("Top")?,
         right: num("Right")?,
         bottom: num("Bottom")?,
         maximized: ini
-            .get(SEC_WINDOW, "Maximized")
+            .get(section, "Maximized")
             .and_then(parse_bool)
             .unwrap_or(false),
     };
     p.is_sane().then_some(p)
 }
 
-fn write_window(ini: &mut Ini, p: &WindowPlacement) {
-    ini.set(SEC_WINDOW, "Left", &p.left.to_string());
-    ini.set(SEC_WINDOW, "Top", &p.top.to_string());
-    ini.set(SEC_WINDOW, "Right", &p.right.to_string());
-    ini.set(SEC_WINDOW, "Bottom", &p.bottom.to_string());
-    ini.set(SEC_WINDOW, "Maximized", if p.maximized { "1" } else { "0" });
+fn write_window(ini: &mut Ini, section: &str, p: &WindowPlacement) {
+    ini.set(section, "Left", &p.left.to_string());
+    ini.set(section, "Top", &p.top.to_string());
+    ini.set(section, "Right", &p.right.to_string());
+    ini.set(section, "Bottom", &p.bottom.to_string());
+    ini.set(section, "Maximized", if p.maximized { "1" } else { "0" });
 }
 
 fn read_cmd_history(ini: &Ini) -> Vec<String> {
@@ -409,7 +413,8 @@ impl Settings {
                 .and_then(parse_bool)
                 .unwrap_or(d.show_button_bar),
             servers: remote::read(ini),
-            window: read_window(ini),
+            window: read_window(ini, SEC_WINDOW),
+            viewer: read_window(ini, SEC_VIEWER),
         }
     }
 
@@ -440,7 +445,10 @@ impl Settings {
         write_panel_session(ini, SEC_LEFT_TABS, &self.left_tabs);
         write_panel_session(ini, SEC_RIGHT_TABS, &self.right_tabs);
         if let Some(p) = &self.window {
-            write_window(ini, p);
+            write_window(ini, SEC_WINDOW, p);
+        }
+        if let Some(p) = &self.viewer {
+            write_window(ini, SEC_VIEWER, p);
         }
     }
 
@@ -796,6 +804,13 @@ mod tests {
                 right: -500,
                 bottom: 940,
                 maximized: true,
+            }),
+            viewer: Some(WindowPlacement {
+                left: 10,
+                top: 20,
+                right: 810,
+                bottom: 620,
+                maximized: false,
             }),
             ..Settings::default()
         };
