@@ -63,8 +63,8 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
   while a tab shows the archive and never saved. Ctrl+PgDn opens a RAR self-extractor
   (`.exe`). Passwords for zip and 7z are not supported yet.
 - **Other file operations through the Windows shell** (`IFileOperation`): rename, delete to
-  the Recycle Bin, new folder. Rename happens in place (Shift+F6, or click the name of the
-  file under the cursor once more): Enter or clicking elsewhere applies it, Esc cancels.
+  the Recycle Bin, new folder. Rename happens in place (Shift+F6, or click the name of a
+  file, then once more after a pause): Enter or clicking elsewhere applies it, Esc cancels.
   Elevation dialogs work as in Explorer. The
   Explorer context menu is available too (right click, Shift+F10, Menu key).
 - **Search** (Alt+F7). Searches by name masks (`*.rs;*.toml | target*`) and by content (UTF-8
