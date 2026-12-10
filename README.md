@@ -63,8 +63,8 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
   while a tab shows the archive and never saved. Ctrl+PgDn opens a RAR self-extractor
   (`.exe`). Passwords for zip and 7z are not supported yet.
 - **Other file operations through the Windows shell** (`IFileOperation`): rename, delete to
-  the Recycle Bin, new folder. Rename happens in place (Shift+F6, or click the name of the
-  file under the cursor once more): Enter or clicking elsewhere applies it, Esc cancels.
+  the Recycle Bin, new folder. Rename happens in place (Shift+F6, or click the name of a
+  file, then once more after a pause): Enter or clicking elsewhere applies it, Esc cancels.
   Elevation dialogs work as in Explorer. The
   Explorer context menu is available too (right click, Shift+F10, Menu key).
 - **Search** (Alt+F7). Searches by name masks (`*.rs;*.toml | target*`) and by content (UTF-8
@@ -72,8 +72,9 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
   `fd` on a full system drive in our measurements (see [docs/metrics.md](docs/metrics.md)).
   Results can be opened in a panel as a tab.
 - **Viewer** (F3): text and hex modes. It is memory-mapped, so large files open instantly. It
-  can open files that another program has open for writing. F4 opens the file in an external
-  editor, Notepad by default.
+  can open files that another program has open for writing. The mouse selects (a double click
+  a word), as do Shift+arrows; Ctrl+A selects all and Ctrl+C copies, in hex mode as hex
+  digits. F4 opens the file in an external editor, Notepad by default.
 - **Folder compare and synchronization.** Shift+F2 colors the entries of both panels by how
   they compare with the other side: only here (blue), newer (green), same time but another
   size (orange), older (dim); folders on both sides are compared with all their contents on
