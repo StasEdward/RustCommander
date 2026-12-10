@@ -11,6 +11,16 @@ const BACKSLASH: u16 = b'\\' as u16;
 const SLASH: u16 = b'/' as u16;
 const COLON: u16 = b':' as u16;
 const DOT: u16 = b'.' as u16;
+/// What a place on an SSH server begins with: `\\sftp:`.
+const REMOTE: [u16; 7] = [
+    BACKSLASH,
+    BACKSLASH,
+    b's' as u16,
+    b'f' as u16,
+    b't' as u16,
+    b'p' as u16,
+    COLON,
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WPath(Vec<u16>);
@@ -40,6 +50,19 @@ fn to_upper_ascii(c: u16) -> u16 {
     }
 }
 
+/// Takes `nas:/home/me`, a place on a server as the user sees it, apart into the server's
+/// name and the path. Not `C:/x` (a drive) nor `https://x` (a link).
+fn remote_text(s: &[u16]) -> Option<(&[u16], &[u16])> {
+    let colon = s.iter().position(|&c| c == COLON)?;
+    let (key, rest) = (&s[..colon], &s[colon + 1..]);
+    let link = rest.starts_with(&[SLASH, SLASH]);
+    (key.len() >= 2
+        && !key.iter().any(|&c| is_sep(c))
+        && rest.first().is_some_and(|&c| is_sep(c))
+        && !link)
+        .then_some((key, rest))
+}
+
 impl WPath {
     /// Parses and normalizes user input such as `c:`, `C:/Users/../Windows`, `\\srv\share\`.
     /// Returns `None` for relative or otherwise unsupported paths.
@@ -67,7 +90,12 @@ impl WPath {
         }
 
         let (root, rest): (Vec<u16>, &[u16]) =
-            if unc_from_prefix || (s.len() >= 2 && is_sep(s[0]) && is_sep(s[1])) {
+            if let Some((key, rest)) = remote_text(s).filter(|_| !unc_from_prefix) {
+                let mut root = REMOTE.to_vec();
+                root.extend_from_slice(key);
+                root.extend(r"\root".encode_utf16());
+                (root, rest)
+            } else if unc_from_prefix || (s.len() >= 2 && is_sep(s[0]) && is_sep(s[1])) {
                 // UNC: \\server\share[\...]
                 let body = if unc_from_prefix { s } else { &s[2..] };
                 let mut parts = body.split(|&c| is_sep(c)).filter(|p| !p.is_empty());
@@ -151,6 +179,13 @@ impl WPath {
         WPath(vec![BACKSLASH, BACKSLASH])
     }
 
+    /// A place on an SSH server (see `remote`): not a folder Windows knows. Its first part
+    /// holds a `:`, which no computer's name can, so that a Windows function it is given by
+    /// mistake fails at once.
+    pub fn is_remote(&self) -> bool {
+        self.0.starts_with(&REMOTE)
+    }
+
     /// For the network (`\\`) and a computer (`\\server`): which of them. These
     /// list computers and shares; they are not folders, and no file operation takes them.
     pub fn net_level(&self) -> Option<NetLevel> {
@@ -178,6 +213,9 @@ impl WPath {
     /// and above a share root its computer, above a computer the network. File operations
     /// use `parent`, which stops at the share.
     pub fn up(&self) -> Option<(WPath, Vec<u16>)> {
+        if self.is_remote() {
+            return self.parent();
+        }
         match self.net_level() {
             Some(NetLevel::Network) => None,
             Some(NetLevel::Computer) => Some((WPath::network(), self.0[2..].to_vec())),
@@ -279,7 +317,10 @@ impl WPath {
 
 impl std::fmt::Display for WPath {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.to_string_lossy())
+        match crate::remote::place_text(self) {
+            Some(text) => f.write_str(&text),
+            None => f.write_str(&self.to_string_lossy()),
+        }
     }
 }
 

@@ -421,6 +421,7 @@ pub(crate) fn retry_needs_password(hr: i32) -> bool {
 pub(crate) fn error_text_with_detail(hr: i32, detail: Option<&str>) -> String {
     match detail {
         Some(name) if hr == sc_core::archive::E_VOLUME_MISSING => format!("Volume missing: {name}"),
+        Some(said) if hr == sc_core::copy::E_REMOTE => said.to_string(),
         Some(size) if hr == sc_core::archive::E_MEMORY_LIMIT => {
             format!("Needs more memory than allowed (dictionary of {size})")
         }
@@ -435,6 +436,9 @@ fn hr_message(hr: i32) -> String {
     // The engine's own codes: the system has no text for them.
     if hr == E_SAME_FILE {
         return "Source and target are the same file".to_string();
+    }
+    if hr == sc_core::copy::E_REMOTE {
+        return "The server refuses, or the connection is lost".to_string();
     }
     if hr == E_LINK_UNCHECKED {
         return "Cannot check where the link points, so the existing file was not replaced"

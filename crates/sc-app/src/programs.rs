@@ -31,6 +31,11 @@ fn windows_dir() -> Option<WPath> {
     folder(|b| unsafe { GetSystemWindowsDirectoryW(Some(b)) })
 }
 
+/// `is_file` for a full path as text; false for anything else.
+fn is_file_path(path: &str) -> bool {
+    WPath::parse(path).is_some_and(|p| is_file(&p))
+}
+
 /// An existing file, not a folder.
 fn is_file(path: &WPath) -> bool {
     let p = path.to_extended();
@@ -102,6 +107,16 @@ pub fn locate(name: &str, base: Option<&WPath>) -> Option<String> {
 pub fn system_program(rel: &str) -> Option<String> {
     let p = WPath::parse(&format!("{}\\{rel}", system_dir()?))?;
     is_file(&p).then(|| p.to_string())
+}
+
+/// ssh.exe: the one `RUSTCOMMANDER_SSH` names (a full path), else Windows' own, else one
+/// found like another program.
+pub fn ssh() -> Option<String> {
+    let chosen = std::env::var("RUSTCOMMANDER_SSH").ok();
+    chosen
+        .filter(|p| is_file_path(p))
+        .or_else(|| system_program(r"OpenSSH\ssh.exe"))
+        .or_else(|| locate("ssh.exe", None))
 }
 
 /// cmd.exe: `%ComSpec%` when it is a full path to a file, else the system's own.

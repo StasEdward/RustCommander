@@ -87,10 +87,16 @@ pub fn prompt_text(verb: &str, single: Option<&str>, files: usize, folders: usiz
 
 /// A folder as F5/F6 shows it: with a trailing `\`, which means "into this folder".
 pub fn folder_text(path: &str) -> String {
-    if path.ends_with('\\') {
+    // A folder of a server: `nas:/home`.
+    let sep = if path.find(":/").is_some_and(|at| at > 1) {
+        '/'
+    } else {
+        '\\'
+    };
+    if path.ends_with(sep) {
         path.to_string()
     } else {
-        format!("{path}\\")
+        format!("{path}{sep}")
     }
 }
 

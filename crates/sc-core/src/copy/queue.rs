@@ -155,6 +155,7 @@ mod tests {
             password: None,
             target_archive: None,
             archive_edit: None,
+            remote: None,
             target: Target::Into(wp(into)),
             mask: MaskSet::parse("*.*"),
             mode: OverwriteMode::Ask,

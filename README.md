@@ -101,6 +101,12 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
   shares (`c$` included), then the share's folders; `..` climbs back. `cd \\computer` goes straight to a computer. An info
   bar shows the drive label and free space and has `\` and `..` buttons. F-key button bar
   at the bottom.
+- **Files on SSH servers.** The `ssh` button of the drive bar shows a server's files in a tab
+  of the panel: F5 and F6 copy and move both ways (within the server too) with the copy
+  engine, F3 views, F4 edits a file and puts it back, F7, F8 and Shift+F6 work, F11 opens a
+  console in the folder. `nas:/etc` works as a path in the command line and the F5 dialog.
+  The Attr column shows the permissions. Uploads replace a file only once they are whole.
+  A server has no Recycle Bin, so F8 always asks.
 - **Consoles and SSH.** The `ssh` button of the drive bar (also in the Alt+F1/F2 menu) lists
   the hosts of `~/.ssh/config` and servers of your own, and opens a console on one in a tab
   of the panel; PowerShell and cmd open there too, in the panel's folder. It is a full

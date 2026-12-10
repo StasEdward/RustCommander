@@ -4,7 +4,11 @@
 #[cfg(windows)]
 mod archive_temp;
 #[cfg(windows)]
+mod askpass;
+#[cfg(windows)]
 mod cmdbar;
+#[cfg(windows)]
+mod connections;
 #[cfg(windows)]
 mod copy_dialog;
 #[cfg(windows)]
@@ -52,6 +56,10 @@ mod window;
 
 #[cfg(windows)]
 fn main() {
+    // Started by ssh to ask for a password, not by the user.
+    if let Some(code) = askpass::run() {
+        std::process::exit(code);
+    }
     util::opt_out_of_power_throttling();
     if let Err(e) = window::run() {
         util::fatal_error(&format!("Rust Commander failed to start:\n{e}"));
