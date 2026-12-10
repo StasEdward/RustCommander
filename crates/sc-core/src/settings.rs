@@ -11,6 +11,7 @@
 
 use crate::command::MAX_CMD_HISTORY;
 use crate::ini::Ini;
+use crate::remote::{self, Server};
 use crate::sort::SortSpec;
 use std::io;
 use std::path::Path;
@@ -139,6 +140,8 @@ pub struct Settings {
     pub copy_history: Vec<String>,
     /// Show entries with the hidden or system attribute.
     pub show_hidden: bool,
+    /// SSH servers the user added (those of `~/.ssh/config` are not among them).
+    pub servers: Vec<Server>,
     /// Last main window position; None: let Windows place it (first start, corrupt values).
     pub window: Option<WindowPlacement>,
 }
@@ -159,6 +162,7 @@ impl Default for Settings {
             cmd_history: Vec::new(),
             copy_history: Vec::new(),
             show_hidden: true,
+            servers: Vec::new(),
             window: None,
         }
     }
@@ -394,6 +398,7 @@ impl Settings {
                 .get(SEC_PANELS, KEY_SHOW_HIDDEN)
                 .and_then(parse_bool)
                 .unwrap_or(d.show_hidden),
+            servers: remote::read(ini),
             window: read_window(ini),
         }
     }
@@ -420,6 +425,7 @@ impl Settings {
         ini.set(SEC_TOOLS, KEY_EDITOR, &self.editor);
         write_cmd_history(ini, &self.cmd_history);
         write_copy_history(ini, &self.copy_history);
+        remote::write(ini, &self.servers);
         write_panel_session(ini, SEC_LEFT_TABS, &self.left_tabs);
         write_panel_session(ini, SEC_RIGHT_TABS, &self.right_tabs);
         if let Some(p) = &self.window {

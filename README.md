@@ -101,6 +101,13 @@ F5 copy, F6 move, F7 new folder, F8 delete, and so on).
   shares (`c$` included), then the share's folders; `..` climbs back. `cd \\computer` goes straight to a computer. An info
   bar shows the drive label and free space and has `\` and `..` buttons. F-key button bar
   at the bottom.
+- **Consoles and SSH.** The `ssh` button of the drive bar (also in the Alt+F1/F2 menu) lists
+  the hosts of `~/.ssh/config` and servers of your own, and opens a console on one in a tab
+  of the panel; PowerShell and cmd open there too, in the panel's folder. It is a full
+  terminal (colors, `vim`, `htop`, 10,000 lines of history), and Windows' own `ssh.exe`
+  connects, so your keys and settings work; passwords are never saved. All keys go to the
+  console, except Ctrl+Tab (next tab) and Ctrl+` (the other panel); Ctrl+Shift+C / V copy
+  and paste. It needs Windows 10 version 1809 or later.
 - **Marking:**
   - Insert, Space, Shift+arrows.
   - Right mouse button, as in Total Commander: a click marks or unmarks the file, dragging
