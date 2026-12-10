@@ -398,6 +398,15 @@ mod tests {
     }
 
     #[test]
+    fn a_drive_root_has_its_explorer_menu() {
+        // A right click on a drive button: the menu of the drive itself (Properties, ...).
+        let _ole = crate::OleApartment::init().unwrap();
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        let menu = context_menu_of(HWND::default(), &[one(&format!("{drive}\\"))]);
+        assert!(menu.is_ok(), "{:?}", menu.err());
+    }
+
+    #[test]
     fn menu_of_items_of_one_folder() {
         let _ole = crate::OleApartment::init().unwrap();
         let dir = std::env::temp_dir().join(format!("sc-cm-one-{}", std::process::id()));

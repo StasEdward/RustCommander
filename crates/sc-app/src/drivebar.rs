@@ -65,7 +65,7 @@ pub fn list_drives() -> Vec<Drive> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriveSlot {
     Drive(char),
-    /// "\": network share (asks for a UNC path).
+    /// "\": the network place (its computers, then their shares). No context menu.
     Network,
 }
 
