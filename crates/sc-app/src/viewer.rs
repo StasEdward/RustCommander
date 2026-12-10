@@ -15,18 +15,22 @@
 //! bar is by bytes, so it needs no line index and stays quick on files of many GB.
 //!
 //! Keys: Esc or F3 closes, H (or Tab) switches text/hex, arrows, PgUp/PgDn, Home/End,
-//! mouse wheel.
+//! mouse wheel. The mouse selects (a double click a word), as do Shift and the arrows;
+//! Ctrl+A selects all, Ctrl+C copies.
+
+mod select;
 
 use crate::darkmode::DarkMode;
 use crate::theme::Theme;
-use crate::util::{app_icons, scale, wide};
+use crate::util::{app_icons, scale, set_clipboard_text, wide};
 use memchr::memchr_iter;
 use sc_core::format::group_thousands;
 use sc_core::path::WPath;
-use std::cell::Cell;
+use select::{RowCells, Selection, Step, char_col, hex_col};
+use std::cell::{Cell, RefCell};
 use std::sync::Once;
 use windows::Win32::Foundation::{
-    COLORREF, CloseHandle, GENERIC_READ, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    COLORREF, CloseHandle, GENERIC_READ, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Globalization::{CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
 use windows::Win32::Graphics::Gdi::*;
@@ -59,6 +63,11 @@ const ROW_BYTES: usize = MAX_LINE_CHARS * 4;
 const BACK_WINDOW: usize = 1 << 20;
 const HEX_BYTES: usize = 16;
 const TAB: usize = 4;
+/// Where the text begins in the window, in pixels.
+const ORIGIN: POINT = POINT { x: 4, y: 2 };
+/// Scrolls while the mouse is held outside the text, selecting on.
+const TIMER_SCROLL: usize = 1;
+const SCROLL_INTERVAL_MS: u32 = 50;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -143,6 +152,8 @@ pub struct ViewerColors {
     pub text: COLORREF,
     pub dim: COLORREF,
     pub status_bg: COLORREF,
+    pub sel_bg: COLORREF,
+    pub sel_text: COLORREF,
 }
 
 struct Viewer {
@@ -163,6 +174,11 @@ struct Viewer {
     char_w: Cell<i32>,
     char_h: Cell<i32>,
     colors: ViewerColors,
+    sel: Cell<Option<Selection>>,
+    /// The left button is held down, selecting.
+    selecting: Cell<bool>,
+    /// What copying did, for the status line, until the selection changes.
+    note: RefCell<String>,
 }
 
 impl Viewer {
@@ -257,32 +273,6 @@ impl Viewer {
             Mode::Hex => offset / HEX_BYTES,
             Mode::Text => self.rows().containing(offset),
         }
-    }
-
-    /// Decoded text of the row starting at byte `start`, without the line break, tabs
-    /// expanded, cut to a limit.
-    fn line_text(&self, start: usize) -> Vec<u16> {
-        let bytes = self.data.bytes();
-        let end = self.rows().end(start);
-        let raw = &bytes[start.min(end)..end];
-        let mut units: Vec<u16> = match self.encoding {
-            Encoding::Utf16 => raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .take(MAX_LINE_CHARS * 2)
-                .map(|c| u16::from_le_bytes(*c))
-                .collect(),
-            Encoding::Utf8 => {
-                let cut = &raw[..raw.len().min(MAX_LINE_CHARS * 4)];
-                String::from_utf8_lossy(cut).encode_utf16().collect()
-            }
-            Encoding::Ansi => ansi_to_wide(&raw[..raw.len().min(MAX_LINE_CHARS)]),
-        };
-        while matches!(units.last(), Some(&0x0A) | Some(&0x0D)) {
-            units.pop();
-        }
-        display_units(&units)
     }
 
     fn hex_row(&self, row: usize) -> Vec<u16> {
@@ -452,13 +442,8 @@ impl<'a> Rows<'a> {
     }
 }
 
-/// A line as drawn: tabs expanded, other control characters as a middle dot, cut at
-/// `MAX_LINE_CHARS`.
-pub(crate) fn display_units(units: &[u16]) -> Vec<u16> {
-    display_units_upto(units, MAX_LINE_CHARS)
-}
-
-/// `display_units` cut at `limit` characters.
+/// A line as drawn: tabs expanded, other control characters as a middle dot, cut at `limit`
+/// characters.
 pub(crate) fn display_units_upto(units: &[u16], limit: usize) -> Vec<u16> {
     let mut out = Vec::with_capacity(units.len().min(limit));
     for &u in units {
@@ -700,6 +685,14 @@ pub(crate) fn load_with(
     }
 }
 
+/// The point of a mouse message.
+fn point(lparam: LPARAM) -> POINT {
+    POINT {
+        x: i32::from(lparam.0 as u16 as i16),
+        y: i32::from((lparam.0 >> 16) as u16 as i16),
+    }
+}
+
 fn register() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
@@ -709,7 +702,7 @@ fn register() {
             let (icon, icon_small) = app_icons(hinstance.into());
             let wc = WNDCLASSEXW {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
-                style: CS_HREDRAW | CS_VREDRAW,
+                style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
                 lpfnWndProc: Some(wnd_proc),
                 hInstance: hinstance.into(),
                 hIcon: icon,
@@ -752,7 +745,12 @@ pub fn open(owner: HWND, path: &WPath, theme: &Theme, dark: &DarkMode) -> Result
             text: p.list_text,
             dim: p.text_dim,
             status_bg: p.status_bg,
+            sel_bg: p.active_bg,
+            sel_text: p.active_text,
         },
+        sel: Cell::new(None),
+        selecting: Cell::new(false),
+        note: RefCell::new(String::new()),
     });
     let title = wide(&format!("{} - Viewer", path));
     let ptr = Box::into_raw(viewer);
@@ -927,25 +925,51 @@ fn paint(v: &Viewer, hwnd: HWND) {
         let text_rows = v.rows();
         let mut at = Some(v.top.get());
         for r in 0..rows {
-            let line = match v.mode.get() {
+            let y = ORIGIN.y + r as i32 * ch;
+            match v.mode.get() {
                 Mode::Hex => {
                     let i = v.top.get() + r;
                     if i >= v.hex_rows() {
                         break;
                     }
-                    v.hex_row(i)
+                    let line = v.hex_row(i);
+                    let _ = TextOutW(mem, ORIGIN.x, y, &line);
+                    if let Some((from, to)) = v.hex_span(i) {
+                        let x = |col: usize| ORIGIN.x + col as i32 * cw;
+                        paint_selected(
+                            mem,
+                            c,
+                            &line,
+                            y,
+                            ch,
+                            (x(hex_col(from)), x(hex_col(to - 1) + 2)),
+                        );
+                        paint_selected(mem, c, &line, y, ch, (x(char_col(from)), x(char_col(to))));
+                        SetTextColor(mem, c.text);
+                    }
                 }
                 Mode::Text => {
                     let Some(start) = at else {
                         break;
                     };
                     at = text_rows.next(start);
-                    let t = v.line_text(start);
-                    let l = v.left.get().min(t.len());
-                    t[l..(l + cols).min(t.len())].to_vec()
+                    let cells = v.row_cells(start);
+                    let (line, l) = visible(&cells, v.left.get(), cols);
+                    let _ = TextOutW(mem, ORIGIN.x, y, line);
+                    if let Some((from, to, past)) = v.text_span(&cells)
+                        && (to > l || past)
+                    {
+                        let edges = text_edges(mem, line);
+                        let x = |col: usize| {
+                            ORIGIN.x + edges[col.saturating_sub(l).min(edges.len() - 1)]
+                        };
+                        // A selected line break shows as half a character.
+                        let end = x(to) + if past && to >= l { (cw / 2).max(1) } else { 0 };
+                        paint_selected(mem, c, line, y, ch, (x(from), end));
+                        SetTextColor(mem, c.text);
+                    }
                 }
-            };
-            let _ = TextOutW(mem, 4, 2 + r as i32 * ch, &line);
+            }
         }
         // Status line.
         let srect = RECT {
@@ -963,16 +987,28 @@ fn paint(v: &Viewer, hwnd: HWND) {
             Mode::Text => format!("Text {}", v.encoding.name()),
             Mode::Hex => "Hex".to_string(),
         };
+        let mut notes = String::new();
+        if let Some(note) = part_note(v.part) {
+            notes.push_str(&format!("{note}   "));
+        }
+        if let Some((a, b)) = v.selected() {
+            notes.push_str(&format!(
+                "Selected: {} bytes   ",
+                group_thousands((b - a) as u64)
+            ));
+        }
+        let copied = v.note.borrow();
+        if !copied.is_empty() {
+            notes.push_str(&format!("{copied}   "));
+        }
         let status = format!(
             "{} bytes   {}   {}%   {}H: text/hex   Esc: close",
             group_thousands(v.file_size),
             mode,
             pct,
-            match part_note(v.part) {
-                Some(note) => format!("{note}   "),
-                None => String::new(),
-            }
+            notes
         );
+        drop(copied);
         let s: Vec<u16> = status.encode_utf16().collect();
         let _ = TextOutW(mem, 4, h - ch - 2, &s);
         let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
@@ -981,6 +1017,329 @@ fn paint(v: &Viewer, hwnd: HWND) {
         let _ = DeleteObject(HGDIOBJ(bmp.0));
         let _ = DeleteDC(mem);
         let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+/// The part of a text row in view: its columns from `left` on, at most `cols`, and the first
+/// of them.
+fn visible(cells: &RowCells, left: usize, cols: usize) -> (&[u16], usize) {
+    let l = left.min(cells.units.len());
+    (&cells.units[l..(l + cols).min(cells.units.len())], l)
+}
+
+/// Where each character of `line` begins in pixels from the line's start, and last where the
+/// line ends. Measured, not counted: a character the font lacks comes from another font and
+/// may be wider.
+fn text_edges(hdc: HDC, line: &[u16]) -> Vec<i32> {
+    let mut edges = vec![0; line.len() + 1];
+    if !line.is_empty() {
+        let mut size = SIZE::default();
+        // SAFETY: valid DC; the string and the positions are as long as said.
+        unsafe {
+            let _ = GetTextExtentExPointW(
+                hdc,
+                PCWSTR(line.as_ptr()),
+                line.len() as i32,
+                0,
+                None,
+                Some(edges[1..].as_mut_ptr()),
+                &mut size,
+            );
+        }
+    }
+    edges
+}
+
+/// Paints the pixels `span` of a line drawn at `y` again, as selected: the whole line once
+/// more in the same place, clipped, so the characters stay where they were.
+fn paint_selected(hdc: HDC, c: ViewerColors, line: &[u16], y: i32, ch: i32, span: (i32, i32)) {
+    let rc = RECT {
+        left: span.0,
+        top: y,
+        right: span.1,
+        bottom: y + ch,
+    };
+    // SAFETY: valid paint DC; the string is as long as said. The text color is the caller's
+    // to set again.
+    unsafe {
+        let brush = CreateSolidBrush(c.sel_bg);
+        FillRect(hdc, &rc, brush);
+        let _ = DeleteObject(HGDIOBJ(brush.0));
+        SetTextColor(hdc, c.sel_text);
+        if !line.is_empty() {
+            let _ = ExtTextOutW(
+                hdc,
+                ORIGIN.x,
+                y,
+                ETO_CLIPPED,
+                Some(&rc),
+                PCWSTR(line.as_ptr()),
+                line.len() as u32,
+                None,
+            );
+        }
+    }
+}
+
+fn redraw(hwnd: HWND) {
+    // SAFETY: valid HWND.
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// Sets the selection (or takes it away).
+fn set_selection(v: &Viewer, hwnd: HWND, sel: Option<Selection>) {
+    v.sel.set(sel);
+    v.note.borrow_mut().clear();
+    redraw(hwnd);
+}
+
+/// The byte at `pt` (client coordinates): the one under it, or for `nearest` the place
+/// between two bytes that is nearest. Outside the text, the nearest row's.
+fn offset_at(v: &Viewer, hwnd: HWND, pt: POINT, nearest: bool) -> usize {
+    let len = v.data.bytes().len();
+    let (cw, ch) = (v.char_w.get(), v.char_h.get());
+    let page = page_rows(v, hwnd);
+    let r = ((pt.y - ORIGIN.y).div_euclid(ch)).clamp(0, page as i32 - 1) as usize;
+    let x = pt.x - ORIGIN.x;
+    // How many of the characters that begin and end at these edges are left of `x`.
+    let passed = |begin: i32, end: i32| {
+        let edge = if nearest { (begin + end) / 2 } else { end - 1 };
+        x > edge
+    };
+    match v.mode.get() {
+        Mode::Hex => {
+            let row = v.top.get() + r;
+            let cell = |i: usize| {
+                let (from, to) = if x >= char_col(0) as i32 * cw - cw {
+                    (char_col(i), char_col(i) + 1)
+                } else {
+                    (hex_col(i), hex_col(i) + 3)
+                };
+                passed(from as i32 * cw, to as i32 * cw)
+            };
+            let i = (0..HEX_BYTES).take_while(|i| cell(*i)).count();
+            (row * HEX_BYTES + i).min(len)
+        }
+        Mode::Text => {
+            let rows = v.rows();
+            let mut row = v.top.get();
+            for _ in 0..r {
+                match rows.next(row) {
+                    Some(next) => row = next,
+                    None => return len, // below the last row
+                }
+            }
+            let cells = v.row_cells(row);
+            let mut rc = RECT::default();
+            // SAFETY: valid HWND; the window DC is released here, its font put back.
+            let (l, edges) = unsafe {
+                let _ = GetClientRect(hwnd, &mut rc);
+                let cols = (rc.right / cw).max(1) as usize + 1;
+                let (line, l) = visible(&cells, v.left.get(), cols);
+                let hdc = GetDC(Some(hwnd));
+                let old = SelectObject(hdc, HGDIOBJ(v.font.get().0));
+                let edges = text_edges(hdc, line);
+                SelectObject(hdc, old);
+                ReleaseDC(Some(hwnd), hdc);
+                (l, edges)
+            };
+            let i = edges.windows(2).take_while(|e| passed(e[0], e[1])).count();
+            cells.off(l + i)
+        }
+    }
+}
+
+/// The left button went down at `pt`: a selection begins there, or with Shift goes there.
+fn begin_select(v: &Viewer, hwnd: HWND, pt: POINT, shift: bool) {
+    let caret = offset_at(v, hwnd, pt, true);
+    let anchor = match v.sel.get() {
+        Some(s) if shift => s.anchor,
+        _ => caret,
+    };
+    set_selection(v, hwnd, Some(Selection { anchor, caret }));
+    // SAFETY: valid HWND; let go of at the button's release.
+    unsafe {
+        SetCapture(hwnd);
+        SetTimer(Some(hwnd), TIMER_SCROLL, SCROLL_INTERVAL_MS, None);
+    }
+    v.selecting.set(true);
+}
+
+/// The mouse is at `pt` with the button held down.
+fn select_to(v: &Viewer, hwnd: HWND, pt: POINT) {
+    let Some(sel) = v.sel.get() else {
+        return;
+    };
+    let caret = offset_at(v, hwnd, pt, true);
+    if caret != sel.caret {
+        set_selection(v, hwnd, Some(Selection { caret, ..sel }));
+    }
+}
+
+fn end_select(v: &Viewer, hwnd: HWND) {
+    if v.selecting.replace(false) {
+        // SAFETY: valid HWND; our own timer and capture.
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_SCROLL);
+            let _ = ReleaseCapture();
+        }
+    }
+}
+
+/// While the button is held down outside the text, the text scrolls that way.
+fn scroll_select(v: &Viewer, hwnd: HWND) {
+    let mut pt = POINT::default();
+    let mut rc = RECT::default();
+    // SAFETY: valid HWND and out pointers.
+    unsafe {
+        if GetCursorPos(&mut pt).is_err() {
+            return;
+        }
+        let _ = ScreenToClient(hwnd, &mut pt);
+        let _ = GetClientRect(hwnd, &mut rc);
+    }
+    let ch = v.char_h.get();
+    let bottom = rc.bottom - ch - 4; // the status line
+    let (past, down) = if pt.y < 0 {
+        (-pt.y, false)
+    } else if pt.y >= bottom {
+        (pt.y - bottom, true)
+    } else {
+        (-1, false)
+    };
+    let mut scrolled = false;
+    if past >= 0 {
+        // Faster the further out.
+        let rows = 1 + (past / (2 * ch)).min(10) as usize;
+        scroll_to(v, hwnd, v.moved(down, rows));
+        scrolled = true;
+    }
+    if v.mode.get() == Mode::Text {
+        let left = v.left.get();
+        let to = if pt.x < 0 {
+            left.saturating_sub(4)
+        } else if pt.x > rc.right {
+            (left + 4).min(MAX_LINE_CHARS)
+        } else {
+            left
+        };
+        if to != left {
+            v.left.set(to);
+            scrolled = true;
+        }
+    }
+    if scrolled {
+        select_to(v, hwnd, pt);
+        redraw(hwnd);
+    }
+}
+
+/// Shift and a key: the end of the selection moves, and the view follows it.
+fn step_select(v: &Viewer, hwnd: HWND, step: Step) {
+    let start = match v.mode.get() {
+        Mode::Text => v.top.get(),
+        Mode::Hex => v.top.get() * HEX_BYTES,
+    };
+    // With nothing selected it begins at the top of what is seen.
+    let sel = v.sel.get().unwrap_or(Selection {
+        anchor: start,
+        caret: start,
+    });
+    let caret = v.stepped(sel.caret, step);
+    set_selection(v, hwnd, Some(Selection { caret, ..sel }));
+    let page = page_rows(v, hwnd);
+    let top = v.top.get();
+    match v.mode.get() {
+        Mode::Hex => {
+            let row = caret / HEX_BYTES;
+            if row < top {
+                scroll_to(v, hwnd, row);
+            } else if row >= top + page {
+                scroll_to(v, hwnd, row + 1 - page);
+            }
+        }
+        Mode::Text => {
+            let rows = v.rows();
+            let row = rows.containing(caret);
+            if row < top {
+                scroll_to(v, hwnd, row);
+            } else if row > rows.forward(top, page - 1) {
+                scroll_to(v, hwnd, rows.back(row, page - 1));
+            }
+            let mut rc = RECT::default();
+            // SAFETY: valid HWND.
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut rc);
+            }
+            let cols = ((rc.right - ORIGIN.x) / v.char_w.get()).max(2) as usize;
+            let col = v.row_cells(row).col(caret);
+            let left = v.left.get();
+            if col < left {
+                v.left.set(col);
+            } else if col >= left + cols {
+                v.left.set(col + 1 - cols);
+            }
+        }
+    }
+}
+
+/// Ctrl+C.
+fn copy(v: &Viewer, hwnd: HWND) {
+    let note = match v.copy_text() {
+        Ok(text) if set_clipboard_text(hwnd, &text) => "Copied".to_string(),
+        Ok(_) => "The clipboard is in use by another program".to_string(),
+        Err(why) => why,
+    };
+    *v.note.borrow_mut() = note;
+    redraw(hwnd);
+}
+
+fn select_all(v: &Viewer, hwnd: HWND) {
+    v.select_all();
+    v.note.borrow_mut().clear();
+    redraw(hwnd);
+}
+
+/// The right-click menu, at `pt` (screen; (-1, -1) from the keyboard).
+fn context_menu(v: &Viewer, hwnd: HWND, pt: POINT) {
+    const COPY: usize = 1;
+    const ALL: usize = 2;
+    let mut pt = pt;
+    // SAFETY: the menu is created, shown and destroyed here. It re-enters the window
+    // procedure, which makes shared references only; the window is not destroyed in it.
+    let picked = unsafe {
+        if pt.x == -1 && pt.y == -1 {
+            pt = ORIGIN;
+            let _ = ClientToScreen(hwnd, &mut pt);
+        }
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let copy_flags = if v.selected().is_some() {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
+        let _ = AppendMenuW(menu, copy_flags, COPY, w!("&Copy\tCtrl+C"));
+        let _ = AppendMenuW(menu, MF_STRING, ALL, w!("Select &All\tCtrl+A"));
+        let picked = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            None,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        picked.0 as usize
+    };
+    match picked {
+        COPY => copy(v, hwnd),
+        ALL => select_all(v, hwnd),
+        _ => {}
     }
 }
 
@@ -996,6 +1355,40 @@ fn percent(end: usize, total: usize) -> u32 {
 fn on_key(v: &Viewer, hwnd: HWND, vk: VIRTUAL_KEY) -> bool {
     let page = page_rows(v, hwnd);
     let top = v.top.get();
+    // SAFETY: no preconditions.
+    let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(k.0)) } < 0;
+    let (ctrl, shift) = (down(VK_CONTROL), down(VK_SHIFT));
+    if ctrl && !shift {
+        match vk {
+            VK_INSERT => copy(v, hwnd),
+            _ if vk.0 == u16::from(b'C') => copy(v, hwnd),
+            _ if vk.0 == u16::from(b'A') => select_all(v, hwnd),
+            _ => return on_plain_key(v, hwnd, vk, page, top),
+        }
+        return true;
+    }
+    if shift {
+        let step = match vk {
+            VK_LEFT => Step::Left,
+            VK_RIGHT => Step::Right,
+            VK_UP => Step::Up(1),
+            VK_DOWN => Step::Down(1),
+            VK_PRIOR => Step::Up(page),
+            VK_NEXT => Step::Down(page),
+            VK_HOME if ctrl => Step::Start,
+            VK_END if ctrl => Step::End,
+            VK_HOME => Step::RowStart,
+            VK_END => Step::RowEnd,
+            _ => return on_plain_key(v, hwnd, vk, page, top),
+        };
+        step_select(v, hwnd, step);
+        return true;
+    }
+    on_plain_key(v, hwnd, vk, page, top)
+}
+
+/// A key that does not select or copy.
+fn on_plain_key(v: &Viewer, hwnd: HWND, vk: VIRTUAL_KEY, page: usize, top: usize) -> bool {
     match vk {
         VK_ESCAPE | VK_F3 => {
             // Closed after this returns: destroying the window now would free `v` while it
@@ -1143,6 +1536,47 @@ unsafe fn wnd_proc_unguarded(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 on_vscroll(v, hwnd, (wparam.0 & 0xFFFF) as u32);
                 LRESULT(0)
             }
+            WM_LBUTTONDOWN => {
+                let shift = wparam.0 & 0x4 != 0; // MK_SHIFT
+                begin_select(v, hwnd, point(lparam), shift);
+                LRESULT(0)
+            }
+            WM_LBUTTONDBLCLK => {
+                let (anchor, caret) = v.word_at(offset_at(v, hwnd, point(lparam), false));
+                set_selection(v, hwnd, Some(Selection { anchor, caret }));
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE if v.selecting.get() => {
+                select_to(v, hwnd, point(lparam));
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                end_select(v, hwnd);
+                LRESULT(0)
+            }
+            // Taken by another window, whose it stays.
+            WM_CAPTURECHANGED => {
+                if v.selecting.replace(false) {
+                    let _ = KillTimer(Some(hwnd), TIMER_SCROLL);
+                }
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == TIMER_SCROLL => {
+                if v.selecting.get() {
+                    scroll_select(v, hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_CONTEXTMENU => {
+                context_menu(v, hwnd, point(lparam));
+                LRESULT(0)
+            }
+            WM_SETCURSOR if lparam.0 & 0xFFFF == HTCLIENT as isize => {
+                if let Ok(c) = LoadCursorW(None, IDC_IBEAM) {
+                    SetCursor(Some(c));
+                }
+                LRESULT(1)
+            }
             WM_DPICHANGED => {
                 make_font(v, hwnd);
                 let r = &*(lparam.0 as *const RECT);
@@ -1266,7 +1700,7 @@ mod tests {
         assert!(matches!(detect_encoding(&u16), (Encoding::Utf16, 0)));
     }
 
-    fn viewer(bytes: &[u8]) -> Viewer {
+    pub(super) fn viewer(bytes: &[u8]) -> Viewer {
         let (encoding, text_start) = detect_encoding(bytes);
         Viewer {
             data: Data::Owned(bytes.to_vec()),
@@ -1285,7 +1719,12 @@ mod tests {
                 text: COLORREF(0),
                 dim: COLORREF(0),
                 status_bg: COLORREF(0),
+                sel_bg: COLORREF(0),
+                sel_text: COLORREF(0),
             },
+            sel: Cell::new(None),
+            selecting: Cell::new(false),
+            note: RefCell::new(String::new()),
         }
     }
 
@@ -1293,7 +1732,7 @@ mod tests {
     fn texts(v: &Viewer) -> Vec<String> {
         starts(&v.rows())
             .into_iter()
-            .map(|s| String::from_utf16_lossy(&v.line_text(s)))
+            .map(|s| String::from_utf16_lossy(&v.row_cells(s).units))
             .collect()
     }
 
@@ -1365,7 +1804,7 @@ mod tests {
         out
     }
 
-    fn utf16(s: &str, bom: bool) -> Vec<u8> {
+    pub(super) fn utf16(s: &str, bom: bool) -> Vec<u8> {
         let mut b = if bom { vec![0xFF, 0xFE] } else { Vec::new() };
         b.extend(s.encode_utf16().flat_map(u16::to_le_bytes));
         b
