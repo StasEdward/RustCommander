@@ -1,0 +1,12 @@
+//! Updating the app from its GitHub Releases: everything that needs no window or network.
+//!
+//! The app asks GitHub for the latest releases (see `sc_app::update`), and this module
+//! decides what they mean: which releases are newer, their notes, whether a check is due,
+//! checking and unpacking a downloaded zip, and swapping the running exe by renaming.
+
+mod release;
+
+pub use release::{
+    MAX_ANSWER, REPO, Release, Version, allowed_url, newer_than, notes_markdown, parse_releases,
+    releases_url,
+};
