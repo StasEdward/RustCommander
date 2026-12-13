@@ -158,6 +158,10 @@ jobs:
 
       - name: Build release
         # Not --locked: the stamped version changes the workspace entries in Cargo.lock.
+        # RC_RELEASE_BUILD marks the exe as a release: only such builds look for updates by
+        # themselves (sc-app/src/update).
+        env:
+          RC_RELEASE_BUILD: "1"
         run: cargo build --release --target x86_64-pc-windows-msvc
 
       - name: Check the exe
