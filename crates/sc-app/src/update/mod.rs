@@ -70,6 +70,64 @@ pub fn restart_when_downloaded(window_enabled: bool) -> bool {
     window_enabled
 }
 
+/// What Help > Check for Updates says (and asks) after a check: it is also the keyboard's
+/// way to the banner's buttons.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Prompt {
+    Latest,
+    /// Download and install it now?
+    Offer(Release),
+    /// Cancel the download?
+    Downloading(Version),
+    /// Restart now to install it?
+    Ready(Version),
+}
+
+impl Prompt {
+    /// Whether the message is a yes/no question.
+    pub fn asks(&self) -> bool {
+        !matches!(self, Prompt::Latest)
+    }
+}
+
+/// The menu check's answer for the update's `state` and the newest release found.
+pub fn manual_prompt(state: &State, newest: Option<&Release>, current: Version) -> Prompt {
+    match state {
+        State::Downloading { release, .. } => Prompt::Downloading(release.version),
+        State::Ready { release, .. } => Prompt::Ready(release.version),
+        _ => match newest {
+            Some(r) if r.version > current => Prompt::Offer(r.clone()),
+            _ => Prompt::Latest,
+        },
+    }
+}
+
+/// The text of `prompt`; `release_build`: false adds that this is a development build.
+pub fn prompt_text(prompt: &Prompt, current: Version, release_build: bool) -> String {
+    let dev = if release_build {
+        String::new()
+    } else {
+        format!("This is a development build ({}).\n\n", current.tag())
+    };
+    let body = match prompt {
+        Prompt::Latest => format!("You have the latest version ({}).", current.tag()),
+        Prompt::Offer(r) => format!(
+            "Rust Commander {} is available (you have {}).\n\nDownload and install it now?",
+            r.version.tag(),
+            current.tag()
+        ),
+        Prompt::Downloading(v) => format!(
+            "Rust Commander {} is being downloaded.\n\nCancel the download?",
+            v.tag()
+        ),
+        Prompt::Ready(v) => format!(
+            "Rust Commander {} is downloaded and ready.\n\nRestart now to install it?",
+            v.tag()
+        ),
+    };
+    format!("{dev}{body}")
+}
+
 /// A check's result is answered like a manual one when it was asked for from the menu,
 /// or when the menu asked while this (automatic) check was already running.
 pub fn answer_as_manual(asked_manually: bool, manual_waiting: bool) -> bool {
@@ -273,5 +331,83 @@ mod close_tests {
         assert!(answer_as_manual(false, true));
         assert!(answer_as_manual(true, false));
         assert!(!answer_as_manual(false, false));
+    }
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+
+    fn release(v: &str) -> Release {
+        Release {
+            version: Version::parse(v).unwrap(),
+            notes: String::new(),
+            html_url: String::new(),
+            zip_name: String::new(),
+            zip_url: String::new(),
+            zip_size: 0,
+            sha_url: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_menu_check_asks_what_fits_the_state() {
+        let cur = Version::parse("0.1.20").unwrap();
+        let newest = release("0.1.23");
+        assert_eq!(
+            manual_prompt(&State::Idle, Some(&newest), cur),
+            Prompt::Offer(newest.clone())
+        );
+        assert_eq!(manual_prompt(&State::Idle, None, cur), Prompt::Latest);
+        assert_eq!(
+            manual_prompt(&State::Idle, Some(&release("0.1.20")), cur),
+            Prompt::Latest
+        );
+        let downloading = State::Downloading {
+            release: newest.clone(),
+            done: 0,
+            total: None,
+            cancel: Default::default(),
+        };
+        assert_eq!(
+            manual_prompt(&downloading, Some(&newest), cur),
+            Prompt::Downloading(newest.version)
+        );
+        let ready = State::Ready {
+            release: newest.clone(),
+            new_exe: "x".into(),
+        };
+        assert_eq!(
+            manual_prompt(&ready, Some(&newest), cur),
+            Prompt::Ready(newest.version)
+        );
+    }
+
+    #[test]
+    fn prompt_texts() {
+        let cur = Version::parse("0.1.20").unwrap();
+        let v = Version::parse("0.1.23").unwrap();
+        assert_eq!(
+            prompt_text(&Prompt::Offer(release("0.1.23")), cur, true),
+            "Rust Commander v0.1.23 is available (you have v0.1.20).\n\nDownload and install it now?"
+        );
+        assert_eq!(
+            prompt_text(&Prompt::Latest, cur, true),
+            "You have the latest version (v0.1.20)."
+        );
+        assert_eq!(
+            prompt_text(&Prompt::Downloading(v), cur, true),
+            "Rust Commander v0.1.23 is being downloaded.\n\nCancel the download?"
+        );
+        assert_eq!(
+            prompt_text(&Prompt::Ready(v), cur, true),
+            "Rust Commander v0.1.23 is downloaded and ready.\n\nRestart now to install it?"
+        );
+        assert!(
+            prompt_text(&Prompt::Latest, cur, false)
+                .starts_with("This is a development build (v0.1.20).\n\n")
+        );
+        assert!(Prompt::Offer(release("0.1.23")).asks());
+        assert!(!Prompt::Latest.asks());
     }
 }

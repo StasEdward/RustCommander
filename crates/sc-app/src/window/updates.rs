@@ -5,7 +5,7 @@
 use super::*;
 use crate::update::banner::{self, BANNER_HEIGHT, Dismiss, Part};
 use crate::update::worker::{self, Event};
-use crate::update::{self as upd, State};
+use crate::update::{self as upd, Prompt, State};
 use sc_core::update::{
     Release, Version, allowed_url, banner_for, can_write_dir, check_at_start, check_due, cleanup,
     notes_markdown, old_path, release_page, swap_in,
@@ -339,7 +339,10 @@ impl MainWindow {
     }
 
     fn fail_update(&self, release: Release, error: String) {
-        self.update_message(&format!("The update could not be installed.\n\n{error}"));
+        self.update_message(
+            w!("Rust Commander Update"),
+            &format!("The update could not be installed.\n\n{error}"),
+        );
         self.set_update_state(State::Failed { release, error });
     }
 
@@ -486,7 +489,10 @@ impl MainWindow {
             Ok(r) => r,
             Err(e) => {
                 if manual {
-                    self.update_message(&format!("Could not check for updates.\n\n{e}"));
+                    self.update_message(
+                        w!("Check for Updates"),
+                        &format!("Could not check for updates.\n\n{e}"),
+                    );
                 }
                 return;
             }
@@ -514,25 +520,36 @@ impl MainWindow {
             self.set_update_state(State::Available(r));
         }
         if manual {
-            let dev = if upd::is_release_build() {
-                String::new()
-            } else {
-                format!("This is a development build ({}).\n\n", current.tag())
-            };
-            match newest {
-                Some(r) if r.version > current => self.update_message(&format!(
-                    "{dev}Rust Commander {} is available.",
-                    r.version.tag()
-                )),
-                _ => self.update_message(&format!(
-                    "{dev}You have the latest version ({}).",
-                    current.tag()
-                )),
-            }
+            self.answer_manual_check(newest.as_ref(), current);
         }
     }
 
-    fn update_message(&self, text: &str) {
+    /// The menu check's answer. Its questions are the keyboard's way to the banner's
+    /// buttons: install the release, cancel the download, restart to install.
+    fn answer_manual_check(&self, newest: Option<&Release>, current: Version) {
+        let prompt = upd::manual_prompt(&self.updates.state.borrow(), newest, current);
+        let text = upd::prompt_text(&prompt, current, upd::is_release_build());
+        if !prompt.asks() {
+            self.update_message(w!("Check for Updates"), &text);
+            return;
+        }
+        if !self.update_question(&text) {
+            return;
+        }
+        match prompt {
+            Prompt::Offer(release) => {
+                if !matches!(*self.updates.state.borrow(), State::Available(_)) {
+                    self.set_update_state(State::Available(release));
+                }
+                self.start_update();
+            }
+            Prompt::Downloading(_) => self.cancel_update(),
+            Prompt::Ready(_) => self.restart_for_update(),
+            Prompt::Latest => {}
+        }
+    }
+
+    fn update_message(&self, title: PCWSTR, text: &str) {
         let text = wide(text);
         // SAFETY: valid owner HWND and NUL-terminated strings. The message box runs a modal
         // loop that re-enters wndproc; no borrow is held here.
@@ -540,9 +557,24 @@ impl MainWindow {
             MessageBoxW(
                 Some(self.hwnd()),
                 PCWSTR(text.as_ptr()),
-                w!("Check for Updates"),
+                title,
                 MB_OK | MB_ICONINFORMATION,
             );
         }
+    }
+
+    /// A yes/no question about the update; true: yes.
+    fn update_question(&self, text: &str) -> bool {
+        let text = wide(text);
+        // SAFETY: as in `update_message`; no borrow is held across the modal loop.
+        let answer = unsafe {
+            MessageBoxW(
+                Some(self.hwnd()),
+                PCWSTR(text.as_ptr()),
+                w!("Check for Updates"),
+                MB_YESNO | MB_ICONQUESTION,
+            )
+        };
+        answer == IDYES
     }
 }
