@@ -14,6 +14,7 @@ use crate::command::MAX_CMD_HISTORY;
 use crate::ini::Ini;
 use crate::remote::{self, Server};
 use crate::sort::SortSpec;
+use crate::update::{UpdateSettings, Version};
 use std::io;
 use std::path::Path;
 
@@ -155,6 +156,8 @@ pub struct Settings {
     pub window: Option<WindowPlacement>,
     /// The same of the viewer (F3).
     pub viewer: Option<WindowPlacement>,
+    /// Looking for new releases (`[Update]`).
+    pub update: UpdateSettings,
 }
 
 /// Default F4 editor: present on every Windows 10/11.
@@ -180,6 +183,7 @@ impl Default for Settings {
             servers: Vec::new(),
             window: None,
             viewer: None,
+            update: UpdateSettings::default(),
         }
     }
 }
@@ -199,6 +203,10 @@ const SEC_CMD_HISTORY: &str = "CommandHistory";
 const SEC_COPY_HISTORY: &str = "CopyHistory";
 const SEC_WINDOW: &str = "Window";
 const SEC_VIEWER: &str = "Viewer";
+const SEC_UPDATE: &str = "Update";
+const KEY_CHECK_AT_STARTUP: &str = "CheckAtStartup";
+const KEY_LAST_CHECK: &str = "LastCheck";
+const KEY_DISMISSED: &str = "Dismissed";
 const SEC_LEFT_TABS: &str = "LeftTabs";
 const SEC_RIGHT_TABS: &str = "RightTabs";
 /// Upper bound when reading, so a corrupt Count cannot make us allocate wildly.
@@ -253,6 +261,31 @@ fn read_panel_session(ini: &Ini, sec: &str) -> PanelSession {
         .unwrap_or(0)
         .min(tabs.len().saturating_sub(1));
     PanelSession { tabs, active }
+}
+
+fn read_update(ini: &Ini) -> UpdateSettings {
+    let d = UpdateSettings::default();
+    UpdateSettings {
+        check_at_startup: ini
+            .get(SEC_UPDATE, KEY_CHECK_AT_STARTUP)
+            .and_then(parse_bool)
+            .unwrap_or(d.check_at_startup),
+        last_check: ini
+            .get(SEC_UPDATE, KEY_LAST_CHECK)
+            .and_then(|v| v.trim().parse::<u64>().ok()),
+        dismissed: ini
+            .get(SEC_UPDATE, KEY_DISMISSED)
+            .and_then(|v| Version::parse(v.trim())),
+    }
+}
+
+fn write_update(ini: &mut Ini, u: &UpdateSettings) {
+    let on = if u.check_at_startup { "1" } else { "0" };
+    ini.set(SEC_UPDATE, KEY_CHECK_AT_STARTUP, on);
+    let last = u.last_check.map(|t| t.to_string()).unwrap_or_default();
+    ini.set(SEC_UPDATE, KEY_LAST_CHECK, &last);
+    let dismissed = u.dismissed.map(|v| v.tag()).unwrap_or_default();
+    ini.set(SEC_UPDATE, KEY_DISMISSED, &dismissed);
 }
 
 fn read_window(ini: &Ini, section: &str) -> Option<WindowPlacement> {
@@ -448,6 +481,7 @@ impl Settings {
             servers: remote::read(ini),
             window: read_window(ini, SEC_WINDOW),
             viewer: read_window(ini, SEC_VIEWER),
+            update: read_update(ini),
         }
     }
 
@@ -493,6 +527,7 @@ impl Settings {
         if let Some(p) = &self.viewer {
             write_window(ini, SEC_VIEWER, p);
         }
+        write_update(ini, &self.update);
     }
 
     /// Loads settings. A missing file gives defaults and is created with them.
@@ -682,6 +717,32 @@ mod tests {
         }
         assert_eq!(h.len(), MAX_COPY_HISTORY);
         assert_eq!(h[0], r"C:\t29");
+    }
+
+    #[test]
+    fn update_settings_roundtrip_and_bad_values() {
+        use crate::update::{UpdateSettings, Version};
+        assert_eq!(Settings::default().update, UpdateSettings::default());
+        assert!(UpdateSettings::default().check_at_startup);
+        let s = Settings {
+            update: UpdateSettings {
+                check_at_startup: false,
+                last_check: Some(42),
+                dismissed: Version::parse("0.1.23"),
+            },
+            ..Settings::default()
+        };
+        let mut ini = Ini::default();
+        s.write_to(&mut ini);
+        assert_eq!(ini.get("Update", "Dismissed"), Some("v0.1.23"));
+        assert_eq!(Settings::from_ini(&ini).update, s.update);
+        let ini = Ini::parse("[Update]\nCheckAtStartup=x\nLastCheck=-5\nDismissed=latest\n");
+        assert_eq!(Settings::from_ini(&ini).update, UpdateSettings::default());
+        // Clearing a dismissed release clears the key.
+        let mut ini = Ini::default();
+        s.write_to(&mut ini);
+        Settings::default().write_to(&mut ini);
+        assert_eq!(Settings::from_ini(&ini).update, UpdateSettings::default());
     }
 
     #[test]

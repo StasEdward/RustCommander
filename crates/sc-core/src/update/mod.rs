@@ -5,8 +5,10 @@
 //! checking and unpacking a downloaded zip, and swapping the running exe by renaming.
 
 mod release;
+mod schedule;
 
 pub use release::{
     MAX_ANSWER, REPO, Release, Version, allowed_url, newer_than, notes_markdown, parse_releases,
     releases_url,
 };
+pub use schedule::{CHECK_INTERVAL_SECS, UpdateSettings, banner_for, check_due};
