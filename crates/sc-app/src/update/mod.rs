@@ -56,6 +56,26 @@ pub fn current_version() -> Version {
     })
 }
 
+/// WM_CLOSE came back without closing. A restart for an update is kept only when the close
+/// is merely waiting for archive saves ("save my edits and exit", which closes again when
+/// they are done); a close the user cancelled drops it, and the update waits for the exit.
+pub fn keep_restart_after_refused_close(restart: bool, waiting_for_saves: bool) -> bool {
+    restart && waiting_for_saves
+}
+
+/// Whether a finished download may close the app to restart now. Not while a dialog of
+/// ours is open (the main window is then disabled): closing would destroy it under the
+/// user. The banner then offers Restart now, and the update installs at exit anyway.
+pub fn restart_when_downloaded(window_enabled: bool) -> bool {
+    window_enabled
+}
+
+/// A check's result is answered like a manual one when it was asked for from the menu,
+/// or when the menu asked while this (automatic) check was already running.
+pub fn answer_as_manual(asked_manually: bool, manual_waiting: bool) -> bool {
+    asked_manually || manual_waiting
+}
+
 fn wide_path(p: &Path) -> Vec<u16> {
     p.as_os_str().encode_wide().chain(Some(0)).collect()
 }
@@ -213,5 +233,32 @@ mod tests {
         // Tests are never built by the release workflow.
         assert!(!is_release_build());
         assert_eq!(current_version().to_string(), env!("CARGO_PKG_VERSION"));
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+
+    #[test]
+    fn a_close_that_waits_for_archive_saves_keeps_the_restart() {
+        // "Update", then "Yes, save my edits and exit": WM_CLOSE returns to save first.
+        assert!(keep_restart_after_refused_close(true, true));
+        // The user said No to a question: no restart; the update waits for the exit.
+        assert!(!keep_restart_after_refused_close(true, false));
+        assert!(!keep_restart_after_refused_close(false, true));
+    }
+
+    #[test]
+    fn a_finished_download_restarts_only_with_no_dialog_open() {
+        assert!(restart_when_downloaded(true));
+        assert!(!restart_when_downloaded(false));
+    }
+
+    #[test]
+    fn a_manual_check_waiting_on_a_running_one_is_answered() {
+        assert!(answer_as_manual(false, true));
+        assert!(answer_as_manual(true, false));
+        assert!(!answer_as_manual(false, false));
     }
 }

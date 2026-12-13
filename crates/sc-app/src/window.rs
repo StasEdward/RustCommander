@@ -3274,6 +3274,7 @@ impl MainWindow {
         }
         if failed {
             self.exit_after_saves.set(false); // the job window says why; exit is off
+            self.update_close_cancelled();
             return;
         }
         let saving = self
@@ -3294,6 +3295,7 @@ impl MainWindow {
             }
             ExitStep::GiveUp => {
                 self.exit_after_saves.set(false);
+                self.update_close_cancelled();
                 self.set_error(
                     self.active.get(),
                     "The archives were updated. Other work is still open, so the window \
@@ -6007,6 +6009,17 @@ impl MainWindow {
         }
         self.cancel_jobs_and_wait(None);
         true
+    }
+
+    /// The exit agreed to in WM_CLOSE does not happen after all (an update that could not
+    /// be installed keeps the window open): copies can be started again, and the title
+    /// no longer says the operations are being stopped.
+    fn abort_exit(&self) {
+        self.exiting.set(false);
+        // SAFETY: valid HWND; static NUL-terminated text.
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd(), APP_TITLE);
+        }
     }
 
     /// A bug (a panic) was caught on the UI thread: the window's state may be half

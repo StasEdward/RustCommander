@@ -70,6 +70,14 @@ pub fn content(state: &State, current: Version) -> Option<(String, &'static [Par
             ),
             &[Part::WhatsNew, Part::Update, Part::Dismiss],
         ),
+        // Cancel is checked between chunks: until the worker has stopped, no new download
+        // is offered (it would share its files).
+        State::Downloading {
+            release, cancel, ..
+        } if cancel.is_cancelled() => (
+            format!("Cancelling the download of {}…", release.version.tag()),
+            &[],
+        ),
         State::Downloading {
             release,
             done,
@@ -268,6 +276,24 @@ mod tests {
             "Update to v0.1.23 failed: The folder cannot be written."
         );
         assert_eq!(parts, [Part::OpenPage, Part::Dismiss]);
+    }
+
+    #[test]
+    fn a_cancelled_download_says_so_until_its_worker_ends() {
+        let cancel = crate::update::http::Cancel::default();
+        cancel.cancel();
+        let state = State::Downloading {
+            release: release("0.1.23"),
+            done: 45,
+            total: Some(100),
+            cancel,
+        };
+        let (text, parts) = content(&state, cur()).unwrap();
+        assert_eq!(text, "Cancelling the download of v0.1.23…");
+        assert!(
+            parts.is_empty(),
+            "no Update until the old download has stopped"
+        );
     }
 
     #[test]

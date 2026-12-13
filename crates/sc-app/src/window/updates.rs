@@ -42,6 +42,8 @@ pub(super) struct UpdateUi {
     hot: Cell<Option<Part>>,
     /// A check is running (no second one is started).
     checking: Cell<bool>,
+    /// Help > Check for Updates was asked while a check ran: its result is answered.
+    manual_waiting: Cell<bool>,
     /// The app is closing to start the new version (Restart now / a finished download).
     restart_after_close: Cell<bool>,
     /// The releases of the last check, newest first (for "What's new").
@@ -58,6 +60,7 @@ impl UpdateUi {
             row: Cell::new(RECT::default()),
             hot: Cell::new(None),
             checking: Cell::new(false),
+            manual_waiting: Cell::new(false),
             restart_after_close: Cell::new(false),
             releases: RefCell::new(Vec::new()),
         }
@@ -244,17 +247,13 @@ impl MainWindow {
         worker::spawn_download(self.hwnd(), release, exe, cancel, self.updates.tx.clone());
     }
 
+    /// Cancel: asks the worker to stop. The banner says "Cancelling" until the worker has
+    /// ended (its files are gone), and only then offers Update again.
     fn cancel_update(&self) {
-        let release = match &*self.updates.state.borrow() {
-            State::Downloading {
-                release, cancel, ..
-            } => {
-                cancel.cancel();
-                release.clone()
-            }
-            _ => return,
-        };
-        self.set_update_state(State::Available(release));
+        if let State::Downloading { cancel, .. } = &*self.updates.state.borrow() {
+            cancel.cancel();
+        }
+        self.invalidate_banner();
     }
 
     /// Restart now (or a finished download): close the app the normal way; the new exe is
@@ -270,7 +269,13 @@ impl MainWindow {
     /// The close was cancelled (the user kept a copy, an edit or a console): no restart;
     /// a downloaded update waits for the next exit.
     pub(super) fn update_close_cancelled(&self) {
-        self.updates.restart_after_close.set(false);
+        let restart = self.updates.restart_after_close.get();
+        self.updates
+            .restart_after_close
+            .set(upd::keep_restart_after_refused_close(
+                restart,
+                self.exit_after_saves.get(),
+            ));
     }
 
     /// From WM_CLOSE, after the settings were saved: puts a downloaded update in place and,
@@ -290,6 +295,7 @@ impl MainWindow {
             // At a plain exit nobody waits for the update: it is dropped at the next start.
             Err(_) if !restart => return true,
             Err(e) => {
+                self.abort_exit();
                 self.fail_update(release, e.to_string());
                 return false;
             }
@@ -312,6 +318,7 @@ impl MainWindow {
                 unsafe {
                     let _ = ShowWindow(self.hwnd(), SW_SHOW);
                 }
+                self.abort_exit();
                 self.fail_update(release, e);
                 false
             }
@@ -389,6 +396,10 @@ impl MainWindow {
 
     /// Asks GitHub for the releases. `manual`: Help > Check for Updates (always answers).
     pub(super) fn check_for_updates(&self, manual: bool) {
+        if manual {
+            // Answered by this check or by the one already running.
+            self.updates.manual_waiting.set(true);
+        }
         if self.updates.checking.replace(true) {
             return;
         }
@@ -416,21 +427,31 @@ impl MainWindow {
     }
 
     fn on_downloaded(&self, result: std::result::Result<PathBuf, String>) {
-        let release = match &*self.updates.state.borrow() {
-            State::Downloading { release, .. } => Some(release.clone()),
-            _ => None,
+        let (release, cancelled) = match &*self.updates.state.borrow() {
+            State::Downloading {
+                release, cancel, ..
+            } => (release.clone(), cancel.is_cancelled()),
+            _ => return,
         };
-        let Some(release) = release else {
-            // Cancelled meanwhile: a download that still finished is not kept.
+        if cancelled {
+            // A download that still finished is not kept.
             if let Ok(new_exe) = result {
                 let _ = std::fs::remove_file(new_exe);
             }
+            self.set_update_state(State::Available(release));
             return;
-        };
+        }
         match result {
             Ok(new_exe) => {
                 self.set_update_state(State::Ready { release, new_exe });
-                self.restart_for_update();
+                // SAFETY: no preconditions; a modal dialog of ours disables the window.
+                let enabled = unsafe {
+                    windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(self.hwnd())
+                }
+                .as_bool();
+                if upd::restart_when_downloaded(enabled) {
+                    self.restart_for_update();
+                }
             }
             Err(error) => self.set_update_state(State::Failed { release, error }),
         }
@@ -438,6 +459,7 @@ impl MainWindow {
 
     fn on_checked(&self, manual: bool, result: std::result::Result<Vec<Release>, String>) {
         self.updates.checking.set(false);
+        let manual = upd::answer_as_manual(manual, self.updates.manual_waiting.replace(false));
         let current = self.current_version();
         let releases = match result {
             Ok(r) => r,

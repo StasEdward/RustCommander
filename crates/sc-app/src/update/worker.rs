@@ -53,7 +53,7 @@ pub fn spawn_download(
     let _ = std::thread::Builder::new()
         .name("sc-update-download".into())
         .spawn(move || {
-            let zip = std::env::temp_dir().join(&release.zip_name);
+            let zip = temp_zip(std::process::id(), &release.zip_name);
             let new_exe = pending_path(&exe, std::process::id());
             let result = download_and_check(hwnd, &tx, &release, &zip, &new_exe, &cancel);
             let _ = std::fs::remove_file(&zip);
@@ -112,6 +112,12 @@ fn download_and_check(
     }
 }
 
+/// Where process `pid` downloads a release zip: its own name, so that copies of the app
+/// updating at the same time do not share a file.
+fn temp_zip(pid: u32, zip_name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("{pid}-{zip_name}"))
+}
+
 /// Asks GitHub for the release list on a worker thread.
 pub fn spawn_check(hwnd: HWND, manual: bool, tx: Sender<Event>) {
     let hwnd = hwnd.0 as isize;
@@ -159,5 +165,22 @@ mod tests {
             .unwrap_err();
         assert!(e.contains("checksum"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    #[test]
+    fn copies_of_the_app_download_to_their_own_temp_zip() {
+        let a = temp_zip(7, "RustCommander-v0.1.23-windows-x64.zip");
+        let b = temp_zip(8, "RustCommander-v0.1.23-windows-x64.zip");
+        assert_ne!(a, b);
+        assert!(a.starts_with(std::env::temp_dir()));
+        assert!(
+            a.to_string_lossy()
+                .ends_with("RustCommander-v0.1.23-windows-x64.zip")
+        );
     }
 }
