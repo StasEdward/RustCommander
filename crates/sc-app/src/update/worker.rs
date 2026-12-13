@@ -3,8 +3,8 @@
 
 use super::http::{self, Cancel};
 use sc_core::update::{
-    MAX_ANSWER, MAX_ZIP, Release, extract_exe, parse_releases, parse_sha256_file, pending_path,
-    releases_url, sha256_file,
+    MAX_ANSWER, MAX_ZIP, Release, can_write_dir, extract_exe, parse_releases, parse_sha256_file,
+    pending_path, releases_url, sha256_file,
 };
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -48,9 +48,9 @@ pub fn spawn_download(
     exe: PathBuf,
     cancel: Cancel,
     tx: Sender<Event>,
-) {
+) -> std::io::Result<()> {
     let hwnd = hwnd.0 as isize;
-    let _ = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("sc-update-download".into())
         .spawn(move || {
             let zip = temp_zip(std::process::id(), &release.zip_name);
@@ -61,7 +61,8 @@ pub fn spawn_download(
                 let _ = std::fs::remove_file(&new_exe);
             }
             send(hwnd, &tx, Event::Ready(result.map(|()| new_exe)));
-        });
+        })
+        .map(|_| ())
 }
 
 fn download_and_check(
@@ -72,6 +73,10 @@ fn download_and_check(
     new_exe: &Path,
     cancel: &Cancel,
 ) -> Result<(), String> {
+    // Off the UI thread: the folder may be on a slow share.
+    if !new_exe.parent().is_some_and(can_write_dir) {
+        return Err("The folder of Rust Commander cannot be written.".into());
+    }
     let hash_text = http::get(&release.sha_url, 4096, cancel)?;
     let hash_text = String::from_utf8(hash_text).map_err(|_| "The checksum file is not text.")?;
     let expected = parse_sha256_file(&hash_text, &release.zip_name)?;
@@ -119,9 +124,9 @@ fn temp_zip(pid: u32, zip_name: &str) -> PathBuf {
 }
 
 /// Asks GitHub for the release list on a worker thread.
-pub fn spawn_check(hwnd: HWND, manual: bool, tx: Sender<Event>) {
+pub fn spawn_check(hwnd: HWND, manual: bool, tx: Sender<Event>) -> std::io::Result<()> {
     let hwnd = hwnd.0 as isize;
-    let _ = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("sc-update-check".into())
         .spawn(move || {
             let result = http::get(&releases_url(), MAX_ANSWER as u64, &Cancel::default())
@@ -130,7 +135,8 @@ pub fn spawn_check(hwnd: HWND, manual: bool, tx: Sender<Event>) {
                 })
                 .and_then(|text| parse_releases(&text));
             send(hwnd, &tx, Event::Checked { manual, result });
-        });
+        })
+        .map(|_| ())
 }
 
 #[cfg(test)]
@@ -171,6 +177,32 @@ mod tests {
 #[cfg(test)]
 mod name_tests {
     use super::*;
+
+    #[test]
+    fn a_folder_that_cannot_be_written_is_found_before_any_download() {
+        let release = Release {
+            version: sc_core::update::Version::parse("0.1.23").unwrap(),
+            notes: String::new(),
+            html_url: String::new(),
+            zip_name: "z.zip".into(),
+            // Not allowed: a download would fail with "not allowed" instead.
+            zip_url: "https://example.com/z.zip".into(),
+            zip_size: 0,
+            sha_url: "https://example.com/z.zip.sha256".into(),
+        };
+        let dir = std::env::temp_dir().join("sc-upd-no-such-folder").join("x");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let e = download_and_check(
+            0,
+            &tx,
+            &release,
+            &std::env::temp_dir().join("z.zip"),
+            &dir.join("rc.new-1.exe"),
+            &Cancel::default(),
+        )
+        .unwrap_err();
+        assert!(e.contains("cannot be written"), "{e}");
+    }
 
     #[test]
     fn copies_of_the_app_download_to_their_own_temp_zip() {

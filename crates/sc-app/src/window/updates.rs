@@ -7,8 +7,8 @@ use crate::update::banner::{self, BANNER_HEIGHT, Dismiss, Part};
 use crate::update::worker::{self, Event};
 use crate::update::{self as upd, Prompt, State};
 use sc_core::update::{
-    Release, Version, allowed_url, banner_for, can_write_dir, check_at_start, check_due, cleanup,
-    notes_markdown, old_path, release_page, swap_in,
+    Release, Version, allowed_url, banner_for, check_at_start, check_due, cleanup,
+    cleanup_temp_zips, notes_markdown, old_path, release_page, swap_in,
 };
 use std::path::PathBuf;
 
@@ -27,9 +27,15 @@ fn exe_path() -> Option<PathBuf> {
 
 /// At start, before the window: removes what earlier updates left next to the exe.
 pub(super) fn cleanup_at_start() {
-    if let Some(exe) = exe_path() {
-        cleanup(&exe, upd::pid_is_running);
-    }
+    // On a thread: the exe's folder (and %TEMP%) may be slow; nothing waits for this.
+    let _ = std::thread::Builder::new()
+        .name("sc-update-cleanup".into())
+        .spawn(|| {
+            if let Some(exe) = exe_path() {
+                cleanup(&exe, upd::pid_is_running);
+            }
+            cleanup_temp_zips(&std::env::temp_dir(), upd::pid_is_running);
+        });
 }
 
 /// The update's state in the window.
@@ -233,13 +239,7 @@ impl MainWindow {
         let Some(exe) = exe_path() else {
             return;
         };
-        if !exe.parent().is_some_and(can_write_dir) {
-            self.set_update_state(State::Failed {
-                release,
-                error: "The folder of Rust Commander cannot be written.".into(),
-            });
-            return;
-        }
+        // Whether the folder can be written is found by the worker (it may be a share).
         let cancel = upd::http::Cancel::default();
         self.set_update_state(State::Downloading {
             release: release.clone(),
@@ -247,7 +247,13 @@ impl MainWindow {
             total: None,
             cancel: cancel.clone(),
         });
-        worker::spawn_download(self.hwnd(), release, exe, cancel, self.updates.tx.clone());
+        let tx = self.updates.tx.clone();
+        if let Err(e) = worker::spawn_download(self.hwnd(), release.clone(), exe, cancel, tx) {
+            self.set_update_state(State::Failed {
+                release,
+                error: format!("The download could not be started: {e}"),
+            });
+        }
     }
 
     /// Cancel: asks the worker to stop. The banner says "Cancelling" until the worker has
@@ -427,7 +433,16 @@ impl MainWindow {
         if self.updates.checking.replace(true) {
             return;
         }
-        worker::spawn_check(self.hwnd(), manual, self.updates.tx.clone());
+        if let Err(e) = worker::spawn_check(self.hwnd(), manual, self.updates.tx.clone()) {
+            // Nothing will answer: the next check may try again.
+            self.updates.checking.set(false);
+            if self.updates.manual_waiting.replace(false) {
+                self.update_message(
+                    w!("Check for Updates"),
+                    &format!("Could not check for updates.\n\n{e}"),
+                );
+            }
+        }
     }
 
     /// `WM_APP_UPDATE`: handles what the workers sent.
