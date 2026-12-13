@@ -65,9 +65,10 @@ pub enum Cmd {
     ButtonBar,
     EditButtonBar,
     ImportButtonBar,
+    SystemFiles,
 }
 
-const ALL: [Cmd; 38] = [
+const ALL: [Cmd; 39] = [
     Cmd::Attributes,
     Cmd::Properties,
     Cmd::CalcSpace,
@@ -106,6 +107,7 @@ const ALL: [Cmd; 38] = [
     Cmd::ButtonBar,
     Cmd::EditButtonBar,
     Cmd::ImportButtonBar,
+    Cmd::SystemFiles,
 ];
 
 impl Cmd {
@@ -183,7 +185,8 @@ const MENUS: &[(&str, &[Item])] = &[
             C(Cmd::SortSize, "Sort by &Size\tCtrl+F6"),
             C(Cmd::SortReverse, "&Reverse Order"),
             Sep,
-            C(Cmd::HiddenFiles, "&Hidden/System Files\tCtrl+H"),
+            C(Cmd::HiddenFiles, "&Hidden Files\tCtrl+H"),
+            C(Cmd::SystemFiles, "S&ystem Files"),
             C(Cmd::ButtonBar, "B&utton Bar"),
             Sep,
             C(Cmd::Refresh, "Re&fresh\tCtrl+R"),
@@ -292,6 +295,7 @@ fn cmd_name(cmd: Cmd) -> &'static str {
         Cmd::ButtonBar => "cm_VisButtonBar",
         Cmd::EditButtonBar => "cm_ButtonConfig",
         Cmd::ImportButtonBar => "cm_ImportButtonBar",
+        Cmd::SystemFiles => "cm_SwitchSystemFiles",
     }
 }
 

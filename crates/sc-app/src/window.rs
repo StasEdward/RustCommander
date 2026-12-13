@@ -2490,7 +2490,7 @@ impl MainWindow {
         };
         let index_slot = IndexSlot::default();
         let request = {
-            let hide = !self.settings.borrow().show_hidden;
+            let hide = self.settings.borrow().hide_attrs();
             if let Some(letter) = drive_letter(&path) {
                 self.panels[idx]
                     .last_dir
@@ -2498,7 +2498,7 @@ impl MainWindow {
                     .insert(letter, path.clone());
             }
             let mut st = self.panels[idx].st_mut();
-            st.model.set_hide_hidden(hide);
+            st.model.set_hide_attrs(hide);
             st.generation = self.next_generation();
             st.current.store(st.generation, Ordering::Release);
             st.pending = Some(Pending {
@@ -4091,6 +4091,17 @@ impl MainWindow {
         self.refresh_focus(idx, None);
     }
 
+    /// Ctrl+R, Show > Refresh: lists the folder again and asks the shell again about the
+    /// icons of special folders (a `desktop.ini` may have changed).
+    fn reread(&self, idx: usize) {
+        if let Ok(mut icons) = self.icons.try_borrow_mut()
+            && let Some(icons) = icons.as_mut()
+        {
+            icons.forget_special_folders();
+        }
+        self.refresh(idx);
+    }
+
     fn set_sort_column(&self, idx: usize, column: usize) {
         let Some(key) = SortKey::from_column(column) else {
             return;
@@ -4428,7 +4439,7 @@ impl MainWindow {
             _ if ctrl && !alt && vk.0 == u16::from(b'A') => {
                 self.change_marks(idx, |m| m.mark_all(true))
             }
-            _ if ctrl && !alt && vk.0 == u16::from(b'R') => self.refresh(idx),
+            _ if ctrl && !alt && vk.0 == u16::from(b'R') => self.reread(idx),
             _ => return false,
         }
         true
@@ -4785,6 +4796,9 @@ impl MainWindow {
                 theme_mode: s.theme_mode,
                 undocumented_dark_mode: s.undocumented_dark_mode,
                 editor: s.editor.clone(),
+                show_hidden: s.show_hidden,
+                show_system: s.show_system,
+                special_folder_icons: s.special_folder_icons,
             }
         };
         let colors = self.dialog_colors();
@@ -4798,12 +4812,23 @@ impl MainWindow {
             let mut s = self.settings.borrow_mut();
             s.theme_mode = new.theme_mode;
             s.undocumented_dark_mode = new.undocumented_dark_mode;
-            s.editor = new.editor;
+            s.editor = new.editor.clone();
+            s.show_hidden = new.show_hidden;
+            s.show_system = new.show_system;
+            s.special_folder_icons = new.special_folder_icons;
         }
         if new.theme_mode != current.theme_mode {
             self.refresh_theme(true);
             self.invalidate_chrome(0);
             self.invalidate_chrome(1);
+        }
+        if (new.show_hidden, new.show_system) != (current.show_hidden, current.show_system) {
+            self.apply_hide_attrs();
+        }
+        if new.special_folder_icons != current.special_folder_icons {
+            for panel in &self.panels {
+                listview::invalidate(panel.list());
+            }
         }
         let _ = self.save_settings(); // a failure is shown by save_settings
     }
@@ -4889,7 +4914,7 @@ impl MainWindow {
         let mut tab = TabState::new();
         tab.model = PanelModel::new(sort);
         tab.model
-            .set_hide_hidden(!self.settings.borrow().show_hidden);
+            .set_hide_attrs(self.settings.borrow().hide_attrs());
         tab.model.reset(feed.root, feed.entries);
         tab.feed = Some(feed.title);
         let title = tab.title();
@@ -7142,6 +7167,8 @@ impl MainWindow {
         menu::set_checked(bar, Cmd::DarkMode, dark);
         let show_hidden = self.settings.try_borrow().is_ok_and(|s| s.show_hidden);
         menu::set_checked(bar, Cmd::HiddenFiles, show_hidden);
+        let show_system = self.settings.try_borrow().is_ok_and(|s| s.show_system);
+        menu::set_checked(bar, Cmd::SystemFiles, show_system);
         let show_bar = self.settings.try_borrow().is_ok_and(|s| s.show_button_bar);
         menu::set_checked(bar, Cmd::ButtonBar, show_bar);
         if let Some(st) = self.panels[self.active.get()].try_st() {
@@ -7218,8 +7245,9 @@ impl MainWindow {
                 let key = self.panels[idx].st().model.sort().key;
                 self.set_sort_column(idx, key.column());
             }
-            Cmd::HiddenFiles => self.toggle_hidden(),
-            Cmd::Refresh => self.refresh(idx),
+            Cmd::HiddenFiles => self.toggle_shown(false),
+            Cmd::SystemFiles => self.toggle_shown(true),
+            Cmd::Refresh => self.reread(idx),
             Cmd::Options => self.show_settings(),
             Cmd::DarkMode => self.toggle_dark(),
             Cmd::SaveSettings => {
@@ -7411,18 +7439,31 @@ impl MainWindow {
             .spawn(move || set_attributes(&paths, set, clear));
     }
 
-    fn toggle_hidden(&self) {
-        let show = {
+    /// Show > Hidden Files (Ctrl+H) and Show > System Files.
+    fn toggle_shown(&self, system: bool) {
+        {
             let mut s = self.settings.borrow_mut();
-            s.show_hidden = !s.show_hidden;
-            s.show_hidden
-        };
+            let flag = if system {
+                &mut s.show_system
+            } else {
+                &mut s.show_hidden
+            };
+            *flag = !*flag;
+        }
+        self.apply_hide_attrs();
+        let _ = self.save_settings(); // a failure is shown by save_settings
+    }
+
+    /// Re-filters every tab of both panels by the hidden/system files settings, keeping
+    /// the cursor on the same entry where it is still shown.
+    fn apply_hide_attrs(&self) {
+        let hide = self.settings.borrow().hide_attrs();
         for (idx, panel) in self.panels.iter().enumerate() {
             let list = panel.list();
             let cursor = listview::cursor(list);
             let keep = panel.st().name_at(cursor);
             for tab in panel.tabs.borrow_mut().iter_mut() {
-                tab.model.set_hide_hidden(!show);
+                tab.model.set_hide_attrs(hide);
             }
             let count = panel.st().model.row_count();
             listview::set_count(list, count, false);
@@ -7435,7 +7476,6 @@ impl MainWindow {
             listview::invalidate(list);
             self.invalidate_chrome(idx);
         }
-        let _ = self.save_settings(); // a failure is shown by save_settings
     }
 
     /// Dark <-> Normal: switches between the dark and the light theme explicitly.
@@ -7575,8 +7615,23 @@ impl MainWindow {
             && let Ok(mut icons) = self.icons.try_borrow_mut()
             && let Some(icons) = icons.as_mut()
         {
+            let special_dir = || {
+                let dir = st.model.path()?;
+                let on = self
+                    .settings
+                    .try_borrow()
+                    .is_ok_and(|s| s.special_folder_icons);
+                (on && st.archive.is_none()
+                    && st.terminal.is_none()
+                    && crate::icons::special_icons_allowed(dir))
+                .then_some(dir)
+            };
             item.iImage = match row {
                 Row::Parent => icons.folder,
+                Row::Entry(_, e) if crate::icons::may_be_special(e) => match special_dir() {
+                    Some(dir) => icons.for_special_folder(dir, &e.name),
+                    None => icons.folder,
+                },
                 Row::Entry(_, e) if e.is_dir() => icons.folder,
                 Row::Entry(_, e) => icons.for_ext(e.ext()),
             };

@@ -1,12 +1,21 @@
-//! System small-icon image list, looked up by extension only.
+//! System small-icon image list, looked up by extension only, and the icons of special
+//! folders.
 //!
 //! `SHGFI_USEFILEATTRIBUTES` makes the shell answer from the registry (file type
 //! associations) without touching the file, so this is safe on the UI thread.
 //! Per-file icons (exe, ico, lnk) come in a later milestone, from a worker thread.
+//!
+//! Special folders (Documents, Downloads, Fonts...) are folders customized with a
+//! `desktop.ini`; Explorer reads it only for folders with the read-only or system attribute,
+//! and so do we. The shell is then asked about the folder itself, which reads that small
+//! file: done only on local drives (never a share, an optical disc or an archive), once per
+//! folder, the answer kept.
 
+use sc_core::entry::{ATTR_READONLY, ATTR_SYSTEM, Entry};
+use sc_core::path::WPath;
 use std::collections::HashMap;
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES, GetDriveTypeW,
 };
 use windows::Win32::UI::Controls::HIMAGELIST;
 use windows::Win32::UI::Shell::{
@@ -19,6 +28,35 @@ pub struct Icons {
     pub folder: i32,
     file: i32,
     by_ext: ExtCache,
+    /// Icon of each special folder asked about, by folded full path.
+    special: ExtCache,
+}
+
+/// Longest path handed to the shell: it does not take the `\\?\` form.
+const MAX_SHELL_PATH: usize = 259;
+
+/// Whether a folder may have a `desktop.ini` icon: Explorer reads it only for folders
+/// with the read-only or system attribute. Links (junctions, symbolic links) are left out.
+pub fn may_be_special(e: &Entry) -> bool {
+    e.is_dir() && !e.is_link() && e.attrs & (ATTR_READONLY | ATTR_SYSTEM) != 0
+}
+
+/// Whether the folders under `dir` are on a local drive whose folders may be asked about
+/// (fixed, removable or RAM disk): not a share, a mapped network drive or an optical disc.
+/// GetDriveTypeW does not touch the media.
+pub fn special_icons_allowed(dir: &WPath) -> bool {
+    let w = dir.as_wide();
+    let (Some(&letter), Some(&colon)) = (w.first(), w.get(1)) else {
+        return false;
+    };
+    if colon != u16::from(b':') || !(letter < 128 && (letter as u8).is_ascii_alphabetic()) {
+        return false;
+    }
+    let root = [letter, colon, u16::from(b'\\'), 0];
+    // SAFETY: NUL-terminated root path.
+    let kind = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) };
+    // DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_RAMDISK.
+    matches!(kind, 2 | 3 | 6)
 }
 
 /// Most extensions remembered at once.
@@ -55,7 +93,38 @@ impl Icons {
             folder,
             file,
             by_ext: ExtCache::default(),
+            special: ExtCache::default(),
         }
+    }
+
+    /// The icon Explorer shows for the folder `name` in `dir`: its own when it is a special
+    /// folder, else the plain folder. The caller checks [`may_be_special`] and
+    /// [`special_icons_allowed`] first. Asks the shell once per folder.
+    pub fn for_special_folder(&mut self, dir: &WPath, name: &[u16]) -> i32 {
+        let path = dir.join(name);
+        let path = path.as_wide();
+        if path.len() > MAX_SHELL_PATH {
+            return self.folder;
+        }
+        let key: Vec<u16> = path
+            .iter()
+            .map(|&c| sc_core::sort::fold(c) as u16)
+            .collect();
+        if let Some(i) = self.special.get(&key) {
+            return i;
+        }
+        let mut full: Vec<u16> = path.to_vec();
+        full.push(0);
+        let idx = query_real(&full);
+        let idx = if idx < 0 { self.folder } else { idx };
+        self.special.insert(key, idx);
+        idx
+    }
+
+    /// Forgets the special folder icons, so they are asked again (F5 refresh, a changed
+    /// `desktop.ini`).
+    pub fn forget_special_folders(&mut self) {
+        self.special.0.clear();
     }
 
     /// Icon index for a file with extension `ext` (no dot; may be empty).
@@ -96,6 +165,26 @@ fn query(name: &mut [u16], attrs: FILE_FLAGS_AND_ATTRIBUTES) -> (HIMAGELIST, i32
     (HIMAGELIST(himl as _), index)
 }
 
+/// The system image list index of the icon of the existing file or folder `path`
+/// (NUL-terminated, not in the `\\?\` form), or -1. The shell reads the item: a folder's
+/// `desktop.ini`, for one.
+fn query_real(path: &[u16]) -> i32 {
+    let mut info = SHFILEINFOW::default();
+    // SAFETY: path is NUL-terminated; info is a valid out struct of the size passed. The
+    // returned image list is the shell's, not destroyed here. The UI thread has COM
+    // (OleInitialize, for drag and drop).
+    let himl = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(path.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut info),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_SYSICONINDEX | SHGFI_SMALLICON,
+        )
+    };
+    if himl == 0 { -1 } else { info.iIcon }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,5 +200,54 @@ mod tests {
         // The latest answer is always there.
         let last = MAX_CACHED_EXTS * 3 - 1;
         assert_eq!(cache.get(&ext(last)), Some(last as i32));
+    }
+
+    #[test]
+    fn only_read_only_or_system_folders_may_be_special() {
+        use sc_core::entry::{ATTR_DIRECTORY, ATTR_HIDDEN, ATTR_REPARSE_POINT};
+        let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let dir = |attrs| Entry::new(&w("Documents"), 0, 0, ATTR_DIRECTORY | attrs);
+        assert!(may_be_special(&dir(ATTR_READONLY)));
+        assert!(may_be_special(&dir(ATTR_SYSTEM)));
+        assert!(!may_be_special(&dir(0)));
+        assert!(!may_be_special(&dir(ATTR_HIDDEN)));
+        assert!(!may_be_special(&Entry::new(
+            &w("a.txt"),
+            1,
+            0,
+            ATTR_READONLY
+        )));
+        let mut junction = dir(ATTR_SYSTEM | ATTR_HIDDEN | ATTR_REPARSE_POINT);
+        junction.reparse_tag = 0xA000_0003;
+        assert!(!may_be_special(&junction));
+    }
+
+    #[test]
+    fn special_icons_only_on_drive_letters() {
+        for p in [r"\\srv\share", r"\\", "sftp:host"] {
+            if let Some(p) = WPath::parse(p) {
+                assert!(!special_icons_allowed(&p), "{p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_special_folder_gets_its_own_icon() {
+        // The Windows Fonts folder is a system folder with a desktop.ini on every Windows.
+        let Ok(windir) = std::env::var("SystemRoot") else {
+            return;
+        };
+        let dir = WPath::parse(&windir).unwrap();
+        if !special_icons_allowed(&dir) {
+            return;
+        }
+        let _com = sc_shell::ComApartment::init_sta();
+        let mut icons = Icons::new();
+        let fonts: Vec<u16> = "Fonts".encode_utf16().collect();
+        let idx = icons.for_special_folder(&dir, &fonts);
+        assert!(idx >= 0);
+        assert_ne!(idx, icons.folder, "Fonts has its own icon");
+        // Asked once: the second answer comes from the cache.
+        assert_eq!(icons.for_special_folder(&dir, &fonts), idx);
     }
 }
