@@ -1,4 +1,4 @@
-//! Copy, move, delete, rename and new folder through `IFileOperation`.
+//! Copy, move, delete, rename, new folder and new file through `IFileOperation`.
 //!
 //! Each operation runs on its own STA thread, so the shell's progress, conflict and
 //! elevation dialogs never block our UI thread. The result comes back through a callback.
@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use windows::Win32::Foundation::{ERROR_PATH_NOT_FOUND, HWND};
-use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Shell::{
     FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR,
@@ -44,6 +44,11 @@ pub enum FileOp {
         new_name: Vec<u16>,
     },
     NewFolder {
+        parent: Vec<u16>,
+        name: Vec<u16>,
+    },
+    /// An empty file `name` in the folder `parent`.
+    NewFile {
         parent: Vec<u16>,
         name: Vec<u16>,
     },
@@ -227,11 +232,15 @@ fn perform(op: &FileOp, owner: HWND) -> windows::core::Result<(bool, Vec<Vec<u16
                 let name = nul(new_name);
                 fo.RenameItem(&item(source)?, PCWSTR(name.as_ptr()), None)?;
             }
-            FileOp::NewFolder { parent, name } => {
+            FileOp::NewFolder { parent, name } | FileOp::NewFile { parent, name } => {
+                let attributes = match op {
+                    FileOp::NewFolder { .. } => FILE_ATTRIBUTE_DIRECTORY,
+                    _ => FILE_ATTRIBUTE_NORMAL,
+                };
                 let name = nul(name);
                 fo.NewItem(
                     &item(parent)?,
-                    FILE_ATTRIBUTE_DIRECTORY.0,
+                    attributes.0,
                     PCWSTR(name.as_ptr()),
                     PCWSTR::null(),
                     None,
@@ -276,7 +285,7 @@ mod tests {
             .expect("operation finished")
     }
 
-    /// Copy, rename, move and new folder in a private temp folder. Delete is not tested
+    /// Copy, rename, move, new folder and new file in a private temp folder. Delete is not tested
     /// here: recycling would litter the user's Recycle Bin and permanent delete shows a
     /// confirmation dialog.
     #[test]
@@ -318,6 +327,14 @@ mod tests {
         });
         assert_eq!(r, OpOutcome::Done);
         assert!(base.join(r"dst\New folder").is_dir());
+
+        let r = run(FileOp::NewFile {
+            parent: p("dst"),
+            name: w("notes.txt"),
+        });
+        assert_eq!(r, OpOutcome::Done);
+        let made = std::fs::metadata(base.join(r"dst\notes.txt")).unwrap();
+        assert!(made.is_file() && made.len() == 0, "an empty file");
 
         // A missing destination (two levels) is created first.
         let r = run(FileOp::Copy {

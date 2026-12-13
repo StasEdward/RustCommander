@@ -78,7 +78,8 @@ RAR archives, the files of SSH servers, and consoles.
   as hex digits. Markdown files (`.md`, up to 8 MB) open rendered: headings, emphasis, lists,
   code, links, quotes and tables, wrapped to the window, in the same monospace font; M shows
   the raw text and back. It opens where the last one was, with the same size, also after a
-  restart. F4 opens the file in an external editor, Notepad by default.
+  restart. F4 opens the file in an external editor, Notepad by default; Shift+F4 asks for a
+  name and opens a new (or existing) file of that name in it.
 - **Folder compare and synchronization.** Shift+F2 colors the entries of both panels by how
   they compare with the other side: only here (blue), newer (green), same time but another
   size (orange), older (dim); folders on both sides are compared with all their contents on
@@ -229,6 +230,7 @@ Pull requests get the same checks and build, with the exe attached to the run as
 | Alt+F1 / Alt+F2 | Drive menu for the left / right panel (SSH and consoles too) |
 | F3 | View file (on a folder: calculate its size) |
 | F4 | Edit file in the external editor |
+| Shift+F4 | New file: asks for a name, creates the file if needed, opens it in the editor |
 | F5 | Copy |
 | F6 / Shift+F6 | Move / rename |
 | F7 | New folder |

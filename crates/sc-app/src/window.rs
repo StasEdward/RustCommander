@@ -625,6 +625,8 @@ struct OpDone {
     /// if it still shows it.
     base: Option<WPath>,
     outcome: OpOutcome,
+    /// A file to open in the editor once the operation is done (Shift+F4).
+    edit: Option<WPath>,
 }
 
 struct MainWindow {
@@ -4332,6 +4334,7 @@ impl MainWindow {
             VK_RETURN if alt && shift && !ctrl => self.calc_dir_sizes(idx, None),
             VK_F3 if plain && !shift => self.view_cursor(idx),
             VK_F4 if plain && !shift => self.edit_cursor(idx),
+            VK_F4 if plain && shift => self.new_file(idx),
             VK_TAB if plain => self.activate(1 - idx),
             VK_TAB if ctrl && !alt => self.cycle_tab(idx, shift),
             VK_LEFT if alt && !ctrl => self.history_step(idx, false),
@@ -4577,9 +4580,69 @@ impl MainWindow {
         if is_dir {
             return;
         }
+        self.open_in_editor(&path);
+    }
+
+    /// Opens the file at `path` in the configured editor (Notepad by default).
+    fn open_in_editor(&self, path: &WPath) {
         let editor = self.settings.borrow().editor.clone();
         let dir = path.parent().map(|(d, _)| d);
         run_program(editor, format!("\"{path}\""), dir);
+    }
+
+    /// Shift+F4: asks for a file name and opens that file of the panel's folder in the
+    /// editor, made first (empty) if it is not there.
+    fn new_file(&self, idx: usize) {
+        if self.refuse_in_network(idx) || self.refuse_on_server(idx) {
+            return;
+        }
+        if self.panels[idx].st().archive.is_some() {
+            self.set_error(idx, "New file: not inside an archive".into());
+            return;
+        }
+        let Some(base) = self.panels[idx].st().model.path().cloned() else {
+            return;
+        };
+        // The file under the cursor, as TC offers it: typing replaces it.
+        let initial = match self.cursor_entry(idx) {
+            Some((_, false, name)) => String::from_utf16_lossy(&name),
+            _ => String::new(),
+        };
+        let select = Some((0, initial.encode_utf16().count()));
+        let Some(name) = self.ask("New file", "File name:", &initial, select) else {
+            return;
+        };
+        if let Some(problem) = new_file_name_problem(&name) {
+            self.set_error(idx, format!("New file: {problem}"));
+            return;
+        }
+        let name_w: Vec<u16> = name.encode_utf16().collect();
+        let path = base.join(&name_w);
+        let existing = {
+            let st = self.panels[idx].st();
+            st.model
+                .row_of_name(&name_w)
+                .and_then(|r| match st.model.row(r) {
+                    Some(Row::Entry(_, e)) => Some((r, e.is_dir())),
+                    _ => None,
+                })
+        };
+        match existing {
+            Some((_, true)) => {
+                self.set_error(idx, format!("New file: {name} is a folder"));
+            }
+            Some((row, false)) => {
+                listview::set_cursor(self.panels[idx].list(), row);
+                self.open_in_editor(&path);
+            }
+            None => {
+                let op = FileOp::NewFile {
+                    parent: base.as_wide().to_vec(),
+                    name: name_w.clone(),
+                };
+                self.run_op_then_edit(idx, op, Some(name_w), false, Some(path));
+            }
+        }
     }
 
     /// Applies the quick filter. `None` clears it and leaves filter mode; `Some` (even
@@ -6541,6 +6604,18 @@ impl MainWindow {
     /// are refreshed; `focus` puts the cursor on that name in panel `idx`; `unmark`
     /// clears the marks in panel `idx` after success.
     fn run_op(&self, idx: usize, op: FileOp, focus: Option<Vec<u16>>, unmark: bool) {
+        self.run_op_then_edit(idx, op, focus, unmark, None);
+    }
+
+    /// `run_op`, then (if it was done) opens `edit` in the editor.
+    fn run_op_then_edit(
+        &self,
+        idx: usize,
+        op: FileOp,
+        focus: Option<Vec<u16>>,
+        unmark: bool,
+        edit: Option<WPath>,
+    ) {
         // The shell takes plain paths: refuse what it would misread rather than let it act
         // on another item (`report.` read as `report`) or fail as a whole.
         if let Some(problem) = op_paths(&op).find_map(shell_path_problem) {
@@ -6558,6 +6633,7 @@ impl MainWindow {
                 unmark,
                 base,
                 outcome,
+                edit,
             });
             post(hwnd_raw, WM_APP_FILEOP_DONE, 0, 0);
         });
@@ -6578,6 +6654,9 @@ impl MainWindow {
         }
         self.refresh_focus(idx, done.focus);
         self.refresh(1 - idx);
+        if let (OpOutcome::Done, Some(path)) = (&done.outcome, &done.edit) {
+            self.open_in_editor(path);
+        }
         match &done.outcome {
             OpOutcome::Failed(hr) => {
                 let msg = windows::core::Error::from_hresult(HRESULT(*hr)).message();
@@ -8623,6 +8702,15 @@ struct Restat {
     focus: Option<Vec<u16>>,
 }
 
+/// Why `name` (trimmed) cannot be the name of a new file in the panel's folder, if it
+/// cannot.
+fn new_file_name_problem(name: &str) -> Option<String> {
+    if name.contains(['\\', '/']) {
+        return Some("a name only, without folders".into());
+    }
+    inline_edit::check_name(name).err().map(|p| p.to_string())
+}
+
 /// Every path a shell operation is given.
 fn op_paths(op: &FileOp) -> impl Iterator<Item = &[u16]> {
     let (many, one): (&[Vec<u16>], Option<&Vec<u16>>) = match op {
@@ -8631,7 +8719,7 @@ fn op_paths(op: &FileOp) -> impl Iterator<Item = &[u16]> {
         }
         FileOp::Delete { sources, .. } => (sources, None),
         FileOp::Rename { source, .. } => (std::slice::from_ref(source), None),
-        FileOp::NewFolder { parent, .. } => (&[], Some(parent)),
+        FileOp::NewFolder { parent, .. } | FileOp::NewFile { parent, .. } => (&[], Some(parent)),
     };
     many.iter().chain(one).map(Vec::as_slice)
 }
@@ -8686,6 +8774,16 @@ fn setting_name(lparam: LPARAM) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_file_names() {
+        assert_eq!(new_file_name_problem("notes.txt"), None);
+        assert_eq!(new_file_name_problem("без имени.md"), None);
+        assert!(new_file_name_problem(r"sub\a.txt").is_some(), "no folders");
+        assert!(new_file_name_problem("a/b").is_some(), "no folders");
+        assert!(new_file_name_problem("a:b").is_some(), "not a valid name");
+        assert!(new_file_name_problem("CON").is_some(), "a reserved name");
+    }
 
     #[test]
     fn refresh_restores_the_marks_as_they_are_when_it_finishes() {
