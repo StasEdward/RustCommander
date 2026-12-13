@@ -4,9 +4,11 @@
 //! decides what they mean: which releases are newer, their notes, whether a check is due,
 //! checking and unpacking a downloaded zip, and swapping the running exe by renaming.
 
+mod package;
 mod release;
 mod schedule;
 
+pub use package::{MAX_EXE, MAX_ZIP, extract_exe, parse_sha256_file, sha256_file};
 pub use release::{
     MAX_ANSWER, REPO, Release, Version, allowed_url, newer_than, notes_markdown, parse_releases,
     releases_url,
