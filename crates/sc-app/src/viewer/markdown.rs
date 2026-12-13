@@ -616,7 +616,11 @@ mod tests {
     fn lines(r: &Rendered) -> Vec<String> {
         let text = std::str::from_utf8(&r.text).unwrap();
         let mut v: Vec<String> = text.split('\n').map(str::to_string).collect();
-        assert_eq!(v.pop().as_deref(), Some(""), "the text ends in a line break");
+        assert_eq!(
+            v.pop().as_deref(),
+            Some(""),
+            "the text ends in a line break"
+        );
         v
     }
 

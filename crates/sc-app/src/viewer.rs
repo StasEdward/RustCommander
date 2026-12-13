@@ -25,12 +25,12 @@ use crate::darkmode::DarkMode;
 use crate::theme::Theme;
 use crate::util::{app_icons, scale, set_clipboard_text, wide};
 use crate::window;
+use markdown::Rendered;
 use memchr::memchr_iter;
 use sc_core::format::group_thousands;
 use sc_core::path::WPath;
 use sc_core::settings::WindowPlacement;
 use select::{RowCells, Selection, Step, char_col, hex_col};
-use markdown::Rendered;
 use std::cell::{Cell, Ref, RefCell};
 use std::sync::Once;
 use windows::Win32::Foundation::{
@@ -160,6 +160,10 @@ pub struct ViewerColors {
     pub status_bg: COLORREF,
     pub sel_bg: COLORREF,
     pub sel_text: COLORREF,
+    /// Markdown: headings, links, and the band behind code.
+    pub heading: COLORREF,
+    pub link: COLORREF,
+    pub code_bg: COLORREF,
 }
 
 struct Viewer {
@@ -177,6 +181,8 @@ struct Viewer {
     /// First visible column (text mode).
     left: Cell<usize>,
     font: Cell<HFONT>,
+    /// `font` bold, italic, and both (Markdown).
+    styled: [Cell<HFONT>; 3],
     char_w: Cell<i32>,
     char_h: Cell<i32>,
     colors: ViewerColors,
@@ -478,6 +484,14 @@ impl Shown<'_> {
 
     pub fn rows(&self) -> Rows<'_> {
         Rows::new(self.bytes(), self.encoding, self.start)
+    }
+
+    /// The Markdown layout, when that is what is shown.
+    fn markdown(&self) -> Option<&Rendered> {
+        match &self.buf {
+            Buf::File(_) => None,
+            Buf::Markdown(r) => Some(r),
+        }
     }
 }
 
@@ -967,6 +981,7 @@ pub fn open(owner: HWND, path: &WPath, theme: &Theme, dark: &DarkMode) -> Result
         top: Cell::new(top),
         left: Cell::new(0),
         font: Cell::new(HFONT::default()),
+        styled: Default::default(),
         char_w: Cell::new(8),
         char_h: Cell::new(16),
         colors: ViewerColors {
@@ -976,6 +991,9 @@ pub fn open(owner: HWND, path: &WPath, theme: &Theme, dark: &DarkMode) -> Result
             status_bg: p.status_bg,
             sel_bg: p.active_bg,
             sel_text: p.active_text,
+            heading: p.cmp_only,
+            link: p.cmp_only,
+            code_bg: p.status_bg,
         },
         sel: Cell::new(None),
         selecting: Cell::new(false),
@@ -1060,29 +1078,35 @@ fn state<'a>(hwnd: HWND) -> Option<&'a Viewer> {
 }
 
 fn make_font(v: &Viewer, hwnd: HWND) {
-    // SAFETY: valid HWND; the font is owned by the viewer and replaced/deleted once.
+    // SAFETY: valid HWND; the fonts are owned by the viewer and replaced/deleted once.
     unsafe {
         let dpi = GetDpiForWindow(hwnd);
         let height = -scale(13, dpi);
-        let font = CreateFontW(
-            height,
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            FIXED_PITCH.0 as u32 | FF_MODERN.0 as u32,
-            w!("Consolas"),
-        );
-        let old = v.font.replace(font);
-        if !old.is_invalid() {
-            let _ = DeleteObject(HGDIOBJ(old.0));
+        let make = |bold: bool, italic: bool| {
+            CreateFontW(
+                height,
+                0,
+                0,
+                0,
+                if bold { FW_BOLD.0 } else { FW_NORMAL.0 } as i32,
+                u32::from(italic),
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                FIXED_PITCH.0 as u32 | FF_MODERN.0 as u32,
+                w!("Consolas"),
+            )
+        };
+        let font = make(false, false);
+        let fonts = [make(true, false), make(false, true), make(true, true)];
+        for (cell, new) in std::iter::once((&v.font, font)).chain(v.styled.iter().zip(fonts)) {
+            let old = cell.replace(new);
+            if !old.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(old.0));
+            }
         }
         let hdc = GetDC(Some(hwnd));
         let prev = SelectObject(hdc, HGDIOBJ(font.0));
@@ -1215,7 +1239,12 @@ fn paint(v: &Viewer, hwnd: HWND) {
                     at = text_rows.next(start);
                     let cells = v.row_cells(start);
                     let (line, l) = visible(&cells, v.left.get(), cols);
-                    let _ = TextOutW(mem, ORIGIN.x, y, line);
+                    match shown.markdown() {
+                        Some(layout) => paint_markdown_row(mem, v, layout, &cells, l, line, y, w),
+                        None => {
+                            let _ = TextOutW(mem, ORIGIN.x, y, line);
+                        }
+                    }
                     if let Some((from, to, past)) = v.text_span(&cells)
                         && (to > l || past)
                     {
@@ -1244,8 +1273,14 @@ fn paint(v: &Viewer, hwnd: HWND) {
         SetTextColor(mem, c.dim);
         let pct = percent(v.page_end(rows), v.scroll_extent(rows).2);
         let mode = match v.mode.get() {
+            Mode::Text if shown.markdown().is_some() => format!("Markdown {}", v.encoding.name()),
             Mode::Text => format!("Text {}", shown.encoding.name()),
             Mode::Hex => "Hex".to_string(),
+        };
+        let keys = if v.md.is_some() {
+            "M: md/text   H: text/hex"
+        } else {
+            "H: text/hex"
         };
         let mut notes = String::new();
         if let Some(note) = part_note(v.part) {
@@ -1262,11 +1297,12 @@ fn paint(v: &Viewer, hwnd: HWND) {
             notes.push_str(&format!("{copied}   "));
         }
         let status = format!(
-            "{} bytes   {}   {}%   {}H: text/hex   Esc: close",
+            "{} bytes   {}   {}%   {}{}   Esc: close",
             group_thousands(v.file_size),
             mode,
             pct,
-            notes
+            notes,
+            keys
         );
         drop(copied);
         let s: Vec<u16> = status.encode_utf16().collect();
@@ -1285,6 +1321,133 @@ fn paint(v: &Viewer, hwnd: HWND) {
 fn visible(cells: &RowCells, left: usize, cols: usize) -> (&[u16], usize) {
     let l = left.min(cells.units.len());
     (&cells.units[l..(l + cols).min(cells.units.len())], l)
+}
+
+/// The visible columns `l .. l + n` of a rendered Markdown row, in runs of one style: (first
+/// column, one past the last, style), counted from `l`.
+fn style_spans(
+    cells: &RowCells,
+    layout: &Rendered,
+    l: usize,
+    n: usize,
+) -> Vec<(usize, usize, markdown::Style)> {
+    let end = (l + n).min(cells.units.len());
+    let mut spans: Vec<(usize, usize, markdown::Style)> = Vec::new();
+    for (i, &off) in cells.offs[l.min(end)..end].iter().enumerate() {
+        let style = layout.style_at(off);
+        match spans.last_mut() {
+            Some(last) if last.2 == style => last.1 = i + 1,
+            _ => spans.push((i, i + 1, style)),
+        }
+    }
+    spans
+}
+
+/// Draws the visible part `line` (from column `l`) of a rendered Markdown row at `y`, in its
+/// styles: code on its band (a code block's across the width `w`), bold and italic fonts,
+/// colours, underlines and strikes.
+#[allow(clippy::too_many_arguments)]
+fn paint_markdown_row(
+    hdc: HDC,
+    v: &Viewer,
+    layout: &Rendered,
+    cells: &RowCells,
+    l: usize,
+    line: &[u16],
+    y: i32,
+    w: i32,
+) {
+    use markdown::{Band, Ink};
+    let c = v.colors;
+    let ch = v.char_h.get();
+    // A line's thickness: one pixel at 96 DPI.
+    let px = (ch / 15).max(1);
+    let fill = |rc: RECT, color: COLORREF| {
+        // SAFETY: valid DC; the brush is deleted here.
+        unsafe {
+            let brush = CreateSolidBrush(color);
+            FillRect(hdc, &rc, brush);
+            let _ = DeleteObject(HGDIOBJ(brush.0));
+        }
+    };
+    // The line break of a code block's row carries its style, also on an empty row.
+    if layout.style_at(cells.off(usize::MAX)).band == Band::Block {
+        fill(
+            RECT {
+                left: 0,
+                top: y,
+                right: w,
+                bottom: y + ch,
+            },
+            c.code_bg,
+        );
+    }
+    let edges = text_edges(hdc, line);
+    for (a, b, st) in style_spans(cells, layout, l, line.len()) {
+        let (x0, x1) = (ORIGIN.x + edges[a], ORIGIN.x + edges[b]);
+        if st.band == Band::Inline {
+            fill(
+                RECT {
+                    left: x0,
+                    top: y,
+                    right: x1,
+                    bottom: y + ch,
+                },
+                c.code_bg,
+            );
+        }
+        let ink = match st.ink {
+            Ink::Text | Ink::Code => c.text,
+            Ink::Heading => c.heading,
+            Ink::Link => c.link,
+            Ink::Dim => c.dim,
+        };
+        let font = match (st.bold, st.italic) {
+            (false, false) => v.font.get(),
+            (true, false) => v.styled[0].get(),
+            (false, true) => v.styled[1].get(),
+            (true, true) => v.styled[2].get(),
+        };
+        let part = &line[a..b];
+        // SAFETY: valid DC; the font is the viewer's and put back below; the string is as
+        // long as said.
+        unsafe {
+            SelectObject(hdc, HGDIOBJ(font.0));
+            SetTextColor(hdc, ink);
+            let _ = ExtTextOutW(
+                hdc,
+                x0,
+                y,
+                ETO_OPTIONS(0),
+                None,
+                PCWSTR(part.as_ptr()),
+                part.len() as u32,
+                None,
+            );
+        }
+        let stroke = |at: i32| {
+            fill(
+                RECT {
+                    left: x0,
+                    top: y + at,
+                    right: x1,
+                    bottom: y + at + px,
+                },
+                ink,
+            )
+        };
+        if st.underline {
+            stroke(ch - ch / 8 - px);
+        }
+        if st.strike {
+            stroke(ch / 2 + px);
+        }
+    }
+    // SAFETY: valid DC; the plain font and colour, as the caller drew with.
+    unsafe {
+        SelectObject(hdc, HGDIOBJ(v.font.get().0));
+        SetTextColor(hdc, c.text);
+    }
 }
 
 /// Where each character of `line` begins in pixels from the line's start, and last where the
@@ -1768,9 +1931,11 @@ unsafe fn wnd_proc_unguarded(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             let p = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut Viewer;
             if !p.is_null() {
                 let v = Box::from_raw(p);
-                let f = v.font.get();
-                if !f.is_invalid() {
-                    let _ = DeleteObject(HGDIOBJ(f.0));
+                for f in std::iter::once(&v.font).chain(&v.styled) {
+                    let f = f.get();
+                    if !f.is_invalid() {
+                        let _ = DeleteObject(HGDIOBJ(f.0));
+                    }
                 }
             }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -1992,6 +2157,7 @@ mod tests {
             top: Cell::new(text_start),
             left: Cell::new(0),
             font: Cell::new(HFONT::default()),
+            styled: Default::default(),
             char_w: Cell::new(8),
             char_h: Cell::new(16),
             colors: ViewerColors {
@@ -2001,6 +2167,9 @@ mod tests {
                 status_bg: COLORREF(0),
                 sel_bg: COLORREF(0),
                 sel_text: COLORREF(0),
+                heading: COLORREF(0),
+                link: COLORREF(0),
+                code_bg: COLORREF(0),
             },
             sel: Cell::new(None),
             selecting: Cell::new(false),
@@ -2270,7 +2439,10 @@ mod tests {
         let src: String = (0..40).map(|i| format!("para {i}\n\n")).collect();
         let v = md_viewer(&src, 40);
         v.top.set(shown_text(&v).find("para 30").unwrap());
-        assert_eq!(v.top_in(Mode::Hex), src.find("para 30").unwrap() / HEX_BYTES);
+        assert_eq!(
+            v.top_in(Mode::Hex),
+            src.find("para 30").unwrap() / HEX_BYTES
+        );
     }
 
     #[test]
@@ -2317,13 +2489,44 @@ mod tests {
     }
 
     #[test]
+    fn rows_are_split_into_style_spans() {
+        use markdown::Style;
+        let v = md_viewer("a **bb** c\n", 40);
+        let cells = v.row_cells(0);
+        let layout = v.md.as_ref().unwrap().layout.borrow();
+        let bold = Style {
+            bold: true,
+            ..Style::default()
+        };
+        let plain = Style::default();
+        assert_eq!(
+            style_spans(&cells, &layout, 0, 6),
+            [(0, 2, plain), (2, 4, bold), (4, 6, plain)]
+        );
+        assert_eq!(
+            style_spans(&cells, &layout, 3, 3),
+            [(0, 1, bold), (1, 3, plain)]
+        );
+        assert_eq!(
+            style_spans(&cells, &layout, 0, 99).len(),
+            3,
+            "cut at the row's end"
+        );
+    }
+
+    #[test]
     fn only_markdown_files_get_markdown() {
         let p = |s: &str| WPath::parse(s).unwrap();
         assert!(markdown_for(&p(r"C:\a\README.md"), 10, Part::Whole, false));
         assert!(markdown_for(&p(r"C:\a\x.MarkDown"), 10, Part::Whole, false));
         assert!(!markdown_for(&p(r"C:\a\x.txt"), 10, Part::Whole, false));
         assert!(!markdown_for(&p(r"C:\a\md"), 10, Part::Whole, false));
-        assert!(!markdown_for(&p(r"C:\a\x.md"), (8 << 20) + 1, Part::Whole, false));
+        assert!(!markdown_for(
+            &p(r"C:\a\x.md"),
+            (8 << 20) + 1,
+            Part::Whole,
+            false
+        ));
         assert!(!markdown_for(&p(r"C:\a\x.md"), 10, Part::Snapshot, false));
         assert!(!markdown_for(&p(r"C:\a\x.md"), 10, Part::Whole, true));
         let v = viewer(b"plain");
