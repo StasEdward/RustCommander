@@ -18,6 +18,7 @@
 //! mouse wheel. The mouse selects (a double click a word), as do Shift and the arrows;
 //! Ctrl+A selects all, Ctrl+C copies.
 
+mod markdown;
 mod select;
 
 use crate::darkmode::DarkMode;
