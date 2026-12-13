@@ -332,12 +332,15 @@ const ID_L_PANELS: i32 = 214;
 const ID_L_HIDDEN: i32 = 215;
 const ID_L_SYSTEM: i32 = 216;
 const ID_L_SPECIAL: i32 = 217;
+const ID_UPDATES: i32 = 206;
+const ID_L_UPDATES: i32 = 218;
 /// Check boxes of the settings dialog, each with its clickable label.
-const CHECKS: [(i32, i32); 4] = [
+const CHECKS: [(i32, i32); 5] = [
     (ID_UNDOC, ID_L_UNDOC),
     (ID_HIDDEN, ID_L_HIDDEN),
     (ID_SYSTEM, ID_L_SYSTEM),
     (ID_SPECIAL, ID_L_SPECIAL),
+    (ID_UPDATES, ID_L_UPDATES),
 ];
 
 /// Values edited in the settings dialog.
@@ -349,6 +352,7 @@ pub struct SettingsValues {
     pub show_hidden: bool,
     pub show_system: bool,
     pub special_folder_icons: bool,
+    pub check_updates: bool,
 }
 
 struct SettingsState<'a> {
@@ -499,16 +503,23 @@ fn settings_template() -> Vec<u32> {
             BUTTON,
         ),
         (SS_NOTIFY, [82, 91, 190, 10], ID_L_SPECIAL, STATIC),
-        (0, [7, 108, 266, 18], ID_L_NOTE, STATIC),
+        (
+            (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0,
+            [70, 104, 10, 10],
+            ID_UPDATES,
+            BUTTON,
+        ),
+        (SS_NOTIFY, [82, 105, 190, 10], ID_L_UPDATES, STATIC),
+        (0, [7, 122, 266, 18], ID_L_NOTE, STATIC),
         (
             (BS_DEFPUSHBUTTON as u32) | WS_TABSTOP.0,
-            [169, 132, 50, 14],
+            [169, 146, 50, 14],
             IDOK.0,
             BUTTON,
         ),
-        (WS_TABSTOP.0, [223, 132, 50, 14], IDCANCEL.0, BUTTON),
+        (WS_TABSTOP.0, [223, 146, 50, 14], IDCANCEL.0, BUTTON),
     ];
-    template("Settings", (280, 153), items)
+    template("Settings", (280, 167), items)
 }
 
 pub(crate) fn set_item_text(dlg: HWND, id: i32, text: &str) {
@@ -561,6 +572,7 @@ unsafe fn settings_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: L
                 ID_L_SPECIAL,
                 "Show icons for special folders: normal file system",
             );
+            set_item_text(dlg, ID_L_UPDATES, "Check for updates at startup");
             set_item_text(
                 dlg,
                 ID_L_NOTE,
@@ -587,6 +599,7 @@ unsafe fn settings_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: L
                 (ID_HIDDEN, v.show_hidden),
                 (ID_SYSTEM, v.show_system),
                 (ID_SPECIAL, v.special_folder_icons),
+                (ID_UPDATES, v.check_updates),
             ] {
                 let _ = CheckDlgButton(dlg, id, if on { BST_CHECKED } else { BST_UNCHECKED });
             }
@@ -599,6 +612,7 @@ unsafe fn settings_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: L
                 (ID_HIDDEN, w!("DarkMode_Explorer")),
                 (ID_SYSTEM, w!("DarkMode_Explorer")),
                 (ID_SPECIAL, w!("DarkMode_Explorer")),
+                (ID_UPDATES, w!("DarkMode_Explorer")),
                 (ID_THEME, w!("DarkMode_CFD")),
                 (ID_EDITOR, w!("DarkMode_CFD")),
             ] {
@@ -658,6 +672,7 @@ unsafe fn settings_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: L
                         show_hidden: checked(ID_HIDDEN),
                         show_system: checked(ID_SYSTEM),
                         special_folder_icons: checked(ID_SPECIAL),
+                        check_updates: checked(ID_UPDATES),
                     });
                     let _ = EndDialog(dlg, 1);
                     1

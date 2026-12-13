@@ -66,9 +66,10 @@ pub enum Cmd {
     EditButtonBar,
     ImportButtonBar,
     SystemFiles,
+    CheckUpdates,
 }
 
-const ALL: [Cmd; 39] = [
+const ALL: [Cmd; 40] = [
     Cmd::Attributes,
     Cmd::Properties,
     Cmd::CalcSpace,
@@ -108,6 +109,7 @@ const ALL: [Cmd; 39] = [
     Cmd::EditButtonBar,
     Cmd::ImportButtonBar,
     Cmd::SystemFiles,
+    Cmd::CheckUpdates,
 ];
 
 impl Cmd {
@@ -206,7 +208,13 @@ const MENUS: &[(&str, &[Item])] = &[
             C(Cmd::SaveSettings, "&Save Settings"),
         ],
     ),
-    ("&Help", &[C(Cmd::About, "&About\tF1")]),
+    (
+        "&Help",
+        &[
+            C(Cmd::CheckUpdates, "Check for &Updates..."),
+            C(Cmd::About, "&About\tF1"),
+        ],
+    ),
 ];
 
 fn wide(text: &str) -> Vec<u16> {
@@ -296,6 +304,7 @@ fn cmd_name(cmd: Cmd) -> &'static str {
         Cmd::EditButtonBar => "cm_ButtonConfig",
         Cmd::ImportButtonBar => "cm_ImportButtonBar",
         Cmd::SystemFiles => "cm_SwitchSystemFiles",
+        Cmd::CheckUpdates => "cm_CheckForUpdates",
     }
 }
 

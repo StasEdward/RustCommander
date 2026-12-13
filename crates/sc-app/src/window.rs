@@ -16,6 +16,7 @@ mod bar;
 mod console;
 mod drag;
 mod server;
+mod updates;
 
 use crate::archive_temp;
 use crate::bar_dialog;
@@ -747,6 +748,8 @@ struct MainWindow {
     bar: bar::ButtonBar,
     /// Files on SSH servers.
     remote: server::Servers,
+    /// Looking for, downloading and installing a new release; the banner.
+    updates: updates::UpdateUi,
 }
 
 /// The panel status while Ctrl+Shift+F2 compares.
@@ -873,6 +876,8 @@ pub fn run() -> Result<()> {
     let _ = std::thread::Builder::new()
         .name("sc-temp-cleanup".into())
         .spawn(archive_temp::cleanup_stale_at_start);
+    // What an earlier update left next to the exe (its old exe, unfinished downloads).
+    updates::cleanup_at_start();
     init_common_controls();
 
     let settings_location = portable::resolve_for_current_process();
@@ -1001,6 +1006,7 @@ pub fn run() -> Result<()> {
         drag_began: Cell::new(false),
         bar: bar::ButtonBar::new(),
         remote: server::Servers::new(),
+        updates: updates::UpdateUi::new(),
     });
 
     // SAFETY: no preconditions; NULL module name means the exe itself.
@@ -1094,6 +1100,18 @@ pub fn run() -> Result<()> {
             let _ = UpdateWindow(hwnd);
             let _ = SetFocus(Some(first));
             SetTimer(Some(hwnd), TIMER_PREWARM_MENU, PREWARM_MENU_DELAY_MS, None);
+            SetTimer(
+                Some(hwnd),
+                updates::TIMER_UPDATE_CHECK,
+                updates::FIRST_CHECK_MS,
+                None,
+            );
+            SetTimer(
+                Some(hwnd),
+                updates::TIMER_UPDATE_CLEANUP,
+                updates::CLEANUP_MS,
+                None,
+            );
         }
     }
 
@@ -1801,8 +1819,21 @@ impl MainWindow {
                 }
                 LRESULT(0)
             }
+            WM_TIMER if wparam.0 == updates::TIMER_UPDATE_CHECK => {
+                self.on_update_timer();
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == updates::TIMER_UPDATE_CLEANUP => {
+                self.on_update_cleanup_timer();
+                LRESULT(0)
+            }
+            crate::update::worker::WM_APP_UPDATE => {
+                self.on_update_event();
+                LRESULT(0)
+            }
             WM_MOUSELEAVE => {
                 self.tracking_leave.set(false);
+                self.banner_leave();
                 if self.hot_button.replace(None).is_some() {
                     self.invalidate_buttons();
                 }
@@ -1927,6 +1958,7 @@ impl MainWindow {
                     self.exiting.set(true);
                     self.cancel_jobs_and_wait(Some(std::time::Duration::from_secs(4)));
                     let _ = self.save_settings(); // nobody is left to show a failure to
+                    self.install_update_at_session_end();
                 }
                 // SAFETY: our top-level window.
                 unsafe {
@@ -1940,6 +1972,7 @@ impl MainWindow {
                     || !self.stop_copy_jobs()
                     || !self.ask_shell_ops()
                 {
+                    self.update_close_cancelled();
                     return LRESULT(0);
                 }
                 if let Err(e) = self.save_settings() {
@@ -1953,6 +1986,10 @@ impl MainWindow {
                             MB_OK | MB_ICONWARNING,
                         );
                     }
+                }
+                // A downloaded update goes in place now (and starts, after Restart now).
+                if !self.install_update_on_close() {
+                    return LRESULT(0);
                 }
                 // SAFETY: plain forwarding (destroys the window).
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -2112,19 +2149,28 @@ impl MainWindow {
         // Bottom bar below both panels: command line, then the button row.
         let cmd_h = scale(cmdbar::CMD_ROW_HEIGHT, dpi);
         let buttons_h = scale(cmdbar::BUTTON_ROW_HEIGHT, dpi);
+        // The update banner, when there is one, sits between the panels and the command line.
+        let banner_h = self.banner_height();
         let min_panels = top + drive_h + info_h + tab_h + bar_h + foot_h;
-        let panels_bottom = (height - cmd_h - buttons_h).max(min_panels.min(height));
+        let panels_bottom = (height - cmd_h - buttons_h - banner_h).max(min_panels.min(height));
         let height_all = height;
         let height = panels_bottom;
-        self.cmd_row.set(RECT {
+        let cmd_top = (height + banner_h).min(height_all);
+        self.set_banner_row(RECT {
             left: 0,
             top: height,
             right: width,
-            bottom: (height + cmd_h).min(height_all),
+            bottom: cmd_top,
+        });
+        self.cmd_row.set(RECT {
+            left: 0,
+            top: cmd_top,
+            right: width,
+            bottom: (cmd_top + cmd_h).min(height_all),
         });
         self.button_row.set(RECT {
             left: 0,
-            top: (height + cmd_h).min(height_all),
+            top: (cmd_top + cmd_h).min(height_all),
             right: width,
             bottom: height_all,
         });
@@ -3228,6 +3274,7 @@ impl MainWindow {
         }
         if failed {
             self.exit_after_saves.set(false); // the job window says why; exit is off
+            self.update_close_cancelled();
             return;
         }
         let saving = self
@@ -3248,6 +3295,7 @@ impl MainWindow {
             }
             ExitStep::GiveUp => {
                 self.exit_after_saves.set(false);
+                self.update_close_cancelled();
                 self.set_error(
                     self.active.get(),
                     "The archives were updated. Other work is still open, so the window \
@@ -4799,6 +4847,7 @@ impl MainWindow {
                 show_hidden: s.show_hidden,
                 show_system: s.show_system,
                 special_folder_icons: s.special_folder_icons,
+                check_updates: s.update.check_at_startup,
             }
         };
         let colors = self.dialog_colors();
@@ -4816,6 +4865,7 @@ impl MainWindow {
             s.show_hidden = new.show_hidden;
             s.show_system = new.show_system;
             s.special_folder_icons = new.special_folder_icons;
+            s.update.check_at_startup = new.check_updates;
         }
         if new.theme_mode != current.theme_mode {
             self.refresh_theme(true);
@@ -5961,6 +6011,17 @@ impl MainWindow {
         true
     }
 
+    /// The exit agreed to in WM_CLOSE does not happen after all (an update that could not
+    /// be installed keeps the window open): copies can be started again, and the title
+    /// no longer says the operations are being stopped.
+    fn abort_exit(&self) {
+        self.exiting.set(false);
+        // SAFETY: valid HWND; static NUL-terminated text.
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd(), APP_TITLE);
+        }
+    }
+
     /// A bug (a panic) was caught on the UI thread: the window's state may be half
     /// updated, so it is not used further. Says so, stops the running copies (they remove
     /// their unfinished files) and closes without saving the settings.
@@ -6788,6 +6849,9 @@ impl MainWindow {
     // ----- mouse ---------------------------------------------------------------------
 
     fn on_mouse_down(&self, pt: POINT) {
+        if self.banner_click(pt) {
+            return;
+        }
         if let Some(i) = self.button_at(pt) {
             self.pressed_button.set(Some(i));
             // SAFETY: valid HWND. Released in WM_LBUTTONUP; WM_CAPTURECHANGED clears the state.
@@ -6926,7 +6990,8 @@ impl MainWindow {
                 self.invalidate_top(idx);
             }
         }
-        if (hot.is_some() || top.is_some()) && !self.tracking_leave.get() {
+        let on_banner = self.banner_hover(pt);
+        if (hot.is_some() || top.is_some() || on_banner) && !self.tracking_leave.get() {
             let mut tme = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                 dwFlags: TME_LEAVE,
@@ -7254,6 +7319,7 @@ impl MainWindow {
                 let _ = self.save_settings(); // a failure is shown by save_settings
             }
             Cmd::About => self.show_about(),
+            Cmd::CheckUpdates => self.check_for_updates(true),
             Cmd::CompareFolders => self.toggle_compare(idx),
             Cmd::SyncFolders => self.start_sync(idx),
             Cmd::CompareFiles => self.compare_files(idx),
@@ -7808,6 +7874,7 @@ impl MainWindow {
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
                 );
             }
+            self.paint_banner(hdc, &theme);
             // Command line row: prompt on the left, the combo box paints itself.
             let cmd_row = self.cmd_row.get();
             FillRect(hdc, &cmd_row, theme.brushes.status_bg);

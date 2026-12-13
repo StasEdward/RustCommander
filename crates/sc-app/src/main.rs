@@ -52,6 +52,8 @@ mod terminal;
 #[cfg(windows)]
 mod theme;
 #[cfg(windows)]
+mod update;
+#[cfg(windows)]
 mod util;
 #[cfg(windows)]
 mod viewer;

@@ -27,4 +27,5 @@ pub mod settings;
 pub mod sftp;
 pub mod sort;
 pub mod storage;
+pub mod update;
 pub mod watcher;
