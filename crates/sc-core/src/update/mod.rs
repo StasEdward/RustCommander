@@ -7,6 +7,7 @@
 mod package;
 mod release;
 mod schedule;
+mod swap;
 
 pub use package::{MAX_EXE, MAX_ZIP, extract_exe, parse_sha256_file, sha256_file};
 pub use release::{
@@ -14,3 +15,4 @@ pub use release::{
     releases_url,
 };
 pub use schedule::{CHECK_INTERVAL_SECS, UpdateSettings, banner_for, check_due};
+pub use swap::{SwapError, Swapped, can_write_dir, cleanup, old_path, pending_path, swap_in};
