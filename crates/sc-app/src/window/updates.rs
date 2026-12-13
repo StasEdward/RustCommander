@@ -3,12 +3,12 @@
 //! `sc_core::update`; this is where they meet the window.
 
 use super::*;
-use crate::update::banner::{self, BANNER_HEIGHT, Part};
+use crate::update::banner::{self, BANNER_HEIGHT, Dismiss, Part};
 use crate::update::worker::{self, Event};
 use crate::update::{self as upd, State};
 use sc_core::update::{
-    Release, Version, allowed_url, banner_for, can_write_dir, check_due, cleanup, notes_markdown,
-    old_path, swap_in,
+    Release, Version, allowed_url, banner_for, can_write_dir, check_at_start, check_due, cleanup,
+    notes_markdown, old_path, release_page, swap_in,
 };
 use std::path::PathBuf;
 
@@ -44,6 +44,8 @@ pub(super) struct UpdateUi {
     checking: Cell<bool>,
     /// Help > Check for Updates was asked while a check ran: its result is answered.
     manual_waiting: Cell<bool>,
+    /// The update timer has fired once (the first tick is the one at start).
+    ticked: Cell<bool>,
     /// The app is closing to start the new version (Restart now / a finished download).
     restart_after_close: Cell<bool>,
     /// The releases of the last check, newest first (for "What's new").
@@ -61,6 +63,7 @@ impl UpdateUi {
             hot: Cell::new(None),
             checking: Cell::new(false),
             manual_waiting: Cell::new(false),
+            ticked: Cell::new(false),
             restart_after_close: Cell::new(false),
             releases: RefCell::new(Vec::new()),
         }
@@ -213,10 +216,10 @@ impl MainWindow {
             Part::Dismiss => self.dismiss_update(),
             Part::OpenPage => {
                 if let Some(r) = self.banner_release() {
-                    open_url(r.html_url);
+                    open_url(release_page(&r.html_url));
                 }
             }
-            Part::Update => self.start_update(),
+            Part::Update | Part::Retry => self.start_update(),
             Part::Cancel => self.cancel_update(),
             Part::RestartNow => self.restart_for_update(),
         }
@@ -354,12 +357,16 @@ impl MainWindow {
 
     /// × on the banner: no banner for this release (nor older ones) any more.
     fn dismiss_update(&self) {
-        let Some(r) = self.banner_release() else {
-            return;
-        };
-        self.settings.borrow_mut().update.dismissed = Some(r.version);
-        let _ = self.save_settings();
-        self.set_update_state(State::Idle);
+        let effect = banner::dismiss_effect(&self.updates.state.borrow());
+        match effect {
+            Dismiss::Hide(version) => {
+                self.settings.borrow_mut().update.dismissed = Some(version);
+                let _ = self.save_settings();
+                self.set_update_state(State::Idle);
+            }
+            Dismiss::BackToOffer(release) => self.set_update_state(State::Available(release)),
+            Dismiss::Nothing => {}
+        }
     }
 
     /// The notes of every release newer than the running one, in the viewer.
@@ -385,11 +392,25 @@ impl MainWindow {
         unsafe {
             SetTimer(Some(self.hwnd()), TIMER_UPDATE_CHECK, RECHECK_MS, None);
         }
-        let (on, last) = {
-            let s = self.settings.borrow();
-            (s.update.check_at_startup, s.update.last_check)
+        let at_start = !self.updates.ticked.replace(true);
+        let (on, due) = {
+            let u = &self.settings.borrow().update;
+            let now = now_secs();
+            let due = if at_start {
+                // A release found before the restart gets its banner back now.
+                check_at_start(
+                    u.last_check,
+                    now,
+                    u.found,
+                    self.current_version(),
+                    u.dismissed,
+                )
+            } else {
+                check_due(u.last_check, now)
+            };
+            (u.check_at_startup, due)
         };
-        if upd::is_release_build() && on && check_due(last, now_secs()) {
+        if upd::is_release_build() && on && due {
             self.check_for_updates(false);
         }
     }
@@ -470,9 +491,13 @@ impl MainWindow {
                 return;
             }
         };
-        self.settings.borrow_mut().update.last_check = Some(now_secs());
-        let _ = self.save_settings();
         let newest = releases.first().cloned();
+        {
+            let u = &mut self.settings.borrow_mut().update;
+            u.last_check = Some(now_secs());
+            u.found = newest.as_ref().map(|r| r.version).filter(|&v| v > current);
+        }
+        let _ = self.save_settings();
         *self.updates.releases.borrow_mut() = releases;
         // A download or a waiting update is not replaced by a newer offer.
         let busy = matches!(

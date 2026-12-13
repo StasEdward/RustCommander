@@ -126,11 +126,18 @@ pub fn file_version(path: &Path) -> Option<Version> {
     })
 }
 
+/// A process that cannot be opened for lack of rights exists (and may still use its files);
+/// any other failure means there is no such process.
+pub fn running_when_open_fails(win32_error: u32) -> bool {
+    win32_error == 5 // ERROR_ACCESS_DENIED
+}
+
 /// Whether a process with this id is running.
 pub fn pid_is_running(pid: u32) -> bool {
     // SAFETY: plain query; the handle is closed below.
-    let Ok(h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
-        return false;
+    let h = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(h) => h,
+        Err(e) => return running_when_open_fails((e.code().0 as u32) & 0xFFFF),
     };
     let mut code: u32 = 0;
     // SAFETY: a valid process handle.
@@ -253,6 +260,12 @@ mod close_tests {
     fn a_finished_download_restarts_only_with_no_dialog_open() {
         assert!(restart_when_downloaded(true));
         assert!(!restart_when_downloaded(false));
+    }
+
+    #[test]
+    fn a_process_that_cannot_be_opened_for_lack_of_rights_counts_as_running() {
+        assert!(running_when_open_fails(5)); // ERROR_ACCESS_DENIED: it exists
+        assert!(!running_when_open_fails(87)); // ERROR_INVALID_PARAMETER: no such pid
     }
 
     #[test]

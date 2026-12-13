@@ -5,7 +5,7 @@
 use super::State;
 use crate::theme::Theme;
 use crate::util::scale;
-use sc_core::update::Version;
+use sc_core::update::{Release, Version};
 use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DrawTextW,
@@ -14,8 +14,7 @@ use windows::Win32::Graphics::Gdi::{
 
 /// Height of the banner row, in 96-DPI pixels.
 pub const BANNER_HEIGHT: i32 = 28;
-/// Space at the row's ends and between buttons, in pixels at any DPI (scaled by the caller
-/// through the row's size only).
+/// Space at the row's ends and between buttons, in 96-DPI pixels.
 pub const PAD: i32 = 6;
 
 /// A button of the banner.
@@ -27,6 +26,8 @@ pub enum Part {
     Cancel,
     RestartNow,
     OpenPage,
+    /// Try the failed update again.
+    Retry,
 }
 
 impl Part {
@@ -38,6 +39,7 @@ impl Part {
             Part::Cancel => "Cancel",
             Part::RestartNow => "Restart now",
             Part::OpenPage => "Open release page",
+            Part::Retry => "Retry",
         }
     }
 
@@ -50,6 +52,7 @@ impl Part {
             Part::Cancel => 72,
             Part::RestartNow => 96,
             Part::OpenPage => 128,
+            Part::Retry => 64,
         }
     }
 }
@@ -102,14 +105,34 @@ pub fn content(state: &State, current: Version) -> Option<(String, &'static [Par
         ),
         State::Failed { release, error } => (
             format!("Update to {} failed: {error}", release.version.tag()),
-            &[Part::OpenPage, Part::Dismiss],
+            &[Part::Retry, Part::OpenPage, Part::Dismiss],
         ),
     })
 }
 
+/// What × does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dismiss {
+    /// No banner for this release (nor older ones) any more: recorded in the settings.
+    Hide(Version),
+    /// A failure is cleared: the release is offered again (× does not give it up for good).
+    BackToOffer(Release),
+    Nothing,
+}
+
+/// What × does in `state`.
+pub fn dismiss_effect(state: &State) -> Dismiss {
+    match state {
+        State::Available(r) => Dismiss::Hide(r.version),
+        State::Failed { release, .. } => Dismiss::BackToOffer(release.clone()),
+        _ => Dismiss::Nothing,
+    }
+}
+
 /// The buttons' rectangles in `row`, right-aligned, in the order given.
 pub fn part_rects(row: RECT, parts: &[Part], dpi: u32) -> Vec<(Part, RECT)> {
-    let mut right = row.right - PAD;
+    let pad = scale(PAD, dpi);
+    let mut right = row.right - pad;
     let mut out: Vec<(Part, RECT)> = parts
         .iter()
         .rev()
@@ -121,7 +144,7 @@ pub fn part_rects(row: RECT, parts: &[Part], dpi: u32) -> Vec<(Part, RECT)> {
                 right,
                 bottom: row.bottom - 3,
             };
-            right -= w + PAD;
+            right -= w + pad;
             (p, r)
         })
         .collect();
@@ -173,9 +196,10 @@ pub fn paint(
         FillRect(hdc, &row, b.active_bg);
         SetTextColor(hdc, pal.active_text);
     }
-    let text_right = rects.first().map_or(row.right, |(_, r)| r.left) - PAD;
+    let pad = scale(PAD, theme.dpi);
+    let text_right = rects.first().map_or(row.right, |(_, r)| r.left) - pad;
     let mut rc = RECT {
-        left: row.left + PAD * 2,
+        left: row.left + pad * 2,
         right: text_right,
         ..row
     };
@@ -275,7 +299,7 @@ mod tests {
             text,
             "Update to v0.1.23 failed: The folder cannot be written."
         );
-        assert_eq!(parts, [Part::OpenPage, Part::Dismiss]);
+        assert_eq!(parts, [Part::Retry, Part::OpenPage, Part::Dismiss]);
     }
 
     #[test]
@@ -324,5 +348,24 @@ mod tests {
         let wide = part_rects(row, &parts, 192);
         let w = |r: RECT| r.right - r.left;
         assert_eq!(w(wide[1].1), 2 * w(rects[1].1));
+        // The gaps grow with the DPI too.
+        assert_eq!(wide[2].1.right, 1000 - 2 * PAD);
+    }
+
+    #[test]
+    fn closing_a_failure_keeps_the_offer() {
+        let failed = State::Failed {
+            release: release("0.1.23"),
+            error: "offline".into(),
+        };
+        assert_eq!(
+            dismiss_effect(&failed),
+            Dismiss::BackToOffer(release("0.1.23"))
+        );
+        assert_eq!(
+            dismiss_effect(&State::Available(release("0.1.23"))),
+            Dismiss::Hide(Version::parse("0.1.23").unwrap())
+        );
+        assert_eq!(dismiss_effect(&State::Idle), Dismiss::Nothing);
     }
 }
