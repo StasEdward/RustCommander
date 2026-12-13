@@ -75,9 +75,11 @@ RAR archives, the files of SSH servers, and consoles.
 - **Viewer** (F3): text and hex modes. It is memory-mapped, so large files open instantly, and
   it can open files that another program has open for writing. The mouse selects (a double
   click selects a word), as do Shift+arrows; Ctrl+A selects all and Ctrl+C copies, in hex mode
-  as hex digits. It opens where the last one was, with the same size, also after a restart.
-  F4 opens the file in an external editor, Notepad by default; Shift+F4 asks for a name and
-  opens a new (or existing) file of that name in it.
+  as hex digits. Markdown files (`.md`, up to 8 MB) open rendered: headings, emphasis, lists,
+  code, links, quotes and tables, wrapped to the window, in the same monospace font; M shows
+  the raw text and back. It opens where the last one was, with the same size, also after a
+  restart. F4 opens the file in an external editor, Notepad by default; Shift+F4 asks for a
+  name and opens a new (or existing) file of that name in it.
 - **Folder compare and synchronization.** Shift+F2 colors the entries of both panels by how
   they compare with the other side: only here (blue), newer (green), same time but another
   size (orange), older (dim); folders on both sides are compared with all their contents on
@@ -281,6 +283,7 @@ Every other key goes to the program in the console, Ctrl+W included.
 | Key | Action |
 |---|---|
 | Tab, H | Text / hex |
+| M | Markdown rendered / raw text (`.md` files) |
 | Shift+arrows, Shift+PgUp / PgDn / Home / End | Select |
 | Ctrl+A | Select all |
 | Ctrl+C, Ctrl+Insert | Copy the selected text |
