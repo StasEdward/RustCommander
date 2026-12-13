@@ -247,7 +247,7 @@ Pull requests get the same checks and build, with the exe attached to the run as
 | Ctrl+S | Quick filter |
 | Ctrl+Alt+letters | Quick search by name |
 | Ctrl+F3 ... Ctrl+F6 | Sort by name / extension / date / size (again: reverse) |
-| Ctrl+H | Show / hide hidden and system files |
+| Ctrl+H | Show / hide hidden files (system files: Show > System Files) |
 | Ctrl+R | Refresh (connects to the server of a restored tab) |
 | Ctrl+L | Calculate occupied space |
 | Alt+Shift+Enter | Calculate sizes of all folders (sorted by Size: folders by that size) |

@@ -139,8 +139,13 @@ pub struct Settings {
     pub cmd_history: Vec<String>,
     /// F5/F6 target history, most recent first, at most [`MAX_COPY_HISTORY`] entries.
     pub copy_history: Vec<String>,
-    /// Show entries with the hidden or system attribute.
+    /// Show entries with the hidden attribute.
     pub show_hidden: bool,
+    /// Show entries with the system attribute. An entry with both attributes needs both.
+    pub show_system: bool,
+    /// Folders customized with a `desktop.ini` (Documents, Downloads, Fonts...) get the
+    /// icon Explorer gives them instead of the plain folder: on local drives only.
+    pub special_folder_icons: bool,
     /// Buttons of the button bar, and whether it is shown.
     pub buttons: Vec<BarButton>,
     pub show_button_bar: bool,
@@ -168,6 +173,8 @@ impl Default for Settings {
             cmd_history: Vec::new(),
             copy_history: Vec::new(),
             show_hidden: true,
+            show_system: true,
+            special_folder_icons: true,
             buttons: Vec::new(),
             show_button_bar: true,
             servers: Vec::new(),
@@ -184,6 +191,8 @@ const SEC_PANELS: &str = "Panels";
 const KEY_LEFT: &str = "LeftPath";
 const KEY_RIGHT: &str = "RightPath";
 const KEY_SHOW_HIDDEN: &str = "ShowHidden";
+const KEY_SHOW_SYSTEM: &str = "ShowSystem";
+const KEY_SPECIAL_ICONS: &str = "SpecialFolderIcons";
 const SEC_TOOLS: &str = "Tools";
 const KEY_EDITOR: &str = "Editor";
 const SEC_CMD_HISTORY: &str = "CommandHistory";
@@ -374,9 +383,26 @@ fn write_panel_session(ini: &mut Ini, sec: &str, s: &PanelSession) {
 }
 
 impl Settings {
+    /// Attribute bits whose entries the panels leave out (see `PanelModel::set_hide_attrs`).
+    pub fn hide_attrs(&self) -> u32 {
+        use crate::entry::{ATTR_HIDDEN, ATTR_SYSTEM};
+        let mut attrs = 0;
+        if !self.show_hidden {
+            attrs |= ATTR_HIDDEN;
+        }
+        if !self.show_system {
+            attrs |= ATTR_SYSTEM;
+        }
+        attrs
+    }
+
     /// Unknown or invalid values fall back to defaults.
     pub fn from_ini(ini: &Ini) -> Self {
         let d = Settings::default();
+        let show_hidden = ini
+            .get(SEC_PANELS, KEY_SHOW_HIDDEN)
+            .and_then(parse_bool)
+            .unwrap_or(d.show_hidden);
         Self {
             theme_mode: ini
                 .get(SEC_THEME, KEY_MODE)
@@ -404,10 +430,17 @@ impl Settings {
                 .to_string(),
             cmd_history: read_cmd_history(ini),
             copy_history: read_copy_history(ini),
-            show_hidden: ini
-                .get(SEC_PANELS, KEY_SHOW_HIDDEN)
+            show_hidden,
+            // Files written before this key existed had ShowHidden alone, meaning hidden and
+            // system together.
+            show_system: ini
+                .get(SEC_PANELS, KEY_SHOW_SYSTEM)
                 .and_then(parse_bool)
-                .unwrap_or(d.show_hidden),
+                .unwrap_or(show_hidden),
+            special_folder_icons: ini
+                .get(SEC_PANELS, KEY_SPECIAL_ICONS)
+                .and_then(parse_bool)
+                .unwrap_or(d.special_folder_icons),
             buttons: buttonbar::read(ini),
             show_button_bar: buttonbar::read_shown(ini)
                 .and_then(parse_bool)
@@ -436,6 +469,16 @@ impl Settings {
             SEC_PANELS,
             KEY_SHOW_HIDDEN,
             if self.show_hidden { "1" } else { "0" },
+        );
+        ini.set(
+            SEC_PANELS,
+            KEY_SHOW_SYSTEM,
+            if self.show_system { "1" } else { "0" },
+        );
+        ini.set(
+            SEC_PANELS,
+            KEY_SPECIAL_ICONS,
+            if self.special_folder_icons { "1" } else { "0" },
         );
         ini.set(SEC_TOOLS, KEY_EDITOR, &self.editor);
         write_cmd_history(ini, &self.cmd_history);
@@ -651,6 +694,48 @@ mod tests {
         let mut ini = Ini::default();
         s.write_to(&mut ini);
         assert!(!Settings::from_ini(&ini).show_hidden);
+    }
+
+    #[test]
+    fn hidden_system_and_icons_roundtrip_apart() {
+        use crate::entry::{ATTR_HIDDEN, ATTR_SYSTEM};
+        let d = Settings::default();
+        assert!(d.show_system && d.special_folder_icons);
+        assert_eq!(d.hide_attrs(), 0);
+        for (hidden, system, icons) in [(true, false, false), (false, true, true)] {
+            let s = Settings {
+                show_hidden: hidden,
+                show_system: system,
+                special_folder_icons: icons,
+                ..Settings::default()
+            };
+            let mut ini = Ini::default();
+            s.write_to(&mut ini);
+            let r = Settings::from_ini(&ini);
+            assert_eq!(
+                (r.show_hidden, r.show_system, r.special_folder_icons),
+                (hidden, system, icons)
+            );
+        }
+        let s = Settings {
+            show_system: false,
+            ..Settings::default()
+        };
+        assert_eq!(s.hide_attrs(), ATTR_SYSTEM);
+        let s = Settings {
+            show_hidden: false,
+            ..Settings::default()
+        };
+        assert_eq!(s.hide_attrs(), ATTR_HIDDEN);
+    }
+
+    #[test]
+    fn an_old_show_hidden_also_rules_system_files() {
+        let ini = Ini::parse("[Panels]\nShowHidden=0\n");
+        let s = Settings::from_ini(&ini);
+        assert!(!s.show_hidden && !s.show_system);
+        let ini = Ini::parse("[Panels]\nShowHidden=1\n");
+        assert!(Settings::from_ini(&ini).show_system);
     }
 
     #[test]

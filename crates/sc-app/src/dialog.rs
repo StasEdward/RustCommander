@@ -325,6 +325,20 @@ const ID_L_THEME: i32 = 210;
 const ID_L_UNDOC: i32 = 211;
 const ID_L_EDITOR: i32 = 212;
 const ID_L_NOTE: i32 = 213;
+const ID_HIDDEN: i32 = 203;
+const ID_SYSTEM: i32 = 204;
+const ID_SPECIAL: i32 = 205;
+const ID_L_PANELS: i32 = 214;
+const ID_L_HIDDEN: i32 = 215;
+const ID_L_SYSTEM: i32 = 216;
+const ID_L_SPECIAL: i32 = 217;
+/// Check boxes of the settings dialog, each with its clickable label.
+const CHECKS: [(i32, i32); 4] = [
+    (ID_UNDOC, ID_L_UNDOC),
+    (ID_HIDDEN, ID_L_HIDDEN),
+    (ID_SYSTEM, ID_L_SYSTEM),
+    (ID_SPECIAL, ID_L_SPECIAL),
+];
 
 /// Values edited in the settings dialog.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -332,6 +346,9 @@ pub struct SettingsValues {
     pub theme_mode: sc_core::settings::ThemeMode,
     pub undocumented_dark_mode: bool,
     pub editor: String,
+    pub show_hidden: bool,
+    pub show_system: bool,
+    pub special_folder_icons: bool,
 }
 
 struct SettingsState<'a> {
@@ -460,16 +477,38 @@ fn settings_template() -> Vec<u32> {
             ID_EDITOR,
             EDIT,
         ),
-        (0, [7, 62, 266, 18], ID_L_NOTE, STATIC),
+        (0, [7, 63, 60, 10], ID_L_PANELS, STATIC),
+        (
+            (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0,
+            [70, 62, 10, 10],
+            ID_HIDDEN,
+            BUTTON,
+        ),
+        (SS_NOTIFY, [82, 63, 190, 10], ID_L_HIDDEN, STATIC),
+        (
+            (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0,
+            [70, 76, 10, 10],
+            ID_SYSTEM,
+            BUTTON,
+        ),
+        (SS_NOTIFY, [82, 77, 190, 10], ID_L_SYSTEM, STATIC),
+        (
+            (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0,
+            [70, 90, 10, 10],
+            ID_SPECIAL,
+            BUTTON,
+        ),
+        (SS_NOTIFY, [82, 91, 190, 10], ID_L_SPECIAL, STATIC),
+        (0, [7, 108, 266, 18], ID_L_NOTE, STATIC),
         (
             (BS_DEFPUSHBUTTON as u32) | WS_TABSTOP.0,
-            [169, 86, 50, 14],
+            [169, 132, 50, 14],
             IDOK.0,
             BUTTON,
         ),
-        (WS_TABSTOP.0, [223, 86, 50, 14], IDCANCEL.0, BUTTON),
+        (WS_TABSTOP.0, [223, 132, 50, 14], IDCANCEL.0, BUTTON),
     ];
-    template("Settings", (280, 107), items)
+    template("Settings", (280, 153), items)
 }
 
 pub(crate) fn set_item_text(dlg: HWND, id: i32, text: &str) {
@@ -514,6 +553,14 @@ unsafe fn settings_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: L
                 "Dark menus and scroll bars (undocumented API)",
             );
             set_item_text(dlg, ID_L_EDITOR, "F4 editor:");
+            set_item_text(dlg, ID_L_PANELS, "Panels:");
+            set_item_text(dlg, ID_L_HIDDEN, "Show hidden files");
+            set_item_text(dlg, ID_L_SYSTEM, "Show system files");
+            set_item_text(
+                dlg,
+                ID_L_SPECIAL,
+                "Show icons for special folders: normal file system",
+            );
             set_item_text(
                 dlg,
                 ID_L_NOTE,
@@ -534,21 +581,24 @@ unsafe fn settings_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: L
                     SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(i)), None);
                 }
             }
-            let _ = CheckDlgButton(
-                dlg,
-                ID_UNDOC,
-                if st.values.undocumented_dark_mode {
-                    BST_CHECKED
-                } else {
-                    BST_UNCHECKED
-                },
-            );
+            let v = &st.values;
+            for (id, on) in [
+                (ID_UNDOC, v.undocumented_dark_mode),
+                (ID_HIDDEN, v.show_hidden),
+                (ID_SYSTEM, v.show_system),
+                (ID_SPECIAL, v.special_folder_icons),
+            ] {
+                let _ = CheckDlgButton(dlg, id, if on { BST_CHECKED } else { BST_UNCHECKED });
+            }
             set_item_text(dlg, ID_EDITOR, &st.values.editor);
             let use_dark = st.colors.dark && st.dark.undoc_active();
             for (id, theme) in [
                 (IDOK.0, w!("DarkMode_Explorer")),
                 (IDCANCEL.0, w!("DarkMode_Explorer")),
                 (ID_UNDOC, w!("DarkMode_Explorer")),
+                (ID_HIDDEN, w!("DarkMode_Explorer")),
+                (ID_SYSTEM, w!("DarkMode_Explorer")),
+                (ID_SPECIAL, w!("DarkMode_Explorer")),
                 (ID_THEME, w!("DarkMode_CFD")),
                 (ID_EDITOR, w!("DarkMode_CFD")),
             ] {
@@ -581,10 +631,11 @@ unsafe fn settings_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: L
             }
             WM_COMMAND => {
                 let id = (wparam.0 & 0xFFFF) as i32;
-                if id == ID_L_UNDOC {
-                    let on = IsDlgButtonChecked(dlg, ID_UNDOC) == BST_CHECKED.0;
+                let checked = |id| IsDlgButtonChecked(dlg, id) == BST_CHECKED.0;
+                if let Some(&(check, _)) = CHECKS.iter().find(|c| c.1 == id) {
+                    let on = checked(check);
                     let _ =
-                        CheckDlgButton(dlg, ID_UNDOC, if on { BST_UNCHECKED } else { BST_CHECKED });
+                        CheckDlgButton(dlg, check, if on { BST_UNCHECKED } else { BST_CHECKED });
                     1
                 } else if id == IDOK.0 {
                     let sel = SendMessageW(item_hwnd(dlg, ID_THEME), CB_GETCURSEL, None, None).0;
@@ -598,12 +649,15 @@ unsafe fn settings_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: L
                     let editor = String::from_utf16_lossy(&buf[..n]).trim().to_string();
                     st.result = Some(SettingsValues {
                         theme_mode,
-                        undocumented_dark_mode: IsDlgButtonChecked(dlg, ID_UNDOC) == BST_CHECKED.0,
+                        undocumented_dark_mode: checked(ID_UNDOC),
                         editor: if editor.is_empty() {
                             sc_core::settings::DEFAULT_EDITOR.to_string()
                         } else {
                             editor
                         },
+                        show_hidden: checked(ID_HIDDEN),
+                        show_system: checked(ID_SYSTEM),
+                        special_folder_icons: checked(ID_SPECIAL),
                     });
                     let _ = EndDialog(dlg, 1);
                     1

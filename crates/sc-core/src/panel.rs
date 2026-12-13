@@ -36,16 +36,16 @@ pub struct PanelModel {
     /// Quick filter: only matching entries are in `view` (directories too).
     filter: Option<Mask>,
     filter_text: String,
-    /// Hidden entries (hidden attribute) are left out of `view`.
-    hide_hidden: bool,
+    /// Entries with any of these attribute bits (hidden, system) are left out of `view`.
+    hide_attrs: u32,
     /// Computed folder sizes (Space, Alt+Shift+Enter) by name: the Size column and, after
     /// `resort_now`, the sort by size. Kept across a refresh of the same folder.
     dir_sizes: HashMap<Box<[u16]>, u64>,
 }
 
-/// Whether an entry is shown: quick filter and the hidden-files setting.
-fn passes(filter: &Option<Mask>, hide_hidden: bool, e: &Entry) -> bool {
-    !(hide_hidden && e.is_hidden()) && filter.as_ref().is_none_or(|m| m.matches(&e.name))
+/// Whether an entry is shown: quick filter and the hidden/system files settings.
+fn passes(filter: &Option<Mask>, hide_attrs: u32, e: &Entry) -> bool {
+    e.attrs & hide_attrs == 0 && filter.as_ref().is_none_or(|m| m.matches(&e.name))
 }
 
 impl PanelModel {
@@ -92,7 +92,7 @@ impl PanelModel {
     pub fn append(&mut self, entries: Vec<Entry>) {
         let start = self.entries.len() as u32;
         self.marked.resize(self.marked.len() + entries.len(), false);
-        let (filter, hide) = (&self.filter, self.hide_hidden);
+        let (filter, hide) = (&self.filter, self.hide_attrs);
         self.view.extend(
             entries
                 .iter()
@@ -113,20 +113,23 @@ impl PanelModel {
         self.rebuild_view();
     }
 
-    /// Shows or hides entries with the hidden attribute (same mark rule as the filter).
-    pub fn set_hide_hidden(&mut self, hide: bool) {
-        if hide != self.hide_hidden {
-            self.hide_hidden = hide;
+    /// Leaves out entries having any of the attribute bits in `attrs`: normally
+    /// [`ATTR_HIDDEN`](crate::entry::ATTR_HIDDEN) and/or
+    /// [`ATTR_SYSTEM`](crate::entry::ATTR_SYSTEM), 0 shows everything. Same mark rule as
+    /// the filter.
+    pub fn set_hide_attrs(&mut self, attrs: u32) {
+        if attrs != self.hide_attrs {
+            self.hide_attrs = attrs;
             self.rebuild_view();
         }
     }
 
-    pub fn hide_hidden(&self) -> bool {
-        self.hide_hidden
+    pub fn hide_attrs(&self) -> u32 {
+        self.hide_attrs
     }
 
     fn rebuild_view(&mut self) {
-        let (filter, hide) = (&self.filter, self.hide_hidden);
+        let (filter, hide) = (&self.filter, self.hide_attrs);
         self.view = (0..self.entries.len() as u32)
             .filter(|&i| passes(filter, hide, &self.entries[i as usize]))
             .collect();
@@ -395,7 +398,7 @@ mod tests {
 
     #[test]
     fn hide_hidden_and_marks_where() {
-        use crate::entry::ATTR_HIDDEN;
+        use crate::entry::{ATTR_HIDDEN, ATTR_SYSTEM};
         let mut m = PanelModel::default();
         let hidden = Entry::new(&w("h.txt"), 1, 0, ATTR_HIDDEN);
         m.reset(
@@ -410,7 +413,7 @@ mod tests {
         assert_eq!(m.row_count(), 4);
         m.set_marks_where(true, |e| !e.is_dir());
         assert_eq!(m.stats().marked_files, 3);
-        m.set_hide_hidden(true);
+        m.set_hide_attrs(ATTR_HIDDEN | ATTR_SYSTEM);
         assert_eq!(m.row_count(), 3);
         assert_eq!(m.stats().marked_files, 2, "hidden entry loses its mark");
         m.set_marks_where(false, |e| e.ext() == w("txt").as_slice());
@@ -418,8 +421,33 @@ mod tests {
         // New entries arriving while hidden files are off stay out too.
         m.append(vec![Entry::new(&w("h2"), 1, 0, ATTR_HIDDEN)]);
         assert_eq!(m.row_count(), 3);
-        m.set_hide_hidden(false);
+        m.set_hide_attrs(0);
         assert_eq!(m.row_count(), 5);
+    }
+
+    #[test]
+    fn hidden_and_system_are_hidden_apart() {
+        use crate::entry::{ATTR_HIDDEN, ATTR_SYSTEM};
+        let mut m = PanelModel::default();
+        m.reset(
+            WPath::parse(r"C:\").unwrap(),
+            vec![
+                e("plain", 1, false),
+                Entry::new(&w("h"), 1, 0, ATTR_HIDDEN),
+                Entry::new(&w("s"), 1, 0, ATTR_SYSTEM),
+                Entry::new(&w("hs"), 1, 0, ATTR_HIDDEN | ATTR_SYSTEM),
+            ],
+        );
+        let names = |m: &PanelModel| -> Vec<String> {
+            (0..m.row_count()).map(|r| row_name(m, r)).collect()
+        };
+        assert_eq!(names(&m), ["h", "hs", "plain", "s"]);
+        m.set_hide_attrs(ATTR_HIDDEN);
+        assert_eq!(names(&m), ["plain", "s"]);
+        m.set_hide_attrs(ATTR_SYSTEM);
+        assert_eq!(names(&m), ["h", "plain"]);
+        m.set_hide_attrs(ATTR_HIDDEN | ATTR_SYSTEM);
+        assert_eq!(names(&m), ["plain"]);
     }
 
     #[test]
