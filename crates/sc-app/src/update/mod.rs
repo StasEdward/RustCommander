@@ -4,9 +4,33 @@
 // Wired into the window by the next commits of this feature; until then unused.
 #![allow(dead_code)]
 
+pub mod banner;
 pub mod http;
+pub mod worker;
 
-use sc_core::update::Version;
+use sc_core::update::{Release, Version};
+use std::path::PathBuf;
+
+/// Where an update stands; the banner shows it.
+#[derive(Debug, Clone, Default)]
+pub enum State {
+    /// Nothing to show.
+    #[default]
+    Idle,
+    /// A newer release is out.
+    Available(Release),
+    /// Its zip is being downloaded and checked.
+    Downloading {
+        release: Release,
+        done: u64,
+        total: Option<u64>,
+        cancel: http::Cancel,
+    },
+    /// The new exe waits next to the running one; it is swapped in when the app exits.
+    Ready { release: Release, new_exe: PathBuf },
+    /// Updating to `release` failed.
+    Failed { release: Release, error: String },
+}
 
 /// Whether this exe was built by the release workflow (which sets `RC_RELEASE_BUILD=1`).
 /// Other builds report the version in `Cargo.toml` and do not look for updates by
