@@ -153,6 +153,16 @@ pub fn notes_markdown(newer: &[&Release], current: Version) -> String {
     md
 }
 
+/// The page to open for a release: its own page when GitHub gave a usable one, else the
+/// repository's release list.
+pub fn release_page(html_url: &str) -> String {
+    if allowed_url(html_url) {
+        html_url.to_string()
+    } else {
+        format!("https://github.com/{REPO}/releases")
+    }
+}
+
 /// Whether the app may connect to `url`: HTTPS to GitHub (the API, release pages and the
 /// download hosts it redirects to), on the default port, with no user name.
 pub fn allowed_url(url: &str) -> bool {
@@ -279,6 +289,15 @@ mod tests {
         ] {
             assert!(!allowed_url(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_release_page_falls_back_to_the_list() {
+        let page = "https://github.com/StasEdward/RustCommander/releases/tag/v0.1.20";
+        assert_eq!(release_page(page), page);
+        let list = "https://github.com/StasEdward/RustCommander/releases";
+        assert_eq!(release_page(""), list);
+        assert_eq!(release_page("https://example.com/x"), list);
     }
 
     #[test]

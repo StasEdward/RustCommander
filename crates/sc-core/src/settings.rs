@@ -207,6 +207,7 @@ const SEC_UPDATE: &str = "Update";
 const KEY_CHECK_AT_STARTUP: &str = "CheckAtStartup";
 const KEY_LAST_CHECK: &str = "LastCheck";
 const KEY_DISMISSED: &str = "Dismissed";
+const KEY_FOUND: &str = "Found";
 const SEC_LEFT_TABS: &str = "LeftTabs";
 const SEC_RIGHT_TABS: &str = "RightTabs";
 /// Upper bound when reading, so a corrupt Count cannot make us allocate wildly.
@@ -276,6 +277,9 @@ fn read_update(ini: &Ini) -> UpdateSettings {
         dismissed: ini
             .get(SEC_UPDATE, KEY_DISMISSED)
             .and_then(|v| Version::parse(v.trim())),
+        found: ini
+            .get(SEC_UPDATE, KEY_FOUND)
+            .and_then(|v| Version::parse(v.trim())),
     }
 }
 
@@ -286,6 +290,8 @@ fn write_update(ini: &mut Ini, u: &UpdateSettings) {
     ini.set(SEC_UPDATE, KEY_LAST_CHECK, &last);
     let dismissed = u.dismissed.map(|v| v.tag()).unwrap_or_default();
     ini.set(SEC_UPDATE, KEY_DISMISSED, &dismissed);
+    let found = u.found.map(|v| v.tag()).unwrap_or_default();
+    ini.set(SEC_UPDATE, KEY_FOUND, &found);
 }
 
 fn read_window(ini: &Ini, section: &str) -> Option<WindowPlacement> {
@@ -729,6 +735,7 @@ mod tests {
                 check_at_startup: false,
                 last_check: Some(42),
                 dismissed: Version::parse("0.1.23"),
+                found: Version::parse("0.1.24"),
             },
             ..Settings::default()
         };
@@ -736,7 +743,8 @@ mod tests {
         s.write_to(&mut ini);
         assert_eq!(ini.get("Update", "Dismissed"), Some("v0.1.23"));
         assert_eq!(Settings::from_ini(&ini).update, s.update);
-        let ini = Ini::parse("[Update]\nCheckAtStartup=x\nLastCheck=-5\nDismissed=latest\n");
+        let ini =
+            Ini::parse("[Update]\nCheckAtStartup=x\nLastCheck=-5\nDismissed=latest\nFound=v1\n");
         assert_eq!(Settings::from_ini(&ini).update, UpdateSettings::default());
         // Clearing a dismissed release clears the key.
         let mut ini = Ini::default();

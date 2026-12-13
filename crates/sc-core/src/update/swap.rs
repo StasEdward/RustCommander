@@ -109,6 +109,36 @@ pub fn can_write_dir(dir: &Path) -> bool {
     }
 }
 
+/// A process id written in a file name (digits only).
+fn pid_of(digits: &str) -> Option<u32> {
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Removes the release zips (and their `.part`) that copies of the app no longer running
+/// left in `temp_dir`: `<pid>-RustCommander-<tag>-windows-x64.zip[.part]`. Errors ignored.
+pub fn cleanup_temp_zips(temp_dir: &Path, is_running: impl Fn(u32) -> bool) {
+    let Ok(entries) = std::fs::read_dir(temp_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some((pid, rest)) = name.split_once('-') else {
+            continue;
+        };
+        let rest = rest.strip_suffix(".part").unwrap_or(rest);
+        let ours = rest.starts_with("RustCommander-v") && rest.ends_with("-windows-x64.zip");
+        if ours
+            && let Some(pid) = pid_of(pid)
+            && !is_running(pid)
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Removes what earlier updates left next to `exe`: its `.old.exe`, and the downloads of
 /// copies of the app that no longer run (`<stem>.new-<pid>.exe` whose `pid` is not
 /// running). Errors are ignored: the next start tries again.
@@ -123,11 +153,11 @@ pub fn cleanup(exe: &Path, is_running: impl Fn(u32) -> bool) {
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_lowercase();
-        let pid = name
-            .strip_prefix(&prefix)
-            .and_then(|rest| rest.strip_suffix(".exe"))
-            .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
-            .and_then(|d| d.parse::<u32>().ok());
+        // `<stem>.new-<pid>.exe`, or its `.part` while it was being unpacked.
+        let pid = name.strip_prefix(&prefix).and_then(|rest| {
+            let rest = rest.strip_suffix(".part").unwrap_or(rest);
+            rest.strip_suffix(".exe").and_then(pid_of)
+        });
         if let Some(pid) = pid
             && !is_running(pid)
         {
@@ -225,6 +255,45 @@ mod tests {
         assert!(can_write_dir(&t.0));
         assert!(!can_write_dir(&t.file("no-such-folder")));
         assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 0, "probe removed");
+    }
+
+    #[test]
+    fn cleanup_also_takes_unfinished_unpacking() {
+        let t = TempDir::new("upd-cleanup-part");
+        for f in ["rc.exe", "rc.new-1.exe.part", "rc.new-2.exe.part"] {
+            std::fs::write(t.file(f), "x").unwrap();
+        }
+        cleanup(&t.file("rc.exe"), |pid| pid == 2);
+        assert!(!t.file("rc.new-1.exe.part").exists());
+        assert!(t.file("rc.new-2.exe.part").exists());
+    }
+
+    #[test]
+    fn temp_zips_of_copies_that_ended_are_removed() {
+        let t = TempDir::new("upd-temp-zips");
+        for f in [
+            "1-RustCommander-v0.1.23-windows-x64.zip",
+            "1-RustCommander-v0.1.23-windows-x64.zip.part",
+            "2-RustCommander-v0.1.23-windows-x64.zip.part",
+            "1-Other-v0.1.23-windows-x64.zip",
+            "RustCommander-v0.1.23-windows-x64.zip",
+        ] {
+            std::fs::write(t.file(f), "x").unwrap();
+        }
+        cleanup_temp_zips(&t.0, |pid| pid == 2);
+        let mut left: Vec<String> = std::fs::read_dir(&t.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "1-Other-v0.1.23-windows-x64.zip",
+                "2-RustCommander-v0.1.23-windows-x64.zip.part",
+                "RustCommander-v0.1.23-windows-x64.zip",
+            ]
+        );
     }
 
     #[test]

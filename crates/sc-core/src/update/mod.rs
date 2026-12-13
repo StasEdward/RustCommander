@@ -12,7 +12,9 @@ mod swap;
 pub use package::{MAX_EXE, MAX_ZIP, extract_exe, parse_sha256_file, sha256_file};
 pub use release::{
     MAX_ANSWER, REPO, Release, Version, allowed_url, newer_than, notes_markdown, parse_releases,
-    releases_url,
+    release_page, releases_url,
 };
-pub use schedule::{CHECK_INTERVAL_SECS, UpdateSettings, banner_for, check_due};
-pub use swap::{SwapError, Swapped, can_write_dir, cleanup, old_path, pending_path, swap_in};
+pub use schedule::{CHECK_INTERVAL_SECS, UpdateSettings, banner_for, check_at_start, check_due};
+pub use swap::{
+    SwapError, Swapped, can_write_dir, cleanup, cleanup_temp_zips, old_path, pending_path, swap_in,
+};
