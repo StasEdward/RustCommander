@@ -87,7 +87,7 @@ impl Viewer {
     pub(super) fn selected(&self) -> Option<(usize, usize)> {
         let (a, b) = self.sel.get()?.range();
         let a = match self.mode.get() {
-            Mode::Text => a.max(self.text_start),
+            Mode::Text => a.max(self.shown().start),
             Mode::Hex => a,
         };
         (a < b).then_some((a, b))
@@ -96,19 +96,20 @@ impl Viewer {
     /// The first byte that can be selected.
     fn floor(&self) -> usize {
         match self.mode.get() {
-            Mode::Text => self.rows().first(),
+            Mode::Text => self.shown().rows().first(),
             Mode::Hex => 0,
         }
     }
 
     /// The text row that starts at byte `start`.
     pub(super) fn row_cells(&self, start: usize) -> RowCells {
-        let bytes = self.data.bytes();
-        let end = self.rows().end(start);
+        let shown = self.shown();
+        let bytes = shown.bytes();
+        let end = shown.rows().end(start);
         let start = start.min(end);
         let mut raw = &bytes[start..end];
         // Without the line break.
-        match self.encoding {
+        match shown.encoding {
             Encoding::Utf16 => {
                 raw = &raw[..raw.len() / 2 * 2];
                 while let [head @ .., 0x0A | 0x0D, 0] = raw {
@@ -146,7 +147,7 @@ impl Viewer {
             cells.offs.extend(std::iter::repeat_n(start + at, shown));
             cells.units.len() < MAX_LINE_CHARS
         };
-        match self.encoding {
+        match shown.encoding {
             Encoding::Utf16 => {
                 let mut high = None;
                 for (i, c) in raw.as_chunks::<2>().0.iter().enumerate() {
@@ -215,11 +216,11 @@ impl Viewer {
 
     /// The byte range of the word (or run of spaces or signs) at byte `off`.
     pub(super) fn word_at(&self, off: usize) -> (usize, usize) {
-        let len = self.data.bytes().len();
+        let len = self.shown().bytes().len();
         if self.mode.get() == Mode::Hex {
             return (off.min(len), (off + 1).min(len));
         }
-        let cells = self.row_cells(self.rows().containing(off));
+        let cells = self.row_cells(self.shown().rows().containing(off));
         let n = cells.units.len();
         if n == 0 {
             return (off, off);
@@ -238,7 +239,8 @@ impl Viewer {
 
     /// Where byte `off` gets by `step`.
     pub(super) fn stepped(&self, off: usize, step: Step) -> usize {
-        let len = self.data.bytes().len();
+        let shown = self.shown();
+        let len = shown.bytes().len();
         let to = match (self.mode.get(), step) {
             (_, Step::Start) => 0,
             (_, Step::End) => len,
@@ -252,7 +254,7 @@ impl Viewer {
             (Mode::Hex, Step::RowStart) => off / HEX_BYTES * HEX_BYTES,
             (Mode::Hex, Step::RowEnd) => (off / HEX_BYTES + 1) * HEX_BYTES,
             (Mode::Text, step) => {
-                let rows = self.rows();
+                let rows = shown.rows();
                 let row = rows.containing(off);
                 let cells = self.row_cells(row);
                 match step {
@@ -290,7 +292,7 @@ impl Viewer {
     pub(super) fn select_all(&self) {
         self.sel.set(Some(Selection {
             anchor: self.floor(),
-            caret: self.data.bytes().len(),
+            caret: self.shown().bytes().len(),
         }));
     }
 
@@ -334,7 +336,8 @@ impl Viewer {
                 (limit >> 20).max(1)
             ));
         }
-        let bytes = self.data.bytes();
+        let shown = self.shown();
+        let bytes = shown.bytes();
         if self.mode.get() == Mode::Hex {
             let lines: Vec<String> = bytes[a..b]
                 .chunks(HEX_BYTES)
@@ -345,13 +348,13 @@ impl Viewer {
                 .collect();
             return Ok(lines.join("\r\n"));
         }
-        if self.encoding == Encoding::Utf16 {
+        if shown.encoding == Encoding::Utf16 {
             // A selection made in hex mode may start inside a unit.
-            a -= (a - self.text_start) % 2;
+            a -= (a - shown.start) % 2;
         }
         let mut text = String::new();
         let mut last = ' ';
-        for c in char::decode_utf16(decode(&bytes[a..b], self.encoding, 0)) {
+        for c in char::decode_utf16(decode(&bytes[a..b], shown.encoding, 0)) {
             let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
             match c {
                 // Windows' line breaks, as programs expect them on the clipboard.

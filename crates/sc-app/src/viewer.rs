@@ -30,7 +30,8 @@ use sc_core::format::group_thousands;
 use sc_core::path::WPath;
 use sc_core::settings::WindowPlacement;
 use select::{RowCells, Selection, Step, char_col, hex_col};
-use std::cell::{Cell, RefCell};
+use markdown::Rendered;
+use std::cell::{Cell, Ref, RefCell};
 use std::sync::Once;
 use windows::Win32::Foundation::{
     COLORREF, CloseHandle, GENERIC_READ, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
@@ -58,6 +59,8 @@ pub(crate) const SNAPSHOT_LIMIT: u64 = 64 << 20;
 /// Files above this open in hex mode (most such files are not text). H switches any file
 /// to text: text mode keeps no line index (see `Rows`), so that is cheap at any size.
 const TEXT_DEFAULT_LIMIT: u64 = 256 << 20;
+/// Largest Markdown file shown rendered: the whole of it is laid out at once.
+const MD_LIMIT: u64 = 8 << 20;
 /// Characters decoded per line at most (very long lines are cut on screen).
 pub(crate) const MAX_LINE_CHARS: usize = 4096;
 /// Bytes of one text row at most: a longer line goes on in the next row (see `Rows`).
@@ -182,11 +185,96 @@ struct Viewer {
     selecting: Cell<bool>,
     /// What copying did, for the status line, until the selection changes.
     note: RefCell<String>,
+    /// The file's Markdown, for a Markdown file.
+    md: Option<Markdown>,
+    /// Text mode shows the Markdown rendered (M switches).
+    md_on: Cell<bool>,
+}
+
+/// A Markdown file's text, and that laid out for the window.
+pub(super) struct Markdown {
+    src: String,
+    /// Where the text starts in the file (after a BOM).
+    start: usize,
+    file_len: usize,
+    /// Offsets in `src` are the file's from `start` on (UTF-8 as it was); else they map by
+    /// proportion.
+    exact: bool,
+    /// The width the window wants, in columns; the layout catches up when it is shown.
+    cols: Cell<usize>,
+    layout: RefCell<Rendered>,
+}
+
+impl Markdown {
+    fn new(bytes: &[u8], encoding: Encoding, start: usize, cols: usize) -> Markdown {
+        let start = start.min(bytes.len());
+        let (src, exact) = match std::str::from_utf8(&bytes[start..]) {
+            Ok(s) if encoding == Encoding::Utf8 => (s.to_string(), true),
+            _ => (
+                String::from_utf16_lossy(&decode(bytes, encoding, start)),
+                false,
+            ),
+        };
+        let layout = RefCell::new(markdown::render(&src, cols));
+        Markdown {
+            src,
+            start,
+            file_len: bytes.len(),
+            exact,
+            cols: Cell::new(cols),
+            layout,
+        }
+    }
+
+    /// The file offset of source offset `off`.
+    fn file_off(&self, off: usize) -> usize {
+        let span = self.file_len - self.start;
+        let off = off.min(self.src.len());
+        self.start
+            + if self.exact {
+                off
+            } else {
+                (off as u128 * span as u128 / self.src.len().max(1) as u128) as usize
+            }
+    }
+
+    /// The source offset of file offset `off`.
+    fn src_off(&self, off: usize) -> usize {
+        let off = off.clamp(self.start, self.file_len) - self.start;
+        if self.exact {
+            off
+        } else {
+            let span = (self.file_len - self.start).max(1);
+            (off as u128 * self.src.len() as u128 / span as u128) as usize
+        }
+    }
+}
+
+/// Whether the file at `path` is shown as Markdown: by its name, if it is all there, small
+/// enough to lay out, and text.
+fn markdown_for(path: &WPath, file_size: u64, part: Part, binary: bool) -> bool {
+    let name = path.to_string().to_lowercase();
+    (name.ends_with(".md") || name.ends_with(".markdown"))
+        && file_size <= MD_LIMIT
+        && part == Part::Whole
+        && !binary
 }
 
 impl Viewer {
-    fn rows(&self) -> Rows<'_> {
-        Rows::new(self.data.bytes(), self.encoding, self.text_start)
+    /// What text mode shows, and hex mode (which always shows the file).
+    pub(super) fn shown(&self) -> Shown<'_> {
+        if let Some(md) = self.md.as_ref().filter(|_| self.md_shown()) {
+            return Shown {
+                buf: Buf::Markdown(md.layout.borrow()),
+                encoding: Encoding::Utf8,
+                start: 0,
+            };
+        }
+        Shown {
+            buf: Buf::File(self.data.bytes()),
+            encoding: self.encoding,
+            start: self.text_start,
+        }
     }
 
     fn hex_rows(&self) -> usize {
@@ -198,7 +286,8 @@ impl Viewer {
         match self.mode.get() {
             Mode::Hex => self.hex_rows().saturating_sub(page),
             Mode::Text => {
-                let rows = self.rows();
+                let shown = self.shown();
+                let rows = shown.rows();
                 rows.back(rows.last(), page.saturating_sub(1))
             }
         }
@@ -210,7 +299,7 @@ impl Viewer {
         let top = top.min(self.max_top(page));
         match self.mode.get() {
             Mode::Hex => top,
-            Mode::Text => top.max(self.rows().first()),
+            Mode::Text => top.max(self.shown().rows().first()),
         }
     }
 
@@ -220,8 +309,8 @@ impl Viewer {
         match (self.mode.get(), down) {
             (Mode::Hex, true) => top.saturating_add(n),
             (Mode::Hex, false) => top.saturating_sub(n),
-            (Mode::Text, true) => self.rows().forward(top, n),
-            (Mode::Text, false) => self.rows().back(top, n),
+            (Mode::Text, true) => self.shown().rows().forward(top, n),
+            (Mode::Text, false) => self.shown().rows().back(top, n),
         }
     }
 
@@ -231,12 +320,13 @@ impl Viewer {
         match self.mode.get() {
             Mode::Hex => (self.top.get() + page).min(self.hex_rows()),
             Mode::Text => {
-                let rows = self.rows();
+                let shown = self.shown();
+                let rows = shown.rows();
                 let mut at = self.top.get();
                 for _ in 0..page {
                     match rows.next(at) {
                         Some(next) => at = next,
-                        None => return self.data.bytes().len(),
+                        None => return shown.bytes().len(),
                     }
                 }
                 at
@@ -253,7 +343,7 @@ impl Viewer {
             Mode::Text => (
                 top,
                 self.page_end(page).saturating_sub(top),
-                self.data.bytes().len(),
+                self.shown().bytes().len(),
             ),
         }
     }
@@ -262,20 +352,79 @@ impl Viewer {
     fn top_at(&self, pos: usize) -> usize {
         match self.mode.get() {
             Mode::Hex => pos,
-            Mode::Text => self.rows().containing(pos),
+            Mode::Text => self.shown().rows().containing(pos),
+        }
+    }
+
+    /// Text mode shows the Markdown rendered.
+    fn md_shown(&self) -> bool {
+        self.md.is_some() && self.md_on.get() && self.mode.get() == Mode::Text
+    }
+
+    /// Where in the file the top is.
+    fn place(&self) -> usize {
+        let top = self.top.get();
+        match (self.mode.get(), &self.md) {
+            (Mode::Hex, _) => top * HEX_BYTES,
+            (Mode::Text, Some(md)) if self.md_shown() => {
+                md.file_off(md.layout.borrow().source_of(top))
+            }
+            (Mode::Text, _) => top,
+        }
+    }
+
+    /// The top that shows file offset `off` in the view now chosen.
+    fn top_at_place(&self, off: usize) -> usize {
+        match (self.mode.get(), &self.md) {
+            (Mode::Hex, _) => off / HEX_BYTES,
+            (Mode::Text, Some(md)) if self.md_shown() => {
+                md.layout.borrow().at_source(md.src_off(off))
+            }
+            (Mode::Text, _) => self.shown().rows().containing(off),
         }
     }
 
     /// The top in mode `next`, at about the same place in the file as the current top.
     fn top_in(&self, next: Mode) -> usize {
-        let offset = match self.mode.get() {
-            Mode::Hex => self.top.get() * HEX_BYTES,
-            Mode::Text => self.top.get(),
+        let off = self.place();
+        let mode = self.mode.replace(next);
+        let top = self.top_at_place(off);
+        self.mode.set(mode);
+        top
+    }
+
+    /// M: the Markdown rendered or its text, at about the same place. Nothing for a file
+    /// without Markdown (false). The selection is taken away: its bytes are of the other.
+    fn toggle_markdown(&self) -> bool {
+        let Some(md) = &self.md else {
+            return false;
         };
-        match next {
-            Mode::Hex => offset / HEX_BYTES,
-            Mode::Text => self.rows().containing(offset),
+        let off = self.place();
+        self.md_on.set(!self.md_on.get());
+        self.mode.set(Mode::Text);
+        if self.md_on.get() && md.layout.borrow().width != md.cols.get() {
+            *md.layout.borrow_mut() = markdown::render(&md.src, md.cols.get());
         }
+        self.top.set(self.top_at_place(off));
+        self.left.set(0);
+        self.sel.set(None);
+        true
+    }
+
+    /// The window is now `cols` columns wide: the Markdown shown is laid out again (the place
+    /// kept, the selection taken away); one not shown is when it is shown next.
+    fn relayout(&self, cols: usize) {
+        let Some(md) = &self.md else {
+            return;
+        };
+        md.cols.set(cols);
+        if !self.md_shown() || md.layout.borrow().width == cols {
+            return;
+        }
+        let off = self.place();
+        *md.layout.borrow_mut() = markdown::render(&md.src, cols);
+        self.top.set(self.top_at_place(off));
+        self.sel.set(None);
     }
 
     fn hex_row(&self, row: usize) -> Vec<u16> {
@@ -301,6 +450,34 @@ impl Viewer {
             });
         }
         s.encode_utf16().collect()
+    }
+}
+
+/// The bytes the view shows and how to read them: the file's, or a Markdown file laid out.
+/// It borrows the layout, which a resize replaces: keep it only while handling one message,
+/// never across a call that can re-enter the window procedure.
+pub(super) struct Shown<'a> {
+    buf: Buf<'a>,
+    pub encoding: Encoding,
+    /// Where the text starts (after a BOM).
+    pub start: usize,
+}
+
+enum Buf<'a> {
+    File(&'a [u8]),
+    Markdown(Ref<'a, Rendered>),
+}
+
+impl Shown<'_> {
+    pub fn bytes(&self) -> &[u8] {
+        match &self.buf {
+            Buf::File(b) => b,
+            Buf::Markdown(r) => &r.text,
+        }
+    }
+
+    pub fn rows(&self) -> Rows<'_> {
+        Rows::new(self.bytes(), self.encoding, self.start)
     }
 }
 
@@ -772,6 +949,13 @@ pub fn open(owner: HWND, path: &WPath, theme: &Theme, dark: &DarkMode) -> Result
     } else {
         Mode::Text
     };
+    // Laid out for the window's width when it gets one (WM_SIZE).
+    let md = (mode == Mode::Text && markdown_for(path, file_size, part, binary))
+        .then(|| Markdown::new(data.bytes(), encoding, text_start, 80));
+    let top = match mode {
+        Mode::Text if md.is_none() => text_start,
+        _ => 0,
+    };
     let p = &theme.palette;
     let viewer = Box::new(Viewer {
         data,
@@ -780,7 +964,7 @@ pub fn open(owner: HWND, path: &WPath, theme: &Theme, dark: &DarkMode) -> Result
         encoding,
         text_start,
         mode: Cell::new(mode),
-        top: Cell::new(if mode == Mode::Text { text_start } else { 0 }),
+        top: Cell::new(top),
         left: Cell::new(0),
         font: Cell::new(HFONT::default()),
         char_w: Cell::new(8),
@@ -796,6 +980,8 @@ pub fn open(owner: HWND, path: &WPath, theme: &Theme, dark: &DarkMode) -> Result
         sel: Cell::new(None),
         selecting: Cell::new(false),
         note: RefCell::new(String::new()),
+        md_on: Cell::new(md.is_some()),
+        md,
     });
     // SAFETY: valid HWND.
     let dpi = unsafe { GetDpiForWindow(owner) };
@@ -909,6 +1095,16 @@ fn make_font(v: &Viewer, hwnd: HWND) {
     }
 }
 
+/// Columns of text that fit in the window.
+fn text_cols(v: &Viewer, hwnd: HWND) -> usize {
+    let mut rc = RECT::default();
+    // SAFETY: valid HWND.
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut rc);
+    }
+    ((rc.right - ORIGIN.x) / v.char_w.get()).max(1) as usize
+}
+
 /// Visible text rows (without the status line).
 fn page_rows(v: &Viewer, hwnd: HWND) -> usize {
     let mut rc = RECT::default();
@@ -985,7 +1181,8 @@ fn paint(v: &Viewer, hwnd: HWND) {
         let cw = v.char_w.get();
         let rows = page_rows(v, hwnd);
         let cols = (w / cw).max(1) as usize + 1;
-        let text_rows = v.rows();
+        let shown = v.shown();
+        let text_rows = shown.rows();
         let mut at = Some(v.top.get());
         for r in 0..rows {
             let y = ORIGIN.y + r as i32 * ch;
@@ -1047,7 +1244,7 @@ fn paint(v: &Viewer, hwnd: HWND) {
         SetTextColor(mem, c.dim);
         let pct = percent(v.page_end(rows), v.scroll_extent(rows).2);
         let mode = match v.mode.get() {
-            Mode::Text => format!("Text {}", v.encoding.name()),
+            Mode::Text => format!("Text {}", shown.encoding.name()),
             Mode::Hex => "Hex".to_string(),
         };
         let mut notes = String::new();
@@ -1161,7 +1358,8 @@ fn set_selection(v: &Viewer, hwnd: HWND, sel: Option<Selection>) {
 /// The byte at `pt` (client coordinates): the one under it, or for `nearest` the place
 /// between two bytes that is nearest. Outside the text, the nearest row's.
 fn offset_at(v: &Viewer, hwnd: HWND, pt: POINT, nearest: bool) -> usize {
-    let len = v.data.bytes().len();
+    let shown = v.shown();
+    let len = shown.bytes().len();
     let (cw, ch) = (v.char_w.get(), v.char_h.get());
     let page = page_rows(v, hwnd);
     let r = ((pt.y - ORIGIN.y).div_euclid(ch)).clamp(0, page as i32 - 1) as usize;
@@ -1186,7 +1384,7 @@ fn offset_at(v: &Viewer, hwnd: HWND, pt: POINT, nearest: bool) -> usize {
             (row * HEX_BYTES + i).min(len)
         }
         Mode::Text => {
-            let rows = v.rows();
+            let rows = shown.rows();
             let mut row = v.top.get();
             for _ in 0..r {
                 match rows.next(row) {
@@ -1324,7 +1522,8 @@ fn step_select(v: &Viewer, hwnd: HWND, step: Step) {
             }
         }
         Mode::Text => {
-            let rows = v.rows();
+            let shown = v.shown();
+            let rows = shown.rows();
             let row = rows.containing(caret);
             if row < top {
                 scroll_to(v, hwnd, row);
@@ -1463,6 +1662,12 @@ fn on_plain_key(v: &Viewer, hwnd: HWND, vk: VIRTUAL_KEY, page: usize, top: usize
         }
         VK_TAB => toggle_mode(v, hwnd),
         _ if vk.0 == u16::from(b'H') => toggle_mode(v, hwnd),
+        _ if vk.0 == u16::from(b'M') => {
+            if v.toggle_markdown() {
+                v.note.borrow_mut().clear();
+                scroll_to(v, hwnd, v.top.get());
+            }
+        }
         VK_DOWN => scroll_to(v, hwnd, v.moved(true, 1)),
         VK_UP => scroll_to(v, hwnd, v.moved(false, 1)),
         VK_NEXT | VK_SPACE => scroll_to(v, hwnd, v.moved(true, page)),
@@ -1493,7 +1698,13 @@ fn toggle_mode(v: &Viewer, hwnd: HWND) {
     };
     // Keep roughly the same place in the file.
     let top = v.top_in(next);
+    if v.md.is_some() && v.md_on.get() {
+        // Selected bytes of the rendered text are not the file's.
+        v.sel.set(None);
+        v.note.borrow_mut().clear();
+    }
     v.mode.set(next);
+    v.relayout(text_cols(v, hwnd));
     v.left.set(0);
     scroll_to(v, hwnd, top);
 }
@@ -1578,6 +1789,7 @@ unsafe fn wnd_proc_unguarded(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             }
             WM_SIZE => {
                 remember_placement(hwnd);
+                v.relayout(text_cols(v, hwnd));
                 update_scrollbar(v, hwnd);
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
@@ -1793,12 +2005,14 @@ mod tests {
             sel: Cell::new(None),
             selecting: Cell::new(false),
             note: RefCell::new(String::new()),
+            md: None,
+            md_on: Cell::new(false),
         }
     }
 
     /// The text of every row, as drawn.
     fn texts(v: &Viewer) -> Vec<String> {
-        starts(&v.rows())
+        starts(&v.shown().rows())
             .into_iter()
             .map(|s| String::from_utf16_lossy(&v.row_cells(s).units))
             .collect()
@@ -1997,5 +2211,123 @@ mod tests {
         let row = String::from_utf16_lossy(&v.hex_row(0));
         assert!(row.starts_with("0000000000  41 42 43"), "{row}");
         assert!(row.ends_with("ABC"), "{row}");
+    }
+
+    /// A viewer of the Markdown file `bytes`, rendered for `cols` columns.
+    fn md_viewer_bytes(bytes: &[u8], cols: usize) -> Viewer {
+        let v = viewer(bytes);
+        let md = Markdown::new(v.data.bytes(), v.encoding, v.text_start, cols);
+        Viewer {
+            md: Some(md),
+            md_on: Cell::new(true),
+            top: Cell::new(0),
+            ..v
+        }
+    }
+
+    fn md_viewer(src: &str, cols: usize) -> Viewer {
+        md_viewer_bytes(src.as_bytes(), cols)
+    }
+
+    /// The text shown.
+    fn shown_text(v: &Viewer) -> String {
+        String::from_utf8(v.shown().bytes().to_vec()).unwrap()
+    }
+
+    #[test]
+    fn markdown_view_shows_the_rendered_text() {
+        let v = md_viewer("# T\n\nx **y**\n", 40);
+        assert_eq!(texts(&v), ["T", "═", "", "x y"]);
+    }
+
+    #[test]
+    fn m_switches_to_raw_and_back_keeping_place() {
+        let src: String = (0..10).map(|i| format!("p{i}\n\n")).collect();
+        let v = md_viewer(&src, 40);
+        v.top.set(shown_text(&v).find("p5").unwrap());
+        v.sel.set(Some(Selection {
+            anchor: 0,
+            caret: 3,
+        }));
+        assert!(v.toggle_markdown());
+        assert!(!v.md_shown());
+        assert_eq!(v.top.get(), src.find("p5").unwrap());
+        assert_eq!(v.sel.get(), None);
+        assert!(v.toggle_markdown());
+        assert!(v.md_shown());
+        assert_eq!(v.top.get(), shown_text(&v).find("p5").unwrap());
+    }
+
+    #[test]
+    fn hex_and_back_returns_to_markdown() {
+        let v = md_viewer("# T\n", 40);
+        v.mode.set(Mode::Hex);
+        assert!(!v.md_shown());
+        assert_eq!(v.shown().bytes(), b"# T\n");
+        v.mode.set(Mode::Text);
+        assert!(v.md_shown());
+        // H keeps the place through the source.
+        let src: String = (0..40).map(|i| format!("para {i}\n\n")).collect();
+        let v = md_viewer(&src, 40);
+        v.top.set(shown_text(&v).find("para 30").unwrap());
+        assert_eq!(v.top_in(Mode::Hex), src.find("para 30").unwrap() / HEX_BYTES);
+    }
+
+    #[test]
+    fn copying_in_markdown_copies_what_is_shown() {
+        let v = md_viewer("# T\n\nx **y**\n", 40);
+        v.select_all();
+        assert_eq!(v.copy_text().unwrap(), "T\r\n═\r\n\r\nx y\r\n");
+    }
+
+    #[test]
+    fn relayout_rewraps_and_keeps_place() {
+        let src = format!("{}\n\nlast\n", "word ".repeat(40));
+        let v = md_viewer(&src, 80);
+        let rows_wide = texts(&v).len();
+        v.top.set(shown_text(&v).find("last").unwrap());
+        v.sel.set(Some(Selection {
+            anchor: 0,
+            caret: 4,
+        }));
+        v.relayout(20);
+        assert!(texts(&v).len() > rows_wide);
+        assert_eq!(v.top.get(), shown_text(&v).find("last").unwrap());
+        assert_eq!(v.sel.get(), None);
+        // The same width again changes nothing.
+        v.sel.set(Some(Selection {
+            anchor: 0,
+            caret: 4,
+        }));
+        v.relayout(20);
+        assert!(v.sel.get().is_some());
+    }
+
+    #[test]
+    fn markdown_in_utf16() {
+        let mut b = vec![0xFF, 0xFE];
+        b.extend("# T\n\npara\n".encode_utf16().flat_map(u16::to_le_bytes));
+        let v = md_viewer_bytes(&b, 40);
+        assert_eq!(texts(&v), ["T", "═", "", "para"]);
+        v.top.set(shown_text(&v).find("para").unwrap());
+        assert!(v.toggle_markdown());
+        assert!(v.top.get() >= 2 && v.top.get() < b.len());
+        assert!(v.toggle_markdown());
+        assert!(v.top.get() < v.shown().bytes().len());
+    }
+
+    #[test]
+    fn only_markdown_files_get_markdown() {
+        let p = |s: &str| WPath::parse(s).unwrap();
+        assert!(markdown_for(&p(r"C:\a\README.md"), 10, Part::Whole, false));
+        assert!(markdown_for(&p(r"C:\a\x.MarkDown"), 10, Part::Whole, false));
+        assert!(!markdown_for(&p(r"C:\a\x.txt"), 10, Part::Whole, false));
+        assert!(!markdown_for(&p(r"C:\a\md"), 10, Part::Whole, false));
+        assert!(!markdown_for(&p(r"C:\a\x.md"), (8 << 20) + 1, Part::Whole, false));
+        assert!(!markdown_for(&p(r"C:\a\x.md"), 10, Part::Snapshot, false));
+        assert!(!markdown_for(&p(r"C:\a\x.md"), 10, Part::Whole, true));
+        let v = viewer(b"plain");
+        assert!(!v.toggle_markdown());
+        assert!(!v.md_shown());
     }
 }
