@@ -876,6 +876,8 @@ pub fn run() -> Result<()> {
     let _ = std::thread::Builder::new()
         .name("sc-temp-cleanup".into())
         .spawn(archive_temp::cleanup_stale_at_start);
+    // What an earlier update left next to the exe (its old exe, unfinished downloads).
+    updates::cleanup_at_start();
     init_common_controls();
 
     let settings_location = portable::resolve_for_current_process();
@@ -1102,6 +1104,12 @@ pub fn run() -> Result<()> {
                 Some(hwnd),
                 updates::TIMER_UPDATE_CHECK,
                 updates::FIRST_CHECK_MS,
+                None,
+            );
+            SetTimer(
+                Some(hwnd),
+                updates::TIMER_UPDATE_CLEANUP,
+                updates::CLEANUP_MS,
                 None,
             );
         }
@@ -1815,6 +1823,10 @@ impl MainWindow {
                 self.on_update_timer();
                 LRESULT(0)
             }
+            WM_TIMER if wparam.0 == updates::TIMER_UPDATE_CLEANUP => {
+                self.on_update_cleanup_timer();
+                LRESULT(0)
+            }
             crate::update::worker::WM_APP_UPDATE => {
                 self.on_update_event();
                 LRESULT(0)
@@ -1946,6 +1958,7 @@ impl MainWindow {
                     self.exiting.set(true);
                     self.cancel_jobs_and_wait(Some(std::time::Duration::from_secs(4)));
                     let _ = self.save_settings(); // nobody is left to show a failure to
+                    self.install_update_at_session_end();
                 }
                 // SAFETY: our top-level window.
                 unsafe {
@@ -1959,6 +1972,7 @@ impl MainWindow {
                     || !self.stop_copy_jobs()
                     || !self.ask_shell_ops()
                 {
+                    self.update_close_cancelled();
                     return LRESULT(0);
                 }
                 if let Err(e) = self.save_settings() {
@@ -1972,6 +1986,10 @@ impl MainWindow {
                             MB_OK | MB_ICONWARNING,
                         );
                     }
+                }
+                // A downloaded update goes in place now (and starts, after Restart now).
+                if !self.install_update_on_close() {
+                    return LRESULT(0);
                 }
                 // SAFETY: plain forwarding (destroys the window).
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }

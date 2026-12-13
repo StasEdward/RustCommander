@@ -6,12 +6,31 @@ use super::*;
 use crate::update::banner::{self, BANNER_HEIGHT, Part};
 use crate::update::worker::{self, Event};
 use crate::update::{self as upd, State};
-use sc_core::update::{Release, Version, allowed_url, banner_for, check_due, notes_markdown};
+use sc_core::update::{
+    Release, Version, allowed_url, banner_for, can_write_dir, check_due, cleanup, notes_markdown,
+    old_path, swap_in,
+};
+use std::path::PathBuf;
 
 /// Fires a few seconds after start, then hourly; each time a check is made if one is due.
 pub(super) const TIMER_UPDATE_CHECK: usize = 0x5C04;
 pub(super) const FIRST_CHECK_MS: u32 = 5_000;
 const RECHECK_MS: u32 = 60 * 60 * 1000;
+/// Deletes the old exe of an update once more, after the old process has surely exited.
+pub(super) const TIMER_UPDATE_CLEANUP: usize = 0x5C05;
+pub(super) const CLEANUP_MS: u32 = 30_000;
+
+/// The running exe.
+fn exe_path() -> Option<PathBuf> {
+    std::env::current_exe().ok()
+}
+
+/// At start, before the window: removes what earlier updates left next to the exe.
+pub(super) fn cleanup_at_start() {
+    if let Some(exe) = exe_path() {
+        cleanup(&exe, upd::pid_is_running);
+    }
+}
 
 /// The update's state in the window.
 pub(super) struct UpdateUi {
@@ -23,6 +42,8 @@ pub(super) struct UpdateUi {
     hot: Cell<Option<Part>>,
     /// A check is running (no second one is started).
     checking: Cell<bool>,
+    /// The app is closing to start the new version (Restart now / a finished download).
+    restart_after_close: Cell<bool>,
     /// The releases of the last check, newest first (for "What's new").
     releases: RefCell<Vec<Release>>,
 }
@@ -37,6 +58,7 @@ impl UpdateUi {
             row: Cell::new(RECT::default()),
             hot: Cell::new(None),
             checking: Cell::new(false),
+            restart_after_close: Cell::new(false),
             releases: RefCell::new(Vec::new()),
         }
     }
@@ -186,12 +208,140 @@ impl MainWindow {
         match part {
             Part::WhatsNew => self.show_whats_new(),
             Part::Dismiss => self.dismiss_update(),
-            Part::OpenPage | Part::Update => {
+            Part::OpenPage => {
                 if let Some(r) = self.banner_release() {
                     open_url(r.html_url);
                 }
             }
-            Part::Cancel | Part::RestartNow => {}
+            Part::Update => self.start_update(),
+            Part::Cancel => self.cancel_update(),
+            Part::RestartNow => self.restart_for_update(),
+        }
+    }
+
+    /// Update: downloads and checks the release, unless the exe's folder cannot be written.
+    fn start_update(&self) {
+        let Some(release) = self.banner_release() else {
+            return;
+        };
+        let Some(exe) = exe_path() else {
+            return;
+        };
+        if !exe.parent().is_some_and(can_write_dir) {
+            self.set_update_state(State::Failed {
+                release,
+                error: "The folder of Rust Commander cannot be written.".into(),
+            });
+            return;
+        }
+        let cancel = upd::http::Cancel::default();
+        self.set_update_state(State::Downloading {
+            release: release.clone(),
+            done: 0,
+            total: None,
+            cancel: cancel.clone(),
+        });
+        worker::spawn_download(self.hwnd(), release, exe, cancel, self.updates.tx.clone());
+    }
+
+    fn cancel_update(&self) {
+        let release = match &*self.updates.state.borrow() {
+            State::Downloading {
+                release, cancel, ..
+            } => {
+                cancel.cancel();
+                release.clone()
+            }
+            _ => return,
+        };
+        self.set_update_state(State::Available(release));
+    }
+
+    /// Restart now (or a finished download): close the app the normal way; the new exe is
+    /// put in place and started once everything is saved (see `install_update_on_close`).
+    fn restart_for_update(&self) {
+        self.updates.restart_after_close.set(true);
+        // SAFETY: valid HWND. WM_CLOSE asks about unsaved work and saves the settings.
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    /// The close was cancelled (the user kept a copy, an edit or a console): no restart;
+    /// a downloaded update waits for the next exit.
+    pub(super) fn update_close_cancelled(&self) {
+        self.updates.restart_after_close.set(false);
+    }
+
+    /// From WM_CLOSE, after the settings were saved: puts a downloaded update in place and,
+    /// after Restart now, starts it. False: the window must stay open (the new version did
+    /// not start and the old exe is back, or the swap failed); the error was shown.
+    pub(super) fn install_update_on_close(&self) -> bool {
+        let restart = self.updates.restart_after_close.replace(false);
+        let (release, new_exe) = match &*self.updates.state.borrow() {
+            State::Ready { release, new_exe } => (release.clone(), new_exe.clone()),
+            _ => return true,
+        };
+        let Some(exe) = exe_path() else {
+            return true;
+        };
+        let swapped = match swap_in(&exe, &new_exe) {
+            Ok(s) => s,
+            // At a plain exit nobody waits for the update: it is dropped at the next start.
+            Err(_) if !restart => return true,
+            Err(e) => {
+                self.fail_update(release, e.to_string());
+                return false;
+            }
+        };
+        if !restart {
+            return true;
+        }
+        // SAFETY: valid HWND; shown again below if the new version does not come up.
+        unsafe {
+            let _ = ShowWindow(self.hwnd(), SW_HIDE);
+        }
+        match upd::start_and_confirm(&exe) {
+            Ok(()) => true,
+            Err(e) => {
+                let e = match swapped.undo() {
+                    Ok(()) => e,
+                    Err(u) => format!("{e} Putting the old version back failed too: {u}"),
+                };
+                // SAFETY: valid HWND.
+                unsafe {
+                    let _ = ShowWindow(self.hwnd(), SW_SHOW);
+                }
+                self.fail_update(release, e);
+                false
+            }
+        }
+    }
+
+    /// Windows is ending the session: a downloaded update is put in place, not started.
+    pub(super) fn install_update_at_session_end(&self) {
+        if let Ok(state) = self.updates.state.try_borrow()
+            && let State::Ready { new_exe, .. } = &*state
+            && let Some(exe) = exe_path()
+        {
+            let _ = swap_in(&exe, new_exe);
+        }
+    }
+
+    fn fail_update(&self, release: Release, error: String) {
+        self.update_message(&format!("The update could not be installed.\n\n{error}"));
+        self.set_update_state(State::Failed { release, error });
+    }
+
+    /// 30 s after start: the old exe of an update just installed can go now that the
+    /// process that ran it has exited.
+    pub(super) fn on_update_cleanup_timer(&self) {
+        // SAFETY: valid HWND; one-shot.
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd()), TIMER_UPDATE_CLEANUP);
+        }
+        if let Some(exe) = exe_path() {
+            let _ = std::fs::remove_file(old_path(&exe));
         }
     }
 
@@ -250,8 +400,39 @@ impl MainWindow {
         while let Ok(event) = self.updates.rx.try_recv() {
             match event {
                 Event::Checked { manual, result } => self.on_checked(manual, result),
-                Event::Progress { .. } | Event::Ready(_) => {}
+                Event::Progress { done, total } => {
+                    if let State::Downloading {
+                        done: d, total: t, ..
+                    } = &mut *self.updates.state.borrow_mut()
+                    {
+                        *d = done;
+                        *t = total;
+                    }
+                    self.invalidate_banner();
+                }
+                Event::Ready(result) => self.on_downloaded(result),
             }
+        }
+    }
+
+    fn on_downloaded(&self, result: std::result::Result<PathBuf, String>) {
+        let release = match &*self.updates.state.borrow() {
+            State::Downloading { release, .. } => Some(release.clone()),
+            _ => None,
+        };
+        let Some(release) = release else {
+            // Cancelled meanwhile: a download that still finished is not kept.
+            if let Ok(new_exe) = result {
+                let _ = std::fs::remove_file(new_exe);
+            }
+            return;
+        };
+        match result {
+            Ok(new_exe) => {
+                self.set_update_state(State::Ready { release, new_exe });
+                self.restart_for_update();
+            }
+            Err(error) => self.set_update_state(State::Failed { release, error }),
         }
     }
 
