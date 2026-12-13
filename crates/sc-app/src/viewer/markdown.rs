@@ -8,7 +8,7 @@
 use pulldown_cmark::{Alignment, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 /// Narrowest width laid out for: a narrower window scrolls sideways.
-const MIN_WIDTH: usize = 20;
+pub(super) const MIN_WIDTH: usize = 20;
 /// Narrowest text column in a deeply nested block.
 const MIN_COLUMN: usize = 10;
 
@@ -78,7 +78,7 @@ pub(super) struct Rendered {
     runs: Vec<Run>,
     /// Each line's start in `text` and the source offset it came from, both never falling.
     lines: Vec<(usize, usize)>,
-    /// The width asked for, in columns.
+    /// The width laid out for, in columns (at least `MIN_WIDTH`).
     pub width: usize,
 }
 
@@ -113,7 +113,8 @@ impl Rendered {
 /// Lays the Markdown `src` out for `width` columns (at least `MIN_WIDTH`).
 pub(super) fn render(src: &str, width: usize) -> Rendered {
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    let mut l = Layout::new(width.max(MIN_WIDTH));
+    let width = width.max(MIN_WIDTH);
+    let mut l = Layout::new(width);
     for (event, range) in Parser::new_ext(src, opts).into_offset_iter() {
         l.event(event, range.start);
     }
@@ -147,9 +148,34 @@ impl Container {
     }
 }
 
+/// A code block's (or HTML block's) text, drawn as it is.
+struct Verbatim {
+    text: String,
+    style: Style,
+    /// Where each piece of `text` starts in it and in the source, so that each line keeps
+    /// its own place.
+    marks: Vec<(usize, usize)>,
+}
+
+impl Verbatim {
+    fn push(&mut self, s: &str, at: usize) {
+        self.marks.push((self.text.len(), at));
+        self.text.push_str(s);
+    }
+
+    /// The source offset of byte `p` of `text`.
+    fn source(&self, p: usize) -> Option<usize> {
+        let i = self.marks.partition_point(|m| m.0 <= p).checked_sub(1)?;
+        let (t, src) = self.marks[i];
+        Some(src + (p - t))
+    }
+}
+
 struct Table {
     aligns: Vec<Alignment>,
     rows: Vec<Vec<Chars>>,
+    /// Where each row starts in the source.
+    starts: Vec<usize>,
     row: Vec<Chars>,
     /// Rows that are the header.
     head: usize,
@@ -174,8 +200,8 @@ struct Layout {
     link: u32,
     image: u32,
     heading: Option<HeadingLevel>,
-    /// A code block's (or HTML block's) text so far, and its style.
-    verbatim: Option<(String, Style)>,
+    /// A code block's (or HTML block's) text so far.
+    verbatim: Option<Verbatim>,
     /// The next number of each list, None for bullets.
     lists: Vec<Option<u64>>,
     table: Option<Table>,
@@ -234,7 +260,7 @@ impl Layout {
             Event::Start(tag) => self.start(tag, at),
             Event::End(tag) => self.end(tag),
             Event::Text(t) => match &mut self.verbatim {
-                Some((text, _)) => text.push_str(&t),
+                Some(v) => v.push(&t, at),
                 None => self.push(&t, self.style()),
             },
             Event::Code(t) => {
@@ -246,7 +272,7 @@ impl Layout {
                 self.push(&t, style);
             }
             Event::Html(t) => match &mut self.verbatim {
-                Some((text, _)) => text.push_str(&t),
+                Some(v) => v.push(&t, at),
                 None => self.push(&t, DIM),
             },
             Event::InlineHtml(t) => self.push(&t, DIM),
@@ -284,6 +310,7 @@ impl Layout {
                         self.table = Some(Table {
                             aligns,
                             rows: Vec::new(),
+                            starts: Vec::new(),
                             row: Vec::new(),
                             head: 0,
                             in_head: false,
@@ -326,15 +353,20 @@ impl Layout {
                 } else {
                     CODE_BLOCK
                 };
-                self.verbatim = Some((String::new(), style));
+                self.verbatim = Some(Verbatim {
+                    text: String::new(),
+                    style,
+                    marks: Vec::new(),
+                });
             }
             Tag::List(first) => {
                 self.flush();
                 self.lists.push(first);
             }
-            Tag::TableHead => {
+            Tag::TableHead | Tag::TableRow => {
                 if let Some(t) = &mut self.table {
-                    t.in_head = true;
+                    t.in_head |= matches!(tag, Tag::TableHead);
+                    t.starts.push(at);
                 }
             }
             Tag::Emphasis => self.emphasis += 1,
@@ -378,11 +410,16 @@ impl Layout {
                 self.gap = true;
             }
             TagEnd::CodeBlock | TagEnd::HtmlBlock => {
-                if let Some((text, style)) = self.verbatim.take() {
-                    let text = text.strip_suffix('\n').unwrap_or(&text);
+                if let Some(v) = self.verbatim.take() {
+                    let text = v.text.strip_suffix('\n').unwrap_or(&v.text);
+                    let mut p = 0;
                     for l in text.split('\n') {
+                        if let Some(src) = v.source(p) {
+                            self.src = src;
+                        }
+                        p += l.len() + 1;
                         let l = l.strip_suffix('\r').unwrap_or(l);
-                        self.line(chars(l, style), style);
+                        self.line(chars(l, v.style), v.style);
                     }
                 }
                 self.gap = true;
@@ -546,6 +583,9 @@ impl Layout {
         for (i, row) in t.rows.iter().enumerate() {
             if i == t.head && i > 0 {
                 self.line(border("├", "┼", "┤"), PLAIN);
+            }
+            if let Some(&src) = t.starts.get(i) {
+                self.src = src;
             }
             let mut l = chars("│", DIM);
             for (c, w) in widths.iter().enumerate() {
@@ -739,6 +779,24 @@ mod tests {
         assert!(r.style_at(at("gone")).strike);
         assert_eq!(r.style_at(at("block")).band, Band::Block);
         assert!(!text.contains("http"));
+    }
+
+    #[test]
+    fn long_code_blocks_and_tables_keep_the_place_per_line() {
+        let body: String = (0..300).map(|i| format!("line{i}\n")).collect();
+        let src = format!("# T\n\n```\n{body}```\n\n| A |\n|---|\n| r1 |\n| r2 |\n");
+        let r = render(&src, 80);
+        let text = std::str::from_utf8(&r.text).unwrap().to_string();
+        for needle in ["line150\n", "│ r2"] {
+            let at = text.find(needle).unwrap();
+            let in_src = src.find(needle.trim_start_matches("│ ")).unwrap();
+            assert!(r.source_of(at) <= in_src, "{needle}");
+            assert!(
+                in_src - r.source_of(at) < 8,
+                "{needle}: same line of the source"
+            );
+            assert_eq!(r.at_source(r.source_of(at)), at, "{needle}: and back");
+        }
     }
 
     #[test]

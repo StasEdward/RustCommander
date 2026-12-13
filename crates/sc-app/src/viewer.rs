@@ -75,7 +75,7 @@ const ORIGIN: POINT = POINT { x: 4, y: 2 };
 const TIMER_SCROLL: usize = 1;
 const SCROLL_INTERVAL_MS: u32 = 50;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
     Text,
     Hex,
@@ -195,6 +195,9 @@ struct Viewer {
     md: Option<Markdown>,
     /// Text mode shows the Markdown rendered (M switches).
     md_on: Cell<bool>,
+    /// H to hex left this place of the file at this hex top: H back while the top is the
+    /// same returns there exactly (hex rows round it down).
+    left_place: Cell<Option<(usize, usize)>>,
 }
 
 /// A Markdown file's text, and that laid out for the window.
@@ -390,27 +393,51 @@ impl Viewer {
         }
     }
 
-    /// The top in mode `next`, at about the same place in the file as the current top.
-    fn top_in(&self, next: Mode) -> usize {
-        let off = self.place();
-        let mode = self.mode.replace(next);
-        let top = self.top_at_place(off);
-        self.mode.set(mode);
-        top
+    /// H: text ⇄ hex, at about the same place in the file, for a window `cols` columns wide.
+    /// A selection of the rendered Markdown is taken away: its bytes are not the file's.
+    fn switch_mode(&self, cols: usize) {
+        let off = match (self.mode.get(), self.left_place.take()) {
+            (Mode::Hex, Some((top, off))) if top == self.top.get() => off,
+            _ => self.place(),
+        };
+        if self.md.is_some() && self.md_on.get() {
+            self.sel.set(None);
+            self.note.borrow_mut().clear();
+        }
+        self.mode.set(match self.mode.get() {
+            Mode::Text => Mode::Hex,
+            Mode::Hex => Mode::Text,
+        });
+        if let Some(md) = &self.md {
+            md.cols.set(cols.max(markdown::MIN_WIDTH));
+        }
+        self.fit_layout();
+        self.top.set(self.top_at_place(off));
+        self.left.set(0);
+        if self.mode.get() == Mode::Hex {
+            self.left_place.set(Some((self.top.get(), off)));
+        }
+    }
+
+    /// Lays the Markdown shown out again if the window's width changed while it was not.
+    fn fit_layout(&self) {
+        if let Some(md) = self.md.as_ref().filter(|_| self.md_shown())
+            && md.layout.borrow().width != md.cols.get()
+        {
+            *md.layout.borrow_mut() = markdown::render(&md.src, md.cols.get());
+        }
     }
 
     /// M: the Markdown rendered or its text, at about the same place. Nothing for a file
     /// without Markdown (false). The selection is taken away: its bytes are of the other.
     fn toggle_markdown(&self) -> bool {
-        let Some(md) = &self.md else {
+        if self.md.is_none() {
             return false;
-        };
+        }
         let off = self.place();
         self.md_on.set(!self.md_on.get());
         self.mode.set(Mode::Text);
-        if self.md_on.get() && md.layout.borrow().width != md.cols.get() {
-            *md.layout.borrow_mut() = markdown::render(&md.src, md.cols.get());
-        }
+        self.fit_layout();
         self.top.set(self.top_at_place(off));
         self.left.set(0);
         self.sel.set(None);
@@ -423,6 +450,7 @@ impl Viewer {
         let Some(md) = &self.md else {
             return;
         };
+        let cols = cols.max(markdown::MIN_WIDTH);
         md.cols.set(cols);
         if !self.md_shown() || md.layout.borrow().width == cols {
             return;
@@ -1000,6 +1028,7 @@ pub fn open(owner: HWND, path: &WPath, theme: &Theme, dark: &DarkMode) -> Result
         note: RefCell::new(String::new()),
         md_on: Cell::new(md.is_some()),
         md,
+        left_place: Cell::new(None),
     });
     // SAFETY: valid HWND.
     let dpi = unsafe { GetDpiForWindow(owner) };
@@ -1854,22 +1883,8 @@ fn on_plain_key(v: &Viewer, hwnd: HWND, vk: VIRTUAL_KEY, page: usize, top: usize
 }
 
 fn toggle_mode(v: &Viewer, hwnd: HWND) {
-    let next = if v.mode.get() == Mode::Text {
-        Mode::Hex
-    } else {
-        Mode::Text
-    };
-    // Keep roughly the same place in the file.
-    let top = v.top_in(next);
-    if v.md.is_some() && v.md_on.get() {
-        // Selected bytes of the rendered text are not the file's.
-        v.sel.set(None);
-        v.note.borrow_mut().clear();
-    }
-    v.mode.set(next);
-    v.relayout(text_cols(v, hwnd));
-    v.left.set(0);
-    scroll_to(v, hwnd, top);
+    v.switch_mode(text_cols(v, hwnd));
+    scroll_to(v, hwnd, v.top.get());
 }
 
 fn on_vscroll(v: &Viewer, hwnd: HWND, code: u32) {
@@ -1954,7 +1969,10 @@ unsafe fn wnd_proc_unguarded(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             }
             WM_SIZE => {
                 remember_placement(hwnd);
-                v.relayout(text_cols(v, hwnd));
+                // A minimized window has no width to lay out for.
+                if wparam.0 != SIZE_MINIMIZED as usize {
+                    v.relayout(text_cols(v, hwnd));
+                }
                 update_scrollbar(v, hwnd);
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
@@ -2176,6 +2194,7 @@ mod tests {
             note: RefCell::new(String::new()),
             md: None,
             md_on: Cell::new(false),
+            left_place: Cell::new(None),
         }
     }
 
@@ -2230,12 +2249,16 @@ mod tests {
         }
         let v = viewer(&b);
         v.top.set(40); // "line 05"
-        assert_eq!(v.top_in(Mode::Hex), 2, "offset 40 is in hex row 2");
-        v.mode.set(Mode::Hex);
+        v.switch_mode(80);
+        assert_eq!(v.top.get(), 2, "offset 40 is in hex row 2");
         v.top.set(3); // offset 48 = "line 06"
-        assert_eq!(v.top_in(Mode::Text), 48);
+        v.switch_mode(80);
+        assert_eq!(v.top.get(), 48);
+        v.mode.set(Mode::Hex);
         v.top.set(4); // offset 64 = "line 08"
-        assert_eq!(v.top_in(Mode::Text), 64);
+        v.switch_mode(80);
+        assert_eq!(v.top.get(), 64);
+        v.mode.set(Mode::Hex);
         assert_eq!(v.max_top(5), 5, "10 hex rows, 5 on a page");
     }
 
@@ -2439,10 +2462,25 @@ mod tests {
         let src: String = (0..40).map(|i| format!("para {i}\n\n")).collect();
         let v = md_viewer(&src, 40);
         v.top.set(shown_text(&v).find("para 30").unwrap());
-        assert_eq!(
-            v.top_in(Mode::Hex),
-            src.find("para 30").unwrap() / HEX_BYTES
-        );
+        v.switch_mode(40);
+        assert_eq!(v.mode.get(), Mode::Hex);
+        assert_eq!(v.top.get(), src.find("para 30").unwrap() / HEX_BYTES);
+    }
+
+    #[test]
+    fn back_from_hex_after_a_resize_starts_at_a_row_of_the_new_layout() {
+        let src: String = (0..30)
+            .map(|i| format!("p{i} {}\n\n", "word ".repeat(30)))
+            .collect();
+        let v = md_viewer(&src, 80);
+        v.top.set(shown_text(&v).find("p20").unwrap());
+        v.switch_mode(80);
+        v.relayout(25);
+        v.switch_mode(25);
+        assert!(v.md_shown());
+        let top = v.top.get();
+        assert_eq!(v.shown().rows().containing(top), top, "a row start");
+        assert!(shown_text(&v)[top..].starts_with("p20"), "the same place");
     }
 
     #[test]
@@ -2473,6 +2511,18 @@ mod tests {
         }));
         v.relayout(20);
         assert!(v.sel.get().is_some());
+    }
+
+    #[test]
+    fn widths_below_the_minimum_are_one_layout() {
+        let v = md_viewer("# T\n\nx **y**\n", 20);
+        v.sel.set(Some(Selection {
+            anchor: 0,
+            caret: 1,
+        }));
+        v.relayout(1);
+        v.relayout(5);
+        assert!(v.sel.get().is_some(), "not laid out again");
     }
 
     #[test]
