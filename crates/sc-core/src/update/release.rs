@@ -239,6 +239,25 @@ mod tests {
         );
     }
 
+    /// RUSTSEC-2026-0650: nested RawValue markers made serde_json overflow the stack while
+    /// parsing a `Value`, past its depth limit. This answer (1.7 MB) fits under MAX_ANSWER.
+    #[test]
+    fn a_hostile_deeply_nested_answer_is_an_error_not_a_crash() {
+        fn payload(layers: usize) -> String {
+            let mut nested = "1".to_string();
+            for _ in 0..layers {
+                let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+                    .replace('\\', "\\u005c")
+                    .replace('"', "\\u0022");
+                nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+            }
+            nested
+        }
+        let hostile = payload(400);
+        assert!(hostile.len() <= MAX_ANSWER);
+        assert!(parse_releases(&hostile).is_err());
+    }
+
     #[test]
     fn garbage_and_error_answers_are_errors() {
         for s in [

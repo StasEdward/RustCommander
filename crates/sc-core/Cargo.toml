@@ -20,7 +20,7 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2", "
 rars = { version = "0.13.3", default-features = false, features = ["encryption"] }
 zeroize = "1"
 # Release lists from the GitHub API (updates).
-serde_json = "1"
+serde_json = "1.0.157"
 sha2 = "0.11"
 # Line diff for file compare (Myers with a deadline); no text/unicode extras.
 similar = { version = "3.2.1", default-features = false, features = ["std"] }
