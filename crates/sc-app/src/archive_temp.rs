@@ -4,6 +4,11 @@
 //! names never clash. The `<pid>` folder is removed at exit; folders left by runs that
 //! crashed are removed at the next start. A repeated F3 on the same entry of an unchanged
 //! archive reuses the file already extracted.
+//!
+//! The copies kept for reuse are held to `TEMP_BUDGET` bytes in a long session: past it,
+//! those used longest ago go (`trim`). Never a copy opened for editing (`protect`), one
+//! extracted less than `MIN_AGE` ago (a program may still be opening it), nor one that
+//! cannot be deleted (a program has it open).
 
 use sc_core::copy::file::Control;
 use sc_core::path::WPath;
@@ -11,7 +16,12 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
+
+/// How many bytes of copies are kept for reuse before older ones go.
+const TEMP_BUDGET: u64 = 1 << 30;
+/// How long a new copy is left alone, whatever the budget.
+const MIN_AGE: Duration = Duration::from_secs(5 * 60);
 
 /// What must match for an earlier extraction to be reused: the archive (upper-cased path,
 /// and the stamp of every file it was read from, all volumes of a set) and the entry
@@ -33,12 +43,26 @@ fn stamp(file: &std::path::Path) -> Option<FileStamp> {
     Some((md.len(), md.modified().ok()?))
 }
 
+/// An earlier extraction kept for reuse.
+struct Kept {
+    file: PathBuf,
+    /// Its size and mtime right after extraction.
+    stamp: FileStamp,
+    /// When it was extracted.
+    made: Instant,
+    /// When it was last given out (a counter: higher is later).
+    used: u64,
+}
+
 pub struct TempArea {
     root: PathBuf,
     pid: u32,
     next: AtomicU64,
-    /// Earlier extractions: the file and its size and mtime right after extraction.
-    reuse: Mutex<HashMap<Key, (PathBuf, FileStamp)>>,
+    reuse: Mutex<HashMap<Key, Kept>>,
+    /// Copies opened for editing: never removed before the program ends.
+    protected: Mutex<std::collections::HashSet<PathBuf>>,
+    /// The counter behind `Kept::used`.
+    uses: AtomicU64,
 }
 
 impl TempArea {
@@ -48,6 +72,51 @@ impl TempArea {
             pid,
             next: AtomicU64::new(1),
             reuse: Mutex::new(HashMap::new()),
+            protected: Mutex::new(std::collections::HashSet::new()),
+            uses: AtomicU64::new(0),
+        }
+    }
+
+    /// `file` is opened for editing: it stays until the program ends.
+    pub fn protect(&self, file: &std::path::Path) {
+        self.protected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(file.to_path_buf());
+    }
+
+    /// Removes copies kept for reuse, those used longest ago first, until they hold at most
+    /// `budget` bytes, leaving alone what is protected, younger than `min_age`, or cannot be
+    /// deleted. A removed copy's folder goes too when nothing else is in it.
+    fn trim(&self, budget: u64, min_age: Duration) {
+        let protected = self.protected.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reuse = self.reuse.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held: u64 = reuse.values().map(|k| k.stamp.0).sum();
+        if held <= budget {
+            return;
+        }
+        let mut oldest: Vec<(u64, Key)> = reuse
+            .iter()
+            .filter(|(_, k)| !protected.contains(&k.file) && k.made.elapsed() >= min_age)
+            .map(|(key, k)| (k.used, key.clone()))
+            .collect();
+        oldest.sort_unstable_by_key(|(used, _)| *used);
+        for (_, key) in oldest {
+            if held <= budget {
+                break;
+            }
+            let Some(k) = reuse.get(&key) else {
+                continue;
+            };
+            // A copy changed since it was extracted is not ours to throw away any more.
+            if stamp(&k.file).as_ref() != Some(&k.stamp) || std::fs::remove_file(&k.file).is_err() {
+                continue;
+            }
+            if let Some(dir) = k.file.parent() {
+                let _ = std::fs::remove_dir(dir); // only when nothing else is in it
+            }
+            held -= k.stamp.0;
+            reuse.remove(&key);
         }
     }
 
@@ -85,27 +154,45 @@ impl TempArea {
         if key.encrypted && !has_password {
             return None;
         }
-        let reuse = self.reuse.lock().unwrap_or_else(|e| e.into_inner());
-        let (file, was) = reuse.get(key)?;
-        (stamp(file).as_ref() == Some(was)).then(|| file.clone())
+        let mut reuse = self.reuse.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = reuse.get_mut(key)?;
+        if stamp(&kept.file).as_ref() != Some(&kept.stamp) {
+            return None;
+        }
+        kept.used = self.uses.fetch_add(1, Ordering::Relaxed);
+        Some(kept.file.clone())
     }
 
     pub fn remember(&self, key: Key, file: PathBuf) {
+        self.remember_within(key, file, TEMP_BUDGET, MIN_AGE);
+    }
+
+    /// `remember`, then older copies trimmed to `budget` (see `trim`).
+    fn remember_within(&self, key: Key, file: PathBuf, budget: u64, min_age: Duration) {
         let Some(now) = stamp(&file) else {
             return;
         };
-        let mut reuse = self.reuse.lock().unwrap_or_else(|e| e.into_inner());
-        reuse.insert(key, (file, now));
+        let kept = Kept {
+            file,
+            stamp: now,
+            made: Instant::now(),
+            used: self.uses.fetch_add(1, Ordering::Relaxed),
+        };
+        self.reuse
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, kept);
+        self.trim(budget, min_age);
     }
 
     /// Deletes the decrypted copies of `archive`'s encrypted entries (its password was
     /// forgotten) and forgets them. `archive` is the upper-cased path, as in `Key`.
     pub fn forget_encrypted(&self, archive: &str) {
         let mut reuse = self.reuse.lock().unwrap_or_else(|e| e.into_inner());
-        reuse.retain(|key, (file, _)| {
+        reuse.retain(|key, kept| {
             let drop = key.encrypted && key.archive == archive;
             if drop {
-                let _ = std::fs::remove_file(file);
+                let _ = std::fs::remove_file(&kept.file);
             }
             !drop
         });
@@ -372,6 +459,56 @@ mod tests {
         );
         assert_eq!(area.cached(&enc, true), None);
         assert_eq!(area.cached(&key(100), false), Some(plain));
+    }
+
+    #[test]
+    fn copies_past_the_budget_go_oldest_first_but_not_those_in_use() {
+        let r = Root::new("budget");
+        let area = TempArea::new(r.0.clone(), 4242);
+        let copy = |name: &str, len: usize| {
+            let file = area.fresh_dir().unwrap().join(name);
+            std::fs::write(&file, vec![b'x'; len]).unwrap();
+            let k = Key {
+                inner: name.to_uppercase(),
+                ..key(100)
+            };
+            (k, file)
+        };
+        let (ka, a) = copy("a.bin", 400);
+        let (kb, b) = copy("b.bin", 400);
+        let (kc, c) = copy("c.bin", 400);
+        let (ke, e) = copy("edited.bin", 400);
+        let (kh, h) = copy("held.bin", 400);
+        let none = Duration::ZERO;
+        for (k, f) in [(&ke, &e), (&ka, &a), (&kb, &b), (&kh, &h)] {
+            area.remember_within(k.clone(), f.clone(), u64::MAX, none);
+        }
+        area.protect(&e);
+        // Held open without sharing delete, as an editor or viewer may hold it.
+        let open = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0x1) // FILE_SHARE_READ only
+                .open(&h)
+                .unwrap()
+        };
+        // A was given out again, so B is now the one used longest ago after the protected E.
+        assert_eq!(area.cached(&ka, false), Some(a.clone()));
+        area.remember_within(kc.clone(), c.clone(), 1300, none);
+        assert!(e.exists(), "opened for editing: stays");
+        assert!(!b.exists(), "used longest ago: went first");
+        assert!(!b.parent().unwrap().exists(), "and its folder");
+        assert!(h.exists(), "held open: cannot go, and is skipped");
+        assert!(!a.exists(), "then the next oldest, to get under the budget");
+        assert!(c.exists(), "the one just made stays");
+        assert_eq!(area.cached(&kb, false), None);
+        assert_eq!(area.cached(&kc, false), Some(c.clone()));
+        drop(open);
+        // A young copy is left alone however small the budget.
+        let (kd, d) = copy("d.bin", 400);
+        area.remember_within(kd, d.clone(), 0, Duration::from_secs(3600));
+        assert!(d.exists() && c.exists() && h.exists());
     }
 
     #[test]

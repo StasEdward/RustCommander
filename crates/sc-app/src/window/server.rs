@@ -493,6 +493,8 @@ impl MainWindow {
         };
         let id = self.next_edit.get();
         self.next_edit.set(id + 1);
+        // Never trimmed (it is not kept for reuse), but said for the same rule everywhere.
+        archive_temp::TempArea::global().protect(&copy);
         self.edit_sessions.borrow_mut().push(Session {
             id,
             panel: idx,

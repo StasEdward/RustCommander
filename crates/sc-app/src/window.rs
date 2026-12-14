@@ -3112,6 +3112,8 @@ impl MainWindow {
         };
         let id = self.next_edit.get();
         self.next_edit.set(id + 1);
+        // The editor's copy stays as long as the program runs, whatever the temp budget.
+        archive_temp::TempArea::global().protect(&temp);
         self.edit_sessions.borrow_mut().push(Session {
             id,
             panel: idx,
