@@ -577,21 +577,27 @@ impl Settings {
     /// Saves settings, preserving unknown keys already in the file. The file is written
     /// whole to a temporary file that then replaces it, so a failure midway never leaves
     /// it empty or cut short. A file that exists but cannot be read is not written over:
-    /// its unknown keys would be lost.
+    /// its unknown keys would be lost. A file that already holds this text is left alone:
+    /// saving runs after every copy and command, and a write with its flush to the disk
+    /// is a pause the user feels on a slow drive.
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        let mut ini = match read_text(path) {
-            Ok(t) => Ini::parse(&t),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ini::new(),
+        let (mut ini, on_disk) = match read_text(path) {
+            Ok(t) => (Ini::parse(&t), Some(t)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (Ini::new(), None),
             Err(e) => return Err(e),
         };
         self.write_to(&mut ini);
+        let text = ini.to_string();
+        if on_disk.as_deref() == Some(text.as_str()) {
+            return Ok(());
+        }
         let mut temp = path.as_os_str().to_owned();
         temp.push(format!(".tmp-{}", std::process::id()));
         let temp = std::path::PathBuf::from(temp);
         let written = (|| {
             use std::io::Write;
             let mut f = std::fs::File::create(&temp)?;
-            f.write_all(ini.to_string().as_bytes())?;
+            f.write_all(text.as_bytes())?;
             f.sync_all()?;
             drop(f);
             // MoveFileExW with MOVEFILE_REPLACE_EXISTING on Windows.
@@ -1134,6 +1140,27 @@ Bottom=620
         assert_eq!(d.names(), ["s.ini"]);
         let again = Settings::load_or_create(&path).unwrap();
         assert_eq!(again.left_path, r"D:\Work");
+    }
+
+    #[test]
+    fn saving_what_the_file_already_holds_writes_nothing() {
+        let d = Dir::new("unchanged");
+        let path = d.0.join("s.ini");
+        let mut s = Settings {
+            left_path: r"D:\Work".into(),
+            ..Settings::default()
+        };
+        s.save(&path).unwrap();
+        // A folder where the temporary file would go: any write now fails.
+        let temp = d.0.join(format!("s.ini.tmp-{}", std::process::id()));
+        std::fs::create_dir(&temp).unwrap();
+        s.save(&path).unwrap();
+        s.left_path = r"D:\Other".into();
+        assert!(s.save(&path).is_err(), "a real change still writes");
+        std::fs::remove_dir(&temp).unwrap();
+        s.save(&path).unwrap();
+        let again = Settings::load_or_create(&path).unwrap();
+        assert_eq!(again.left_path, r"D:\Other");
     }
 
     #[test]

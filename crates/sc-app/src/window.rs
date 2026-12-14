@@ -2885,7 +2885,7 @@ impl MainWindow {
                     if let Some(row) = row {
                         listview::redraw_row(self.panels[i].list(), row);
                     }
-                    self.invalidate_chrome(i);
+                    self.invalidate_footer(i);
                 }
             }
             CmpMsg::Sync { token, result } => self.on_sync_compared(token, result),
@@ -2944,7 +2944,7 @@ impl MainWindow {
                 had
             };
             if had {
-                self.invalidate_chrome(i);
+                self.invalidate_footer(i);
             }
         }
     }
@@ -4507,14 +4507,14 @@ impl MainWindow {
         let panel = &self.panels[idx];
         panel.st_mut().model.toggle_mark(row);
         listview::redraw_row(panel.list(), row);
-        self.invalidate_chrome(idx);
+        self.invalidate_footer(idx);
     }
 
     fn change_marks(&self, idx: usize, f: impl FnOnce(&mut PanelModel)) {
         let panel = &self.panels[idx];
         f(&mut panel.st_mut().model);
         listview::invalidate(panel.list());
-        self.invalidate_chrome(idx);
+        self.invalidate_footer(idx);
     }
 
     // ----- M5: viewer, editor, quick filter, folder sizes, settings -------------------
@@ -7807,6 +7807,10 @@ impl MainWindow {
         // before EndPaint; all brushes/fonts outlive this call. GDI calls do not re-enter.
         unsafe {
             let hdc = BeginPaint(self.hwnd(), &mut ps);
+            // Only what the update rectangle touches is worked out and drawn: a hovered
+            // drive button or a changed mark count must not cost the texts of both
+            // panels (the footer counts every entry of its folder).
+            let dirty = |r: &RECT| rects_touch(r, &ps.rcPaint);
             FillRect(hdc, &splitter, theme.brushes.splitter);
             let old_font = SelectObject(hdc, HGDIOBJ(theme.font.0));
             SetBkMode(hdc, TRANSPARENT);
@@ -7819,100 +7823,111 @@ impl MainWindow {
                 } else {
                     (theme.brushes.status_bg, pal.text)
                 };
-                FillRect(hdc, &r.pathbar, bar_brush);
-                FillRect(hdc, &r.footer, theme.brushes.status_bg);
 
                 // Drive bar and drive info bar.
-                let current = self.current_slot(idx);
                 let hot = self
                     .hot_top
                     .get()
                     .filter(|(i, _)| *i == idx)
                     .map(|(_, h)| h);
-                drivebar::paint_drive_bar(
-                    hdc,
-                    r.drivebar,
-                    &self.drives.borrow(),
-                    current,
-                    match hot {
-                        Some(TopHot::Drive(s)) => Some(s),
-                        _ => None,
-                    },
-                    &theme,
-                    &self.drive_icons,
-                );
-                let info = p
-                    .drive_info
-                    .try_borrow()
-                    .ok()
-                    .and_then(|i| i.as_ref().filter(|i| i.total > 0).map(drivebar::info_text))
-                    .unwrap_or_default();
-                drivebar::paint_info_bar(
-                    hdc,
-                    r.infobar,
-                    &info,
-                    match hot {
-                        Some(TopHot::Info(b)) => Some(b),
-                        _ => None,
-                    },
-                    &theme,
-                );
-                SetTextColor(hdc, bar_text);
+                if dirty(&r.drivebar) {
+                    drivebar::paint_drive_bar(
+                        hdc,
+                        r.drivebar,
+                        &self.drives.borrow(),
+                        self.current_slot(idx),
+                        match hot {
+                            Some(TopHot::Drive(s)) => Some(s),
+                            _ => None,
+                        },
+                        &theme,
+                        &self.drive_icons,
+                    );
+                }
+                if dirty(&r.infobar) {
+                    let info = p
+                        .drive_info
+                        .try_borrow()
+                        .ok()
+                        .and_then(|i| i.as_ref().filter(|i| i.total > 0).map(drivebar::info_text))
+                        .unwrap_or_default();
+                    drivebar::paint_info_bar(
+                        hdc,
+                        r.infobar,
+                        &info,
+                        match hot {
+                            Some(TopHot::Info(b)) => Some(b),
+                            _ => None,
+                        },
+                        &theme,
+                    );
+                }
 
-                let path = match &st.terminal {
-                    Some(t) => t.caption(),
-                    None => st.shown_path().map(|x| x.to_string()).unwrap_or_default(),
-                };
-                let mut rc = RECT {
-                    left: r.pathbar.left + pad,
-                    right: r.pathbar.right - pad,
-                    ..r.pathbar
-                };
-                draw_text(
-                    hdc,
-                    &path,
-                    &mut rc,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_PATH_ELLIPSIS,
-                );
+                if dirty(&r.pathbar) {
+                    FillRect(hdc, &r.pathbar, bar_brush);
+                    SetTextColor(hdc, bar_text);
+                    let path = match &st.terminal {
+                        Some(t) => t.caption(),
+                        None => st.shown_path().map(|x| x.to_string()).unwrap_or_default(),
+                    };
+                    let mut rc = RECT {
+                        left: r.pathbar.left + pad,
+                        right: r.pathbar.right - pad,
+                        ..r.pathbar
+                    };
+                    draw_text(
+                        hdc,
+                        &path,
+                        &mut rc,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_PATH_ELLIPSIS,
+                    );
+                }
 
-                let (footer, color) = footer_text(&st, &theme);
-                SetTextColor(hdc, color);
-                let mut rc = RECT {
-                    left: r.footer.left + pad,
-                    right: r.footer.right - pad,
-                    ..r.footer
-                };
-                draw_text(
-                    hdc,
-                    &footer,
-                    &mut rc,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-                );
+                if dirty(&r.footer) {
+                    FillRect(hdc, &r.footer, theme.brushes.status_bg);
+                    let (footer, color) = footer_text(&st, &theme);
+                    SetTextColor(hdc, color);
+                    let mut rc = RECT {
+                        left: r.footer.left + pad,
+                        right: r.footer.right - pad,
+                        ..r.footer
+                    };
+                    draw_text(
+                        hdc,
+                        &footer,
+                        &mut rc,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                    );
+                }
             }
             self.paint_banner(hdc, &theme);
             // Command line row: prompt on the left, the combo box paints itself.
             let cmd_row = self.cmd_row.get();
-            FillRect(hdc, &cmd_row, theme.brushes.status_bg);
-            let prompt = self.prompt_text();
-            SetTextColor(hdc, pal.text);
-            let mut rc = RECT {
-                left: cmd_row.left + pad,
-                right: self.prompt_rect.get().right - pad / 2,
-                ..cmd_row
-            };
-            draw_text(
-                hdc,
-                &prompt,
-                &mut rc,
-                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_PATH_ELLIPSIS,
-            );
-            cmdbar::paint_buttons(
-                hdc,
-                self.button_row.get(),
-                &theme,
-                self.hot_button.get(),
-                self.pressed_button.get(),
-            );
+            if dirty(&cmd_row) {
+                FillRect(hdc, &cmd_row, theme.brushes.status_bg);
+                let prompt = self.prompt_text();
+                SetTextColor(hdc, pal.text);
+                let mut rc = RECT {
+                    left: cmd_row.left + pad,
+                    right: self.prompt_rect.get().right - pad / 2,
+                    ..cmd_row
+                };
+                draw_text(
+                    hdc,
+                    &prompt,
+                    &mut rc,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_PATH_ELLIPSIS,
+                );
+            }
+            if dirty(&self.button_row.get()) {
+                cmdbar::paint_buttons(
+                    hdc,
+                    self.button_row.get(),
+                    &theme,
+                    self.hot_button.get(),
+                    self.pressed_button.get(),
+                );
+            }
             SelectObject(hdc, old_font);
             let _ = EndPaint(self.hwnd(), &ps);
         }
@@ -7964,6 +7979,11 @@ impl MainWindow {
         }
         text
     }
+}
+
+/// Whether two rectangles share any pixel (an empty one shares none).
+fn rects_touch(a: &RECT, b: &RECT) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
 fn footer_text(st: &TabState, theme: &Theme) -> (String, COLORREF) {

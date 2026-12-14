@@ -104,6 +104,11 @@ fn pair(left: &[Entry], right: &[Entry]) -> (Vec<Match>, Vec<Match>) {
             rm[j] = Match::Pair(i);
         }
     }
+    // The usual case, two folders with the same names: the pass below only ever changes
+    // an entry that is still alone, so its keys and groups need not be built at all.
+    if !lm.contains(&Match::Alone) && !rm.contains(&Match::Alone) {
+        return (lm, rm);
+    }
     // Every name by key: (left indices, right indices).
     let mut groups: HashMap<Vec<u32>, (Vec<usize>, Vec<usize>)> = HashMap::new();
     for (i, e) in left.iter().enumerate() {

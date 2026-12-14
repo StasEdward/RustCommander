@@ -95,6 +95,7 @@ impl PanelModel {
     /// Adds more entries of the current directory and re-sorts.
     pub fn append(&mut self, entries: Vec<Entry>) {
         let start = self.entries.len() as u32;
+        let shown = self.view.len();
         self.marked.resize(self.marked.len() + entries.len(), false);
         let (filter, hide) = (&self.filter, self.hide_attrs);
         self.view.extend(
@@ -105,7 +106,7 @@ impl PanelModel {
                 .map(|(i, _)| start + i as u32),
         );
         self.entries.extend(entries);
-        self.resort();
+        self.resort_after(shown);
     }
 
     /// Quick filter text (mask rules of search: substring unless it has `*` or `?`).
@@ -162,14 +163,29 @@ impl PanelModel {
     }
 
     fn resort(&mut self) {
+        self.resort_after(0);
+    }
+
+    /// Sorts the view, whose first `sorted` rows were in order before more were added
+    /// behind them (a listing arrives in batches): the new rows are sorted alone and the
+    /// two runs merged, not everything sorted again for every batch.
+    fn resort_after(&mut self, sorted: usize) {
         let entries = &self.entries;
         let spec = self.sort;
         let sizes = &self.dir_sizes;
         let size = |e: &Entry| sizes.get(&e.name).copied();
+        let by_spec = |a: &u32, b: &u32| {
+            compare_with(&entries[*a as usize], &entries[*b as usize], spec, &size)
+        };
         // Names are unique within a directory, so an unstable sort is deterministic.
-        self.view.sort_unstable_by(|&a, &b| {
-            compare_with(&entries[a as usize], &entries[b as usize], spec, &size)
-        });
+        if sorted == 0 || sorted >= self.view.len() {
+            self.view.sort_unstable_by(by_spec);
+            return;
+        }
+        self.view[sorted..].sort_unstable_by(by_spec);
+        // A stable sort merges runs it finds, and is a full sort where the head was not in
+        // order after all (folder sizes that came in since).
+        self.view.sort_by(by_spec);
     }
 
     /// Re-sorts with the folder sizes known now (the end of a size calculation).
@@ -357,6 +373,43 @@ mod tests {
         match m.row(r).unwrap() {
             Row::Parent => "..".into(),
             Row::Entry(_, e) => String::from_utf16_lossy(&e.name),
+        }
+    }
+
+    #[test]
+    fn batches_sort_as_one_listing_would() {
+        let names: Vec<String> = (0..500u32)
+            .map(|i| format!("f{:03}.txt", i.wrapping_mul(7919) % 500))
+            .collect();
+        let entry = |n: &String| e(n, u64::from(n.as_bytes()[2]), n.ends_with("7.txt"));
+        for key in [SortKey::Name, SortKey::Size, SortKey::Ext] {
+            for descending in [false, true] {
+                let spec = SortSpec { key, descending };
+                let mut whole = PanelModel::new(spec);
+                whole.reset(
+                    WPath::parse(r"C:\x").unwrap(),
+                    names.iter().map(entry).collect(),
+                );
+                let mut parts = PanelModel::new(spec);
+                parts.reset(WPath::parse(r"C:\x").unwrap(), Vec::new());
+                for chunk in names.chunks(64) {
+                    parts.append(chunk.iter().map(entry).collect());
+                }
+                // Sizes that arrive between two batches leave the head out of order.
+                parts.set_dir_size(w("f007.txt").into(), 1 << 40);
+                whole.set_dir_size(w("f007.txt").into(), 1 << 40);
+                parts.append(vec![e("zz-last", 3, false)]);
+                whole.append(vec![e("zz-last", 3, false)]);
+                whole.resort_now();
+                let rows = |m: &PanelModel| -> Vec<String> {
+                    (0..m.row_count()).map(|r| row_name(m, r)).collect()
+                };
+                assert_eq!(
+                    rows(&parts),
+                    rows(&whole),
+                    "{key:?} descending {descending}"
+                );
+            }
         }
     }
 
