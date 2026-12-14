@@ -10,6 +10,7 @@
 //! extracted less than `MIN_AGE` ago (a program may still be opening it), nor one that
 //! cannot be deleted (a program has it open).
 
+use sc_core::archive::extract::ZipCatalogue;
 use sc_core::copy::file::Control;
 use sc_core::path::WPath;
 use std::collections::HashMap;
@@ -63,7 +64,12 @@ pub struct TempArea {
     protected: Mutex<std::collections::HashSet<PathBuf>>,
     /// The counter behind `Kept::used`.
     uses: AtomicU64,
+    /// The catalogue of the zip opened last, with the archive and stamps it was parsed for.
+    catalogue: Mutex<Option<(String, Vec<sc_core::archive::FileStamp>, ZipCatalogue)>>,
 }
+
+/// Largest catalogue kept between opens: about 150 bytes an entry, so some 30 MB.
+const MAX_KEPT_CATALOGUE: usize = 200_000;
 
 impl TempArea {
     pub fn new(root: PathBuf, pid: u32) -> Self {
@@ -74,7 +80,23 @@ impl TempArea {
             reuse: Mutex::new(HashMap::new()),
             protected: Mutex::new(std::collections::HashSet::new()),
             uses: AtomicU64::new(0),
+            catalogue: Mutex::new(None),
         }
+    }
+
+    /// The catalogue kept for the archive of `key`, if it was parsed from it as it is now.
+    fn catalogue_for(&self, key: &Key) -> Option<ZipCatalogue> {
+        let kept = self.catalogue.lock().unwrap_or_else(|e| e.into_inner());
+        let (archive, stamp, c) = kept.as_ref()?;
+        (*archive == key.archive && *stamp == key.stamp).then(|| c.clone())
+    }
+
+    /// Keeps `c`, parsed from the archive of `key`, for the next open, in place of the one
+    /// kept before; one too large to keep is not.
+    fn keep_catalogue(&self, key: &Key, c: ZipCatalogue) {
+        let mut kept = self.catalogue.lock().unwrap_or_else(|e| e.into_inner());
+        *kept = (c.entries() <= MAX_KEPT_CATALOGUE)
+            .then(|| (key.archive.clone(), key.stamp.clone(), c));
     }
 
     /// `file` is opened for editing: it stays until the program ends.
@@ -339,6 +361,9 @@ fn extract_now_in(
         return Err(E_DISK_FULL);
     }
     let dst = dir_w.join(&entry.entry.name);
+    // The zip's catalogue parsed for the last open, when it is of this archive as it is
+    // now: F3 on one entry after another of a large zip then parses it once.
+    let pool = ZipPool::with_catalogue(area.catalogue_for(&key));
     extract_entry_with(
         archive,
         &index,
@@ -346,9 +371,12 @@ fn extract_now_in(
         &dst,
         ctl,
         &Counters::default(),
-        &ZipPool::default(),
+        &pool,
         password,
     )?;
+    if let Some(c) = pool.catalogue() {
+        area.keep_catalogue(&key, c);
+    }
     let file = PathBuf::from(dst.to_string_lossy());
     make_writable(&file);
     area.remember(key, file);
@@ -459,6 +487,67 @@ mod tests {
         );
         assert_eq!(area.cached(&enc, true), None);
         assert_eq!(area.cached(&key(100), false), Some(plain));
+    }
+
+    #[test]
+    fn opening_entries_of_one_zip_parses_its_catalogue_once() {
+        let r = Root::new("catalogue");
+        let area = TempArea::new(r.0.join("area"), 4242);
+        let zp = r.0.join("a.zip");
+        {
+            use std::io::Write;
+            let mut z = zip::ZipWriter::new(std::fs::File::create(&zp).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            for name in ["one.txt", "two.txt"] {
+                z.start_file(name, o).unwrap();
+                z.write_all(name.as_bytes()).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        let archive = WPath::parse(&zp.to_string_lossy()).unwrap();
+        let open = |name: &str| {
+            let inner: Vec<u16> = name.encode_utf16().collect();
+            let got = extract_now_in(&area, &archive, &inner, None, &Control::default()).unwrap();
+            std::fs::read(got.to_string()).unwrap()
+        };
+        assert_eq!(open("one.txt"), b"one.txt");
+        let first = area
+            .catalogue
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|k| k.2.clone())
+            .unwrap();
+        assert_eq!(open("two.txt"), b"two.txt");
+        let second = area
+            .catalogue
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|k| k.2.clone())
+            .unwrap();
+        assert!(
+            second.same(&first),
+            "the second open used the first one's catalogue"
+        );
+        // The archive changed: its catalogue is parsed again.
+        {
+            use std::io::Write;
+            let mut z = zip::ZipWriter::new(std::fs::File::create(&zp).unwrap());
+            z.start_file("one.txt", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(b"changed").unwrap();
+            z.finish().unwrap();
+        }
+        assert_eq!(open("one.txt"), b"changed");
+        let third = area
+            .catalogue
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|k| k.2.clone())
+            .unwrap();
+        assert!(!third.same(&first));
     }
 
     #[test]

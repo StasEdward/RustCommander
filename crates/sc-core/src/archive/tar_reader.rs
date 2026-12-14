@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The decompressed tar stream of an archive file, behind a `HeaderGuard`.
 pub(crate) fn open_stream(path: &WPath, format: Format) -> Result<Box<dyn Read>, i32> {
-    let file = BufReader::new(open_read(path).map_err(|e| io_hr(&e))?);
+    let file = super::open_pass(path).map_err(|e| io_hr(&e))?;
     Ok(match format {
         Format::TarGz => Box::new(HeaderGuard::new(flate2::read::GzDecoder::new(file))),
         Format::TarBz2 => Box::new(HeaderGuard::new(bzip2::read::BzDecoder::new(file))),

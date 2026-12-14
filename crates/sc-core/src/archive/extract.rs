@@ -76,7 +76,44 @@ pub struct ZipPool {
     rar: std::sync::Mutex<Option<std::sync::Arc<super::rar_reader::RarSet>>>,
 }
 
+/// A zip's parsed central directory, to give a later pool of the same unchanged archive
+/// (`ZipPool::with_catalogue`): opening one entry after another (F3) then parses it once.
+#[derive(Clone)]
+pub struct ZipCatalogue(std::sync::Arc<zip::read::ZipArchiveMetadata>);
+
+impl ZipCatalogue {
+    /// How many entries it holds (what it costs to keep: some 150 bytes each).
+    pub fn entries(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether both are the one same parse.
+    pub fn same(&self, other: &ZipCatalogue) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 impl ZipPool {
+    /// A pool that starts from `catalogue`, parsed earlier from this same archive as it is
+    /// now: the caller checks that the archive's stamp is the one it was parsed with.
+    pub fn with_catalogue(catalogue: Option<ZipCatalogue>) -> ZipPool {
+        let pool = ZipPool::default();
+        *pool
+            .catalogue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = catalogue.map(|c| c.0);
+        pool
+    }
+
+    /// The zip catalogue this pool has parsed or was given, if any.
+    pub fn catalogue(&self) -> Option<ZipCatalogue> {
+        self.catalogue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .map(ZipCatalogue)
+    }
+
     /// The RAR set of `archive`, opened on first use (given up once `stop` says so).
     pub(crate) fn rar_set(
         &self,
@@ -329,7 +366,7 @@ fn for_each_7z(
     f: &mut dyn FnMut(usize, &mut dyn Read) -> Result<bool, i32>,
 ) -> Result<(), i32> {
     use sevenz_rust2::EntryDecision;
-    let file = BufReader::new(open_read(archive).map_err(|e| io_hr(&e))?);
+    let file = super::open_pass(archive).map_err(|e| io_hr(&e))?;
     #[cfg(test)]
     STREAM_OPENS.with(|n| n.set(n.get() + 1));
     let mut reader = sevenz_rust2::ArchiveReader::new(file, sevenz_rust2::Password::empty())
@@ -654,8 +691,8 @@ fn pass_unguarded(
         }
         Format::SevenZ => for_each_7z(archive, wanted, stop, f),
         Format::Zip => {
-            let file = open_read(archive).map_err(|e| io_hr(&e))?;
-            let mut za = zip::ZipArchive::new(BufReader::new(file)).map_err(|_| E_DAMAGED)?;
+            let file = super::open_pass(archive).map_err(|e| io_hr(&e))?;
+            let mut za = zip::ZipArchive::new(file).map_err(|_| E_DAMAGED)?;
             for i in 0..za.len() {
                 if stop() {
                     break;
@@ -1457,6 +1494,45 @@ mod tests {
         );
         assert_eq!(r, Err(crate::archive::E_CHANGED));
         assert!(!dst.exists());
+    }
+
+    #[test]
+    fn a_pool_given_a_catalogue_does_not_parse_again() {
+        let t = TempDir::new("x-pool-seed");
+        let zp = t.file("a.zip");
+        make_zip(&zp);
+        let ix = index_of(&zp);
+        let extract = |pool: &ZipPool, name: &str| {
+            extract_entry_with(
+                &wpath(&zp),
+                &ix,
+                &w(name),
+                &wpath(&t.file(&format!(
+                    "{}-{}",
+                    pool.parses.load(Ordering::Relaxed),
+                    name.replace('\\', "_")
+                ))),
+                &Control::default(),
+                &Counters::default(),
+                pool,
+                None,
+            )
+            .unwrap();
+        };
+        let first = ZipPool::default();
+        extract(&first, "d.txt");
+        assert_eq!(first.parses.load(Ordering::Relaxed), 1);
+        let catalogue = first.catalogue().expect("parsed");
+        assert_eq!(catalogue.entries(), 3, "a/b/c.txt, d.txt, e/");
+        let second = ZipPool::with_catalogue(Some(catalogue.clone()));
+        extract(&second, "a\\b\\c.txt");
+        assert_eq!(
+            second.parses.load(Ordering::Relaxed),
+            0,
+            "given, not parsed"
+        );
+        assert!(second.catalogue().unwrap().same(&catalogue));
+        assert!(ZipPool::with_catalogue(None).catalogue().is_none());
     }
 
     #[test]
