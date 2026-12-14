@@ -88,6 +88,8 @@ const ORIGIN: POINT = POINT { x: 4, y: 2 };
 /// Scrolls while the mouse is held outside the text, selecting on.
 const TIMER_SCROLL: usize = 1;
 const SCROLL_INTERVAL_MS: u32 = 50;
+/// The window stopped being resized: the Markdown is laid out for its new width.
+const TIMER_RELAYOUT: usize = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
@@ -367,6 +369,10 @@ struct Viewer {
     /// What is shown until then.
     blank: Doc,
     pending: RefCell<Pending>,
+    /// What `paint` draws into, kept between paints.
+    back: crate::util::BackBuffer,
+    /// When the Markdown was last laid out for the window's width (`WM_SIZE`).
+    relaid_at: Cell<Option<std::time::Instant>>,
     mode: Cell<Mode>,
     /// The first visible row: its byte offset in text mode (a row start, see `Rows`), its
     /// number in hex mode.
@@ -468,6 +474,8 @@ impl Viewer {
             doc: OnceCell::new(),
             blank: Doc::blank(),
             pending: RefCell::new(pending),
+            back: Default::default(),
+            relaid_at: Cell::new(None),
             mode: Cell::new(Mode::Text),
             top: Cell::new(0),
             left: Cell::new(0),
@@ -1446,15 +1454,17 @@ fn scroll_to(v: &Viewer, hwnd: HWND, top: usize) {
 
 fn paint(v: &Viewer, hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
-    // SAFETY: BeginPaint/EndPaint pair; all GDI objects created here are deleted here.
+    // SAFETY: BeginPaint/EndPaint pair; the brushes made here are deleted here; the back
+    // buffer is the window's (`Viewer::back`) and outlives the paint.
     unsafe {
         let hdc = BeginPaint(hwnd, &mut ps);
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
         let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
-        let mem = CreateCompatibleDC(Some(hdc));
-        let bmp = CreateCompatibleBitmap(hdc, w.max(1), h.max(1));
-        let old_bmp = SelectObject(mem, HGDIOBJ(bmp.0));
+        let Some(mem) = v.back.dc(hdc, w, h) else {
+            let _ = EndPaint(hwnd, &ps);
+            return;
+        };
         let c = v.colors;
         let bg = CreateSolidBrush(c.bg);
         FillRect(mem, &rc, bg);
@@ -1583,9 +1593,6 @@ fn paint(v: &Viewer, hwnd: HWND) {
         let _ = TextOutW(mem, 4, h - ch - 2, &s);
         let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
         SelectObject(mem, old_font);
-        SelectObject(mem, old_bmp);
-        let _ = DeleteObject(HGDIOBJ(bmp.0));
-        let _ = DeleteDC(mem);
         let _ = EndPaint(hwnd, &ps);
     }
 }
@@ -2238,9 +2245,17 @@ unsafe fn wnd_proc_unguarded(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             }
             WM_SIZE => {
                 remember_placement(hwnd);
-                // A minimized window has no width to lay out for.
+                // A minimized window has no width to lay out for. While the window keeps
+                // being resized, the Markdown is laid out again once the sizes stop coming:
+                // each width re-wraps the whole document.
                 if wparam.0 != SIZE_MINIMIZED as usize {
-                    v.relayout(text_cols(v, hwnd));
+                    if crate::util::relayout_now(v.relaid_at.get()) {
+                        v.relaid_at.set(Some(std::time::Instant::now()));
+                        v.relayout(text_cols(v, hwnd));
+                    } else {
+                        let ms = crate::util::RELAYOUT_PAUSE.as_millis() as u32;
+                        SetTimer(Some(hwnd), TIMER_RELAYOUT, ms, None);
+                    }
                 }
                 update_scrollbar(v, hwnd);
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -2295,6 +2310,14 @@ unsafe fn wnd_proc_unguarded(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 if v.selecting.replace(false) {
                     let _ = KillTimer(Some(hwnd), TIMER_SCROLL);
                 }
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == TIMER_RELAYOUT => {
+                let _ = KillTimer(Some(hwnd), TIMER_RELAYOUT);
+                v.relaid_at.set(Some(std::time::Instant::now()));
+                v.relayout(text_cols(v, hwnd));
+                update_scrollbar(v, hwnd);
+                redraw(hwnd);
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == TIMER_SCROLL => {

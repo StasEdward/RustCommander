@@ -1,6 +1,10 @@
 //! Small helpers shared by the UI modules.
 
 use windows::Win32::Foundation::{FILETIME, HINSTANCE, SYSTEMTIME};
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, HBITMAP, HDC, HGDIOBJ,
+    SelectObject,
+};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Controls::{LIM_LARGE, LIM_SMALL, LVITEMW, LoadIconMetric};
 use windows::Win32::UI::WindowsAndMessaging::{HICON, MB_ICONERROR, MB_OK, MessageBoxW};
@@ -71,6 +75,89 @@ pub fn fatal_error(text: &str) {
             MB_OK | MB_ICONERROR,
         )
     };
+}
+
+/// How long after one costly re-layout (re-wrapping a document, reflowing a terminal) the
+/// next waits while a window keeps being resized: a drag sends a size for every mouse move.
+pub const RELAYOUT_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Whether a re-layout asked for now is done now (true), or left to a timer that fires once
+/// the sizes stop coming: when the last one was done less than `RELAYOUT_PAUSE` ago. `last`
+/// is when the last one was done.
+pub fn relayout_now(last: Option<std::time::Instant>) -> bool {
+    last.is_none_or(|t| t.elapsed() >= RELAYOUT_PAUSE)
+}
+
+/// The off-screen bitmap a window paints into before one copy to the screen, kept from one
+/// paint to the next. Made anew for every paint it cost a bitmap the size of the window
+/// (8 MB at 1920x1080, 33 MB at 4K) to be allocated and cleared each time; now only when
+/// the window's size changes. It is freed when dropped (with the window's state).
+#[derive(Default)]
+pub struct BackBuffer {
+    kept: std::cell::Cell<Option<Kept>>,
+}
+
+/// The memory DC, its bitmap, what was selected in it before, and the bitmap's size.
+#[derive(Clone, Copy)]
+struct Kept {
+    mem: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    w: i32,
+    h: i32,
+}
+
+impl BackBuffer {
+    /// A memory DC of at least `w` x `h` pixels, compatible with `hdc`, its bitmap selected.
+    /// What was painted into it before is still there. None when GDI cannot make one.
+    pub fn dc(&self, hdc: HDC, w: i32, h: i32) -> Option<HDC> {
+        let (w, h) = (w.max(1), h.max(1));
+        if let Some(k) = self.kept.get()
+            && k.w == w
+            && k.h == h
+        {
+            return Some(k.mem);
+        }
+        self.free();
+        // SAFETY: plain GDI object creation; what is made here is freed in `free`.
+        unsafe {
+            let mem = CreateCompatibleDC(Some(hdc));
+            if mem.is_invalid() {
+                return None;
+            }
+            let bmp = CreateCompatibleBitmap(hdc, w, h);
+            if bmp.is_invalid() {
+                let _ = DeleteDC(mem);
+                return None;
+            }
+            let old = SelectObject(mem, HGDIOBJ(bmp.0));
+            self.kept.set(Some(Kept {
+                mem,
+                bmp,
+                old,
+                w,
+                h,
+            }));
+            Some(mem)
+        }
+    }
+
+    fn free(&self) {
+        if let Some(k) = self.kept.take() {
+            // SAFETY: made in `dc`; the bitmap is selected out before both are deleted.
+            unsafe {
+                SelectObject(k.mem, k.old);
+                let _ = DeleteObject(HGDIOBJ(k.bmp.0));
+                let _ = DeleteDC(k.mem);
+            }
+        }
+    }
+}
+
+impl Drop for BackBuffer {
+    fn drop(&mut self) {
+        self.free();
+    }
 }
 
 /// Copies `text` into the list view's buffer, truncated and NUL-terminated.
@@ -341,6 +428,21 @@ mod tests {
 
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn a_resize_right_after_another_waits() {
+        use std::time::{Duration, Instant};
+        assert!(relayout_now(None), "the first is done at once");
+        assert!(
+            !relayout_now(Some(Instant::now())),
+            "one right after it waits"
+        );
+        let long_ago = Instant::now() - RELAYOUT_PAUSE - Duration::from_millis(1);
+        assert!(
+            relayout_now(Some(long_ago)),
+            "after a pause it is done at once again"
+        );
     }
 
     #[test]

@@ -207,6 +207,8 @@ struct Colors {
 }
 
 struct Compare {
+    /// What `paint` draws into, kept between paints.
+    back: crate::util::BackBuffer,
     a_path: WPath,
     b_path: WPath,
     loaded: OnceCell<Loaded>,
@@ -553,6 +555,7 @@ pub fn open(
     let cancel = Arc::new(AtomicBool::new(false));
     let p = &theme.palette;
     let cmp = Box::new(Compare {
+        back: Default::default(),
         a_path: a.clone(),
         b_path: b.clone(),
         loaded: OnceCell::new(),
@@ -833,7 +836,8 @@ unsafe fn text_at(hdc: HDC, x: i32, cw: i32, col: usize, y: i32, text: &[u16]) {
 
 fn paint(c: &Compare, hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
-    // SAFETY: BeginPaint/EndPaint pair; all GDI objects created here are deleted here.
+    // SAFETY: BeginPaint/EndPaint pair; what is made here is deleted here; the back buffer
+    // is the window's (`Compare::back`) and outlives the paint.
     unsafe {
         let hdc = BeginPaint(hwnd, &mut ps);
         let (w, h) = client_size(hwnd);
@@ -843,9 +847,10 @@ fn paint(c: &Compare, hwnd: HWND) {
             right: w,
             bottom: h,
         };
-        let mem = CreateCompatibleDC(Some(hdc));
-        let bmp = CreateCompatibleBitmap(hdc, w.max(1), h.max(1));
-        let old_bmp = SelectObject(mem, HGDIOBJ(bmp.0));
+        let Some(mem) = c.back.dc(hdc, w, h) else {
+            let _ = EndPaint(hwnd, &ps);
+            return;
+        };
         let k = c.colors;
         fill(mem, &rc, k.bg);
         let old_font = SelectObject(mem, HGDIOBJ(c.font.get().0));
@@ -934,9 +939,6 @@ fn paint(c: &Compare, hwnd: HWND) {
         let _ = TextOutW(mem, 4, h - ch - 2, &s);
         let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
         SelectObject(mem, old_font);
-        SelectObject(mem, old_bmp);
-        let _ = DeleteObject(HGDIOBJ(bmp.0));
-        let _ = DeleteDC(mem);
         let _ = EndPaint(hwnd, &ps);
     }
 }
