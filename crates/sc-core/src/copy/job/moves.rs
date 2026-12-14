@@ -1,5 +1,7 @@
 //! Moving. On one volume with the `*.*` mask, each top-level folder whose target does not
-//! exist yet is renamed in one step. Everything else goes file by file through the lanes:
+//! exist yet is renamed in one step, and that before anything is scanned (`rename_first`):
+//! such a folder is never read, however much it holds, and the summary counts it as one
+//! folder. Everything else goes file by file through the lanes:
 //! renamed on the same volume, copied and then deleted across volumes. At the end, source
 //! folders that are empty are removed, deepest first.
 //!
@@ -15,11 +17,12 @@
 use super::{
     ATTR_DIRECTORY, ATTR_READONLY, BLOCKING_ATTRS, Choice, ConflictInfo, E_ACCESSDENIED,
     E_ALREADY_EXISTS, E_FILE_EXISTS, E_IS_FOLDER, E_SAME_FILE, Fail, Job, JobSpec, Lane, Outcome,
-    SETTABLE_ATTRS, copy_fail, lock, set_attrs, stat,
+    SETTABLE_ATTRS, copy_fail, is_dir, lock, set_attrs, stat,
 };
-use crate::copy::Kind;
+use crate::copy::file::Control;
 use crate::copy::names::{Decision, auto_rename};
 use crate::copy::plan::{Plan, PlanDir, PlanFile, scan};
+use crate::copy::{Kind, Target};
 use crate::mask::MaskSet;
 use crate::path::WPath;
 use crate::sort::starts_with_ignore_case;
@@ -141,7 +144,8 @@ impl Job<'_> {
         self.sh.files_done.fetch_add(files, Ordering::Relaxed);
         self.sh.bytes_passed.fetch_add(bytes, Ordering::Relaxed);
         if moved {
-            lock(&self.totals).files_copied += files;
+            // One item moved; what it holds is not counted as files moved.
+            lock(&self.totals).folders_moved += 1;
         }
     }
 
@@ -499,6 +503,42 @@ pub(super) fn scan_move(spec: &JobSpec, links: &[bool], cancel: &AtomicBool) -> 
     plan.unreadable.extend(linked.unreadable);
     plan.bytes += linked.bytes;
     plan
+}
+
+/// The first step of a move, before anything is scanned: each selected folder that can go
+/// in one rename does. That is a real folder (a folder link has its own rules, see
+/// [`Job::move_link`]) with the `*.*` mask and nothing at its target; a rename to another
+/// volume fails, as does one into a folder that is not there, and such a folder is left
+/// for the job proper like any other. So is everything once the job is cancelled.
+///
+/// Gives the number of folders moved, and the sources left with their `links` flags.
+pub(super) fn rename_first(
+    spec: &JobSpec,
+    links: &[bool],
+    ctl: &Control,
+) -> (u64, Vec<WPath>, Vec<bool>) {
+    // Into a folder that is not there yet nothing can be renamed: the job makes it first,
+    // and asks what to do when it cannot.
+    let ready = spec.mask.is_match_all()
+        && match &spec.target {
+            Target::Into(root) => is_dir(root),
+            Target::As(_) | Target::Mirror { .. } => true,
+        };
+    let mut moved = 0;
+    let (mut rest, mut rest_links) = (Vec::new(), Vec::new());
+    for (source, &link) in spec.sources.iter().zip(links) {
+        let whole = ready && !link && ctl.wait_if_paused() && is_dir(source) && {
+            let target = spec.target.dest_of(source);
+            stat(&target).is_none() && rename(source, &target, false).is_ok()
+        };
+        if whole {
+            moved += 1;
+        } else {
+            rest.push(source.clone());
+            rest_links.push(link);
+        }
+    }
+    (moved, rest, rest_links)
 }
 
 /// What became of a selected folder link on the same volume.

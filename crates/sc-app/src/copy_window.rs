@@ -294,7 +294,13 @@ pub(crate) fn summary_text(kind: Kind, s: &Summary, msg: &dyn Fn(i32) -> String)
         Kind::Copy => "Copied",
         Kind::Move => "Moved",
     };
-    let files = plural(s.files_copied, "file", "files");
+    // Folders moved whole were never looked into: they are named as folders, not as the
+    // number of files in them.
+    let files = match (s.folders_moved, plural(s.files_copied, "file", "files")) {
+        (0, files) => files,
+        (n, _) if s.files_copied == 0 => plural(n, "folder", "folders"),
+        (n, files) => format!("{} and {files}", plural(n, "folder", "folders")),
+    };
     let mut out = match s.state {
         JobState::Cancelled if !s.windows_copy.is_empty() => {
             format!("Handed over to Windows copy. {past} {files}.")
@@ -1690,6 +1696,7 @@ mod tests {
         Summary {
             state,
             files_copied: 3,
+            folders_moved: 0,
             skipped: Vec::new(),
             failed: Vec::new(),
             links_not_copied: Vec::new(),
@@ -1855,6 +1862,19 @@ mod tests {
             summary_text(Kind::Copy, &one, &|_| String::new()),
             "Cancelled. Copied 1 file."
         );
+    }
+
+    #[test]
+    fn folders_moved_whole_are_named_as_folders() {
+        let text = |folders, files| {
+            let mut s = summary(JobState::Done);
+            (s.folders_moved, s.files_copied) = (folders, files);
+            summary_text(Kind::Move, &s, &|_| String::new())
+        };
+        assert_eq!(text(0, 3), "Moved 3 files.");
+        assert_eq!(text(1, 0), "Moved 1 folder.");
+        assert_eq!(text(2, 5), "Moved 2 folders and 5 files.");
+        assert_eq!(text(1234, 1), "Moved 1,234 folders and 1 file.");
     }
 
     #[test]

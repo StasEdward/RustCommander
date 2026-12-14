@@ -200,6 +200,9 @@ pub struct Summary {
     /// Files copied, or moved for a move. A moved file whose source could not be deleted
     /// counts here too, and its source is also listed in `skipped` or `failed`.
     pub files_copied: u64,
+    /// Folders (and folder links) moved whole, each by one rename. What they hold was not
+    /// looked at and is not in `files_copied`.
+    pub folders_moved: u64,
     /// Files and folders the user chose to skip (conflict or error answers).
     pub skipped: Vec<WPath>,
     /// Items skipped without a question: after "Skip all" on an error, a selected item or
@@ -518,6 +521,7 @@ fn empty_summary() -> Summary {
     Summary {
         state: JobState::Done,
         files_copied: 0,
+        folders_moved: 0,
         skipped: Vec::new(),
         failed: Vec::new(),
         links_not_copied: Vec::new(),
@@ -761,6 +765,24 @@ fn run_job_listing(
             }
         },
         None => None,
+    };
+    // A move, before anything is scanned: what can go in one rename goes now. A tree of
+    // any size is then moved at once and never read; only the rest is planned.
+    let rest;
+    let (spec, links) = if moving {
+        // Running, not scanning: this is the job's work already, and it waits while the
+        // job is paused, which only a running job shows.
+        *lock(&sh.state) = JobState::Running;
+        let (moved, sources, links) = moves::rename_first(spec, &links, &sh.ctl);
+        *lock(&sh.state) = JobState::Scanning;
+        summary.folders_moved = moved;
+        rest = JobSpec {
+            sources,
+            ..spec.clone()
+        };
+        (&rest, links)
+    } else {
+        (spec, links)
     };
     // What cannot be read is listed in the plan and reported as failed; the rest goes on.
     let plan = if let Some((a, index)) = &archive {
@@ -1330,6 +1352,8 @@ struct Queues {
 #[derive(Default)]
 struct Totals {
     files_copied: u64,
+    /// Top-level folders and folder links renamed whole.
+    folders_moved: u64,
     skipped: Vec<WPath>,
     failed: Vec<(WPath, i32)>,
     /// Sources of the copied files; filled only with `Job::list_copied`.
@@ -2198,6 +2222,7 @@ impl<'a> Job<'a> {
     fn finish(&self, mut summary: Summary) -> Summary {
         let totals = std::mem::take(&mut *lock(&self.totals));
         summary.files_copied = totals.files_copied;
+        summary.folders_moved += totals.folders_moved;
         summary.skipped = totals.skipped;
         // What the scan could not read first, unless it moved with its item in one rename.
         summary.failed =
@@ -3369,6 +3394,111 @@ mod tests {
         assert_eq!(out.summary.windows_copy, vec![t.w("src\\C")]);
     }
 
+    #[test]
+    fn folders_free_to_go_are_renamed_before_anything_is_scanned() {
+        let t = Tmp::new("mv_rename_first");
+        t.file("src\\A\\one.txt", b"1");
+        t.file("src\\A\\deep\\two.txt", b"22");
+        t.file("src\\B\\new.txt", b"new");
+        t.file("src\\f.txt", b"f");
+        junction(&t.path("src\\L"), &t.dir("real"));
+        t.file("dst\\B\\old.txt", b"old");
+        let sources = vec![
+            t.w("src\\A"),
+            t.w("src\\B"),
+            t.w("src\\f.txt"),
+            t.w("src\\L"),
+        ];
+        let links = [false, false, false, true];
+        let ctl = Control::default();
+        let spec = move_spec(sources.clone(), t.w("dst"), OverwriteMode::Ask, "*.*");
+        // Only matching files move with another mask: nothing goes whole.
+        let masked = move_spec(sources.clone(), t.w("dst"), OverwriteMode::Ask, "*.txt");
+        assert_eq!(moves::rename_first(&masked, &links, &ctl).0, 0);
+        // Into a folder that is not there yet: the job makes it first.
+        let nowhere = move_spec(sources.clone(), t.w("none"), OverwriteMode::Ask, "*.*");
+        assert_eq!(moves::rename_first(&nowhere, &links, &ctl).0, 0);
+        assert!(t.path("src\\A").exists() && !t.path("none").exists());
+
+        let (moved, rest, rest_links) = moves::rename_first(&spec, &links, &ctl);
+        assert_eq!(
+            moved, 1,
+            "A; B has a folder in its way, f.txt is a file, L a link"
+        );
+        assert_eq!(rest, [t.w("src\\B"), t.w("src\\f.txt"), t.w("src\\L")]);
+        assert_eq!(rest_links, [false, false, true]);
+        assert!(!t.path("src\\A").exists());
+        assert_eq!(
+            tree_files(&t.path("dst\\A")),
+            [
+                ("deep\\two.txt".to_string(), b"22".to_vec()),
+                ("one.txt".to_string(), b"1".to_vec())
+            ]
+        );
+        assert!(t.path("src\\B\\new.txt").exists(), "left for the job");
+        // A cancelled job renames nothing more.
+        t.file("src\\C\\c.txt", b"c");
+        ctl.cancel();
+        let again = move_spec(vec![t.w("src\\C")], t.w("dst"), OverwriteMode::Ask, "*.*");
+        assert_eq!(moves::rename_first(&again, &[false], &ctl).0, 0);
+        assert!(t.path("src\\C\\c.txt").exists());
+    }
+
+    #[test]
+    fn a_move_counts_whole_folders_apart_from_files() {
+        let t = Tmp::new("mv_counts");
+        t.file("src\\A\\one.txt", b"1");
+        t.file("src\\A\\deep\\two.txt", b"22");
+        t.file("src\\B\\new.txt", b"new");
+        t.file("src\\f.txt", b"f");
+        t.file("dst\\B\\old.txt", b"old");
+        let sources = vec![t.w("src\\A"), t.w("src\\B"), t.w("src\\f.txt")];
+        let out = run(
+            move_spec(sources, t.w("dst"), OverwriteMode::Ask, "*.*"),
+            no_questions,
+        );
+        assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        assert_eq!(out.summary.folders_moved, 1, "A, in one rename");
+        assert_eq!(
+            out.summary.files_copied, 2,
+            "B's file, merged in, and f.txt"
+        );
+        assert!(out.summary.failed.is_empty() && out.summary.skipped.is_empty());
+        let mut names = all_names(&t.path("dst"));
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "A", "B", "deep", "f.txt", "new.txt", "old.txt", "one.txt", "two.txt"
+            ]
+        );
+        assert!(all_names(&t.path("src")).is_empty(), "nothing stays behind");
+    }
+
+    #[test]
+    fn a_move_of_folders_alone_ends_done() {
+        let t = Tmp::new("mv_only_folders");
+        t.file("src\\A\\one.txt", b"1");
+        t.dir("src\\E");
+        t.dir("dst");
+        let out = run(
+            move_spec(
+                vec![t.w("src\\A"), t.w("src\\E")],
+                t.w("dst"),
+                OverwriteMode::Ask,
+                "*.*",
+            ),
+            no_questions,
+        );
+        assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        assert_eq!(
+            (out.summary.folders_moved, out.summary.files_copied),
+            (2, 0)
+        );
+        assert_eq!(std::fs::read(t.path("dst\\A\\one.txt")).unwrap(), b"1");
+        assert!(t.path("dst\\E").is_dir() && all_names(&t.path("src")).is_empty());
+    }
+
     fn move_spec(sources: Vec<WPath>, into: WPath, mode: OverwriteMode, mask: &str) -> JobSpec {
         JobSpec {
             kind: Kind::Move,
@@ -3926,7 +4056,11 @@ mod tests {
         let out = drive(&h, &rx, no_questions);
 
         assert_eq!(out.summary.state, JobState::Done);
-        assert_eq!(out.summary.files_copied, 1000);
+        assert_eq!(
+            (out.summary.folders_moved, out.summary.files_copied),
+            (1, 0),
+            "one folder, whose files were never counted"
+        );
         assert_eq!(ids_in("dst"), before, "every file renamed, none copied");
         assert!(!t.path("src\\big").exists());
         let names = all_names(&t.path("dst\\big"));
@@ -3940,9 +4074,10 @@ mod tests {
             Some(id),
             "renamed, not copied"
         );
+        // Nothing was scanned, so there are no files to count in the progress either.
         let p = h.progress();
-        assert_eq!((p.files_done, p.files_total), (1000, 1000));
-        assert_eq!((p.bytes_done, p.bytes_total), (999 * 4 + 4, 999 * 4 + 4));
+        assert_eq!((p.files_done, p.files_total), (0, 0));
+        assert_eq!((p.bytes_done, p.bytes_total), (0, 0));
     }
 
     #[test]
@@ -3973,7 +4108,8 @@ mod tests {
         assert_eq!(out.conflicts[0].source, t.w("src\\a\\x.txt"));
         assert_eq!(out.summary.state, JobState::Done);
         assert_eq!(out.summary.skipped, vec![t.w("src\\a\\x.txt")]);
-        assert_eq!(out.summary.files_copied, 3);
+        assert_eq!(out.summary.files_copied, 2, "y and z, merged into dst\\a");
+        assert_eq!(out.summary.folders_moved, 1, "b, in one rename");
         assert_eq!(std::fs::read(t.path("dst\\a\\x.txt")).unwrap(), b"old x");
         assert_eq!(std::fs::read(t.path("dst\\a\\y.txt")).unwrap(), b"y");
         assert_eq!(std::fs::read(t.path("dst\\a\\sub\\z.txt")).unwrap(), b"z");
