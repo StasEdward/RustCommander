@@ -24,6 +24,7 @@ BEGIN
       VALUE "FileDescription",  "Rust Commander file manager"
       VALUE "FileVersion",      "0.1.0.0"
       VALUE "InternalName",     "RustCommander"
+      VALUE "LegalCopyright",   "Copyright (c) 2026 Stas Edward"
       VALUE "OriginalFilename", "RustCommander.exe"
       VALUE "ProductName",      "Rust Commander"
       VALUE "ProductVersion",   "0.1.0.0"

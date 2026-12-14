@@ -18,8 +18,12 @@
 #   - Third-party actions are pinned by commit SHA (the tag is in the comment): a moved tag
 #     cannot change what runs with the release token. Update them by SHA in a PR.
 #   - The Rust release comes from rust-toolchain.toml.
-#   - The exe is not code-signed (no certificate); the release carries a SHA-256 file and a
-#     build provenance attestation: `gh attestation verify <zip> --repo StasEdward/RustCommander`.
+#   - The exe is code-signed through SignPath (free for open source, certificate by SignPath
+#     Foundation) once the repository variable SIGNPATH_ORGANIZATION_ID is set; until then it
+#     is not signed. Each signing request waits for a manual approval in SignPath. Setup:
+#     docs/code-signing.md.
+#   - The release carries a SHA-256 file and a build provenance attestation:
+#     `gh attestation verify <zip> --repo StasEdward/RustCommander`.
 
 name: Build and release
 
@@ -91,6 +95,7 @@ jobs:
       contents: write # the tag and the GitHub Release
       id-token: write # the build provenance attestation
       attestations: write
+      actions: read # SignPath fetches the unsigned exe from this run's artifacts
     defaults:
       run:
         shell: pwsh
@@ -174,6 +179,53 @@ jobs:
           if ($text -match '(?i)vcruntime140') { throw 'The exe imports VCRUNTIME140.dll (static CRT expected)' }
           "{0:N0} bytes, file version {1}" -f (Get-Item $exe).Length, (Get-Item $exe).VersionInfo.FileVersion
 
+      # Code signing (docs/code-signing.md). Off until the repository variable
+      # SIGNPATH_ORGANIZATION_ID is set. SignPath takes the exe from this run's artifacts,
+      # checks that it was built here and that its product name and version are the ones
+      # below, and signs it once an approver has approved the request in SignPath: the job
+      # waits for that (up to 5 hours; then it fails and no release is made, and the run
+      # can be re-run).
+      - name: Upload the unsigned exe for signing
+        id: unsigned
+        if: steps.version.outputs.exists != 'true' && vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: RustCommander-unsigned-${{ github.run_attempt }} # a re-run uploads anew
+          path: target/x86_64-pc-windows-msvc/release/RustCommander.exe
+          if-no-files-found: error
+
+      - name: Sign the exe (SignPath, waits for approval)
+        if: steps.unsigned.outcome == 'success'
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          # The product version in the exe's version resource (app.rc, stamped above).
+          parameters: |
+            version: "${{ steps.version.outputs.version }}.0"
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 18000
+          output-artifact-directory: signed
+
+      - name: Put the signed exe in place
+        if: steps.unsigned.outcome == 'success'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = 'target/x86_64-pc-windows-msvc/release/RustCommander.exe'
+          $signed = Get-ChildItem signed -Recurse -Filter RustCommander.exe | Select-Object -First 1
+          if (-not $signed) { throw 'The signed artifact holds no RustCommander.exe' }
+          $sig = Get-AuthenticodeSignature $signed.FullName
+          if ($sig.Status -ne 'Valid') { throw "Signature not valid: $($sig.Status) $($sig.StatusMessage)" }
+          $want = (Get-Item $exe).VersionInfo.FileVersion
+          $got = (Get-Item $signed.FullName).VersionInfo.FileVersion
+          if ($got -ne $want) { throw "Signed exe has file version $got, expected $want" }
+          Copy-Item $signed.FullName $exe -Force
+          "Signed by: $($sig.SignerCertificate.Subject)"
+          "Timestamp: $($sig.TimeStamperCertificate.Subject)"
+
       - name: Package
         id: package
         if: steps.version.outputs.exists != 'true'
@@ -203,9 +255,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
           ZIP: ${{ steps.package.outputs.zip }}
+          SIGNED: ${{ steps.unsigned.outcome == 'success' }}
         run: |
+          $notes = if ($env:SIGNED -eq 'true') {
+            # SignPath Foundation asks for this on the download page.
+            "Free code signing provided by [SignPath.io](https://about.signpath.io), " +
+            "certificate by [SignPath Foundation](https://signpath.org). " +
+            "[Code signing policy](https://github.com/$env:GITHUB_REPOSITORY#code-signing-policy)"
+          } else {
+            "This build is not code-signed. " +
+            "[Code signing policy](https://github.com/$env:GITHUB_REPOSITORY#code-signing-policy)"
+          }
+          # --notes goes before the generated notes.
           gh release create $env:TAG $env:ZIP "$env:ZIP.sha256" `
             --repo $env:GITHUB_REPOSITORY `
             --target $env:GITHUB_SHA `
             --title "Rust Commander $env:TAG" `
+            --notes $notes `
             --generate-notes

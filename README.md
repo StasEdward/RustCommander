@@ -228,7 +228,8 @@ Every push to `main` (normally a merged pull request) runs the
 [Build and release](.github/workflows/release.yml) workflow: clippy, tests, a static-CRT release
 build, then a new tag and a GitHub Release with `RustCommander-vX.Y.Z-windows-x64.zip`
 (exe, README, LICENSE) and its SHA-256 checksum. Download builds from the
-[Releases](../../releases) page.
+[Releases](../../releases) page. Once SignPath is set up, the exe is code-signed before it is
+packaged (see [Code signing policy](#code-signing-policy)).
 
 The version is bumped automatically: the patch number of the latest `vX.Y.Z` tag plus one.
 To bump the minor or major version, raise `version` in `[workspace.package]` of the root
@@ -350,6 +351,31 @@ Planned or not done yet:
 - Configurable fonts, colors and hotkeys.
 - Passwords for zip and 7z; writing into 7z and tar; packing new archives.
 - FTP, multi-rename, checksums.
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
+[SignPath Foundation](https://signpath.org).
+
+Release builds are signed by the [release workflow](.github/workflows/release.yml) from this
+repository's source, on GitHub-hosted runners, once SignPath signing is set up for the
+repository; each release's notes say whether its exe is signed. Earlier releases (up to the
+first signed one) are not signed. How it works: [docs/code-signing.md](docs/code-signing.md).
+
+Team roles:
+- Committers and reviewers: [StasEdward](https://github.com/StasEdward) (owner). Changes from
+  anyone else come as pull requests and are reviewed before they are merged.
+- Approvers (each signing request is approved by hand in SignPath):
+  [StasEdward](https://github.com/StasEdward).
+
+Privacy policy: this program will not transfer any information to other networked systems
+unless specifically requested by the user or the person installing or operating it, with one
+exception: release builds ask GitHub (`api.github.com`) for the list of this project's
+releases a few seconds after start, at most once a day, to offer updates. The request carries
+no information about the user, the computer or its files: only the user agent
+`RustCommander/<version>`, and GitHub sees the address it comes from. *Configuration > Options >
+Check for updates at startup* turns it off. Connections to SSH servers, network shares and
+other computers are made only when the user opens them.
 
 ## License
 
