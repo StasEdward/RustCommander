@@ -149,3 +149,23 @@ Same dev PC. Release build of `crates/sc-core/examples/archive_bench.rs zipwrite
 - A rewrite costs one read and one write of the archive, so adding to a large zip takes as long as copying it. With many entries the per-entry work (central directory, local headers) dominates: 10,000 entries take about 8 us each.
 - Warm cache, one machine, 3 runs.
 - Release exe: 4,588,032 bytes before (commit fe1f69d, the branch point), 5,013,504 bytes after (+425,472 bytes, +9%). The growth is the zip writer with its deflate compressor and the write paths in the copy engine and the UI.
+
+## Build profile (2026-12-14)
+Same dev PC, `lto = "fat"`, `codegen-units = 1`, `panic = "unwind"`, static CRT. The exe was built with each profile; the speeds are a scratch benchmark of the hot paths built the same way (median of 3 inside one run, warm cache, so differences of a few percent are noise). "hot at 3" keeps `sc-core` and the decompressors and checksums (`zlib-rs`, `flate2`, `lzma-rust2`, `libbz2-rs-sys`, `deflate64`, `crc32fast`, `memchr`, `sha2`, `aes`, `blake2s_simd`) at `opt-level = 3`.
+
+| | 3 everywhere | `s` everywhere | `s`, hot at 3 | `z`, hot at 3 |
+|---|---|---|---|---|
+| exe, bytes | 7,221,248 | 5,753,344 (−20.3%) | 6,215,168 (−13.9%) | 5,818,880 (−19.4%) |
+| sort 300,000 names by name / ext / size, ms | 93 / 119 / 30 | 89 / 109 / 28 | 86 / 110 / 29 | 95 / 111 / 31 |
+| content search without case, ASCII text in Cyrillic text / binary, MB/s | 4,026 / 3,436 | 1,635 / 1,557 | 4,005 / 3,288 | 4,060 / 3,447 |
+| the same, Cyrillic text in Cyrillic text / binary, MB/s | 1,648 / 227 | 1,480 / 223 | 1,645 / 217 | 1,596 / 217 |
+| extract 128 MiB from a zip (deflate), MiB/s | 268 | 251 | 267 | 247 |
+| extract 64 MiB from a 7z (LZMA2), MiB/s | 46 | 39 | 43 | 42 |
+| extract 128 MiB from a RAR5, MiB/s | 377 | 356 | 364 | 316 |
+| list a 256 MiB tar.gz, ms | 659 | 739 | 690 | 677 |
+| index a zip of 200,000 entries, ms | 428 | 433 | 405 | 406 |
+
+- The release profile is now "`s`, hot at 3": a megabyte less for no speed that shows here. `release-small` is "`z`, hot at 3".
+- `s` everywhere loses the vectorized folding of the content search and some LZMA and gzip speed.
+- Where the exe's bytes are (linker map of the profile before): about 1.7 MB is unwinding (cleanup code, `.xdata`, `.pdata`), the price of `panic = "unwind"`; `rars` 0.94 MB; the program itself 0.79 MB; `sc-core` 0.47 MB; `core`, `std` and `alloc` 1.08 MB. `panic = "abort"` would give 5.4 MB at opt-level 3 and is not taken, for the reason given at the profile.
+- Not measured: the speed of the window code itself (painting, the terminal, Markdown), which is now built for size.

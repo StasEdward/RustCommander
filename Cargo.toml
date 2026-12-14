@@ -23,7 +23,10 @@ unsafe_op_in_unsafe_fn = "deny"
 undocumented_unsafe_blocks = "warn"
 
 [profile.release]
-opt-level = 3          # speed first; compare with release-small later
+# Size first, except for the code whose speed a user waits on (the packages below): that
+# keeps the exe 14% smaller at no speed that could be measured (docs/metrics.md, "Build
+# profile"). `s` everywhere would save another 6% and cost 60% of the content search.
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 # unwind, not abort: a panic in a worker (an archive decoder on hostile input) is caught
@@ -32,7 +35,33 @@ panic = "unwind"
 strip = "symbols"
 debug = false
 
-# Optional comparison profile: cargo build --profile release-small
+# What runs hot: listing, sorting, searching and the copy engine (sc-core), and the
+# decompressors and checksums behind archives.
+[profile.release.package.sc-core]
+opt-level = 3
+[profile.release.package.zlib-rs]
+opt-level = 3
+[profile.release.package.flate2]
+opt-level = 3
+[profile.release.package.lzma-rust2]
+opt-level = 3
+[profile.release.package.libbz2-rs-sys]
+opt-level = 3
+[profile.release.package.deflate64]
+opt-level = 3
+[profile.release.package.crc32fast]
+opt-level = 3
+[profile.release.package.memchr]
+opt-level = 3
+[profile.release.package.sha2]
+opt-level = 3
+[profile.release.package.aes]
+opt-level = 3
+[profile.release.package.blake2s_simd]
+opt-level = 3
+
+# Optional comparison profile: cargo build --profile release-small. The packages above
+# stay at 3 in it too; it is 6% smaller again and unpacks zip and RAR 8-16% slower.
 [profile.release-small]
 inherits = "release"
 opt-level = "z"
