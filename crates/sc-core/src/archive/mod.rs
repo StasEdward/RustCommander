@@ -378,6 +378,22 @@ pub fn split_location(
 }
 
 /// Opens a file for reading through the `\\?\` form, so long paths work.
+/// Read buffer of a pass through a whole archive front to back (a compressed tar, a 7z, a
+/// rewrite of a zip). The default 8 KB means one `ReadFile` call per 8 KB: a zip rewrite,
+/// which mostly copies, was 13% faster with this; listing a tar.gz and unpacking a 7z,
+/// which wait on their decompressor, were the same (docs/metrics.md). Not for readers that
+/// seek to an entry and read a little: a seek drops the buffer, and refilling a large one
+/// there reads more than is wanted.
+pub(crate) const PASS_BUFFER: usize = 256 << 10;
+
+/// `path` opened for one pass from its start to its end, with a `PASS_BUFFER` buffer.
+pub(crate) fn open_pass(path: &WPath) -> std::io::Result<std::io::BufReader<std::fs::File>> {
+    Ok(std::io::BufReader::with_capacity(
+        PASS_BUFFER,
+        open_read(path)?,
+    ))
+}
+
 pub(crate) fn open_read(path: &WPath) -> std::io::Result<std::fs::File> {
     let wide = path.to_extended();
     let os = String::from_utf16_lossy(&wide[..wide.len().saturating_sub(1)]);

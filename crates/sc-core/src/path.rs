@@ -261,8 +261,12 @@ impl WPath {
 
     /// Appends one component (a file or directory name, no separators).
     pub fn join(&self, name: &[u16]) -> WPath {
-        let mut out = self.0.clone();
-        if out.last() != Some(&BACKSLASH) {
+        // Sized exactly: a clone and a push would double the capacity, and these paths are
+        // kept by the thousand (copy plans, search hits).
+        let sep = self.0.last() != Some(&BACKSLASH);
+        let mut out = Vec::with_capacity(self.0.len() + usize::from(sep) + name.len());
+        out.extend_from_slice(&self.0);
+        if sep {
             out.push(BACKSLASH);
         }
         out.extend_from_slice(name);
@@ -271,15 +275,15 @@ impl WPath {
 
     /// Full path with the `\\?\` prefix, NUL-terminated, for file APIs.
     pub fn to_extended(&self) -> Vec<u16> {
-        let mut out: Vec<u16> = if self.is_unc() {
-            let mut v: Vec<u16> = r"\\?\UNC".encode_utf16().collect();
-            v.extend_from_slice(&self.0[1..]); // keep one leading backslash
-            v
+        // One allocation of the final size: this runs before every file API call.
+        let (prefix, rest) = if self.is_unc() {
+            (r"\\?\UNC", &self.0[1..]) // keep one leading backslash
         } else {
-            let mut v: Vec<u16> = r"\\?\".encode_utf16().collect();
-            v.extend_from_slice(&self.0);
-            v
+            (r"\\?\", &self.0[..])
         };
+        let mut out = Vec::with_capacity(prefix.len() + rest.len() + 1);
+        out.extend(prefix.encode_utf16());
+        out.extend_from_slice(rest);
         out.push(0);
         out
     }
@@ -416,6 +420,22 @@ mod tests {
         assert_eq!(String::from_utf16_lossy(&pat), "\\\\?\\C:\\*\0");
         let pat = p(r"\\s\sh\d").to_search_pattern();
         assert_eq!(String::from_utf16_lossy(&pat), "\\\\?\\UNC\\s\\sh\\d\\*\0");
+    }
+
+    #[test]
+    fn joined_paths_carry_no_spare_capacity() {
+        for (dir, name) in [
+            (r"C:\some\folder", "file.txt"),
+            (r"C:\", "x"),
+            (r"\\s\sh", "x"),
+        ] {
+            let joined = p(dir).join(&w(name));
+            assert_eq!(joined.0.capacity(), joined.0.len(), "{dir} + {name}");
+        }
+        for path in [r"C:\some\folder", r"\\s\sh\d"] {
+            let ext = p(path).to_extended();
+            assert_eq!(ext.capacity(), ext.len(), "{path}");
+        }
     }
 
     #[test]

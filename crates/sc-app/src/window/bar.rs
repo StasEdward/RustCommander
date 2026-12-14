@@ -156,6 +156,8 @@ pub(super) struct ButtonBar {
     mark: Cell<Option<usize>>,
     tracking: Cell<bool>,
     drop_reg: RefCell<Option<DropRegistration>>,
+    /// The width, height and DPI the bar was last placed for (`layout_bar`).
+    placed: Cell<(i32, i32, u32)>,
 }
 
 impl ButtonBar {
@@ -178,6 +180,7 @@ impl ButtonBar {
             mark: Cell::new(None),
             tracking: Cell::new(false),
             drop_reg: RefCell::new(None),
+            placed: Cell::new((0, 0, 0)),
         }
     }
 }
@@ -314,6 +317,14 @@ impl MainWindow {
             return;
         }
         let height = self.bar_height();
+        // The window is laid out again for every step of a splitter drag, which changes
+        // nothing here: the bar is moved, its tooltip told the buttons' places and all of
+        // it repainted only when its own size or scale changed. (New buttons go through
+        // `bar_changed`.)
+        let place = (width, height, self.dpi());
+        if self.bar.placed.replace(place) == place {
+            return;
+        }
         // SAFETY: valid child HWND.
         unsafe {
             if height > 0 {
@@ -380,7 +391,7 @@ impl MainWindow {
         self.load_bar_icons();
         self.update_bar_tips();
         invalidate(self.bar.hwnd.get());
-        let _ = self.save_settings(); // a failure is shown by save_settings
+        self.save_settings_soon(); // a failure is shown when it is known
     }
 
     /// Reads the icons of all buttons (again: the buttons or the DPI changed).
@@ -860,7 +871,7 @@ impl MainWindow {
             s.show_button_bar = !s.show_button_bar;
         }
         self.layout();
-        let _ = self.save_settings(); // a failure is shown by save_settings
+        self.save_settings_soon(); // a failure is shown when it is known
     }
 
     /// The button editor.

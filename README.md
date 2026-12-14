@@ -73,7 +73,9 @@ RAR archives, the files of SSH servers, and consoles.
   `fd` on a full system drive in our measurements (see [docs/metrics.md](docs/metrics.md)).
   Results can be opened in a panel as a tab.
 - **Viewer** (F3): text and hex modes. It is memory-mapped, so large files open instantly, and
-  it can open files that another program has open for writing. The mouse selects (a double
+  it can open files that another program has open for writing. A file on a network share or
+  a removable disk is read in the background: its window opens at once and fills in when the
+  read ends, so a slow disk does not hold up the panels. The mouse selects (a double
   click selects a word), as do Shift+arrows; Ctrl+A selects all and Ctrl+C copies, in hex mode
   as hex digits. Markdown files (`.md`, up to 8 MB) open rendered: headings, emphasis, lists,
   code, links, quotes and tables, wrapped to the window, in the same monospace font; M shows

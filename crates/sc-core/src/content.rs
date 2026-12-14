@@ -17,6 +17,8 @@ pub const CHUNK: usize = 1 << 20;
 
 pub struct ContentMatcher {
     case_sensitive: bool,
+    /// The text is plain ASCII: folding the ASCII bytes of UTF-8 data is then enough.
+    ascii: bool,
     utf8: Finder<'static>,
     utf16: Finder<'static>,
     /// Bytes kept from the end of a chunk (even, so UTF-16 alignment is preserved).
@@ -52,6 +54,7 @@ impl ContentMatcher {
         let overlap = (n8.len().max(n16.len()) + 8).next_multiple_of(2);
         Some(ContentMatcher {
             case_sensitive,
+            ascii: text.is_ascii(),
             utf8: Finder::new(&n8).into_owned(),
             utf16: Finder::new(&n16).into_owned(),
             overlap,
@@ -67,8 +70,12 @@ impl ContentMatcher {
         cancel: &AtomicBool,
     ) -> std::io::Result<bool> {
         let Scratch { buf, fold8, fold16 } = scratch;
-        buf.clear();
-        buf.resize(CHUNK + self.overlap, 0);
+        // Not cleared: zeroing a megabyte for every file costs more than reading a small
+        // one. What an earlier file left behind lies past `filled` and is never looked at.
+        let want = CHUNK + self.overlap;
+        if buf.len() != want {
+            buf.resize(want, 0);
+        }
         let mut filled = 0usize; // bytes valid in buf
         let mut buf_offset = 0u64; // file offset of buf[0]
         loop {
@@ -83,9 +90,19 @@ impl ContentMatcher {
             let found = if self.case_sensitive {
                 self.utf8.find(data).is_some() || self.utf16.find(data).is_some()
             } else {
-                fold_utf8(data, fold8);
-                fold_utf16(data, usize::from(odd_start), fold16);
-                self.utf8.find(fold8).is_some() || self.utf16.find(fold16).is_some()
+                if self.ascii {
+                    // No byte of a multi-byte sequence is below 0x80 before or after
+                    // folding, so an ASCII needle matches the same places either way.
+                    fold8.clear();
+                    fold8.extend_from_slice(data);
+                    fold8.make_ascii_lowercase();
+                } else {
+                    fold_utf8(data, fold8);
+                }
+                self.utf8.find(fold8).is_some() || {
+                    fold_utf16(data, usize::from(odd_start), fold16);
+                    self.utf16.find(fold16).is_some()
+                }
             };
             if found {
                 return Ok(true);
@@ -136,11 +153,35 @@ fn lower_same_len(c: char) -> Option<char> {
     Some(l)
 }
 
+/// `lower_same_len` for every UTF-16 unit, ASCII included (a unit that has no such
+/// lowercase, or is half of a surrogate pair, maps to itself). Folding a megabyte of data
+/// asks half a million times; the Unicode tables behind `to_lowercase` are too slow for that.
+fn fold_table() -> &'static [u16; 0x1_0000] {
+    static TABLE: std::sync::OnceLock<Box<[u16; 0x1_0000]>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t: Box<[u16; 0x1_0000]> = vec![0u16; 0x1_0000].try_into().expect("64K units");
+        for (u, slot) in t.iter_mut().enumerate() {
+            let u = u as u16;
+            *slot = if u < 0x80 {
+                u16::from((u as u8).to_ascii_lowercase())
+            } else {
+                match char::from_u32(u32::from(u)).and_then(lower_same_len) {
+                    Some(l) if (l as u32) <= 0xFFFF => l as u16,
+                    _ => u,
+                }
+            };
+        }
+        t
+    })
+}
+
 /// Same-length case folding of UTF-8 bytes into `out`. Invalid or incomplete sequences
 /// are copied unchanged.
 pub fn fold_utf8(src: &[u8], out: &mut Vec<u8>) {
+    let table = fold_table();
     out.clear();
     out.extend_from_slice(src);
+    let cont = |b: u8| b & 0xC0 == 0x80;
     let mut i = 0;
     while i < out.len() {
         let b = out[i];
@@ -161,14 +202,56 @@ pub fn fold_utf8(src: &[u8], out: &mut Vec<u8>) {
         if i + len > out.len() {
             break; // incomplete at the end: the next chunk's overlap re-folds it
         }
-        match std::str::from_utf8(&out[i..i + len]) {
-            Ok(s) => {
-                if let Some(l) = s.chars().next().and_then(lower_same_len) {
-                    l.encode_utf8(&mut out[i..i + len]);
+        match len {
+            2 => {
+                let b1 = out[i + 1];
+                if !cont(b1) {
+                    i += 1;
+                    continue;
                 }
-                i += len;
+                let c = (u16::from(b & 0x1F) << 6) | u16::from(b1 & 0x3F);
+                let l = table[usize::from(c)];
+                if l != c {
+                    // Same encoded length, so still two bytes.
+                    out[i] = 0xC0 | (l >> 6) as u8;
+                    out[i + 1] = 0x80 | (l & 0x3F) as u8;
+                }
+                i += 2;
             }
-            Err(_) => i += 1,
+            3 => {
+                let (b1, b2) = (out[i + 1], out[i + 2]);
+                // As `str::from_utf8` has it: no overlong forms, no surrogates.
+                let b1_ok = match b {
+                    0xE0 => (0xA0..=0xBF).contains(&b1),
+                    0xED => (0x80..=0x9F).contains(&b1),
+                    _ => cont(b1),
+                };
+                if !b1_ok || !cont(b2) {
+                    i += 1;
+                    continue;
+                }
+                let c = (u16::from(b & 0x0F) << 12)
+                    | (u16::from(b1 & 0x3F) << 6)
+                    | u16::from(b2 & 0x3F);
+                let l = table[usize::from(c)];
+                if l != c {
+                    // Same encoded length, so still three bytes.
+                    out[i] = 0xE0 | (l >> 12) as u8;
+                    out[i + 1] = 0x80 | ((l >> 6) & 0x3F) as u8;
+                    out[i + 2] = 0x80 | (l & 0x3F) as u8;
+                }
+                i += 3;
+            }
+            // Outside the BMP: rare, and the table does not reach it.
+            _ => match std::str::from_utf8(&out[i..i + len]) {
+                Ok(s) => {
+                    if let Some(l) = s.chars().next().and_then(lower_same_len) {
+                        l.encode_utf8(&mut out[i..i + len]);
+                    }
+                    i += len;
+                }
+                Err(_) => i += 1,
+            },
         }
     }
 }
@@ -176,23 +259,14 @@ pub fn fold_utf8(src: &[u8], out: &mut Vec<u8>) {
 /// Same-length case folding of UTF-16LE bytes into `out`. `start` is 1 when the data
 /// begins at an odd file offset (that first byte is copied as-is).
 pub fn fold_utf16(src: &[u8], start: usize, out: &mut Vec<u8>) {
+    let table = fold_table();
     out.clear();
     out.extend_from_slice(src);
-    let mut i = start;
-    while i + 1 < out.len() {
-        let u = u16::from_le_bytes([out[i], out[i + 1]]);
-        let l = if u < 0x80 {
-            (u as u8).to_ascii_lowercase() as u16
-        } else {
-            match char::from_u32(u as u32).and_then(lower_same_len) {
-                Some(l) if (l as u32) <= 0xFFFF => l as u16,
-                _ => u,
-            }
-        };
-        if l != u {
-            out[i..i + 2].copy_from_slice(&l.to_le_bytes());
-        }
-        i += 2;
+    let Some(units) = out.get_mut(start..) else {
+        return;
+    };
+    for unit in units.as_chunks_mut::<2>().0 {
+        *unit = table[usize::from(u16::from_le_bytes(*unit))].to_le_bytes();
     }
 }
 
@@ -204,6 +278,136 @@ mod tests {
         let mut v = vec![0xFF, 0xFE];
         v.extend(s.encode_utf16().flat_map(u16::to_le_bytes));
         v
+    }
+
+    #[test]
+    fn a_reused_scratch_does_not_match_what_the_last_file_left() {
+        let never = AtomicBool::new(false);
+        let mut scratch = Scratch::default();
+        for case_sensitive in [true, false] {
+            let m = ContentMatcher::new("needle", case_sensitive).unwrap();
+            let long = b"a long text with the needle somewhere near its end";
+            assert!(m.find_in(&mut &long[..], &mut scratch, &never).unwrap());
+            assert!(!m.find_in(&mut &b"short"[..], &mut scratch, &never).unwrap());
+            assert!(!m.find_in(&mut &b""[..], &mut scratch, &never).unwrap());
+        }
+    }
+
+    /// The folds as first written, straight from `to_lowercase`: what the table must equal.
+    fn reference_fold_utf8(src: &[u8], out: &mut Vec<u8>) {
+        out.clear();
+        out.extend_from_slice(src);
+        let mut i = 0;
+        while i < out.len() {
+            let b = out[i];
+            if b < 0x80 {
+                out[i] = b.to_ascii_lowercase();
+                i += 1;
+                continue;
+            }
+            let len = match b {
+                0xC2..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xF4 => 4,
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            if i + len > out.len() {
+                break; // incomplete at the end: the next chunk's overlap re-folds it
+            }
+            match std::str::from_utf8(&out[i..i + len]) {
+                Ok(s) => {
+                    if let Some(l) = s.chars().next().and_then(lower_same_len) {
+                        l.encode_utf8(&mut out[i..i + len]);
+                    }
+                    i += len;
+                }
+                Err(_) => i += 1,
+            }
+        }
+    }
+
+    fn reference_fold_utf16(src: &[u8], start: usize, out: &mut Vec<u8>) {
+        out.clear();
+        out.extend_from_slice(src);
+        let mut i = start;
+        while i + 1 < out.len() {
+            let u = u16::from_le_bytes([out[i], out[i + 1]]);
+            let l = if u < 0x80 {
+                (u as u8).to_ascii_lowercase() as u16
+            } else {
+                match char::from_u32(u as u32).and_then(lower_same_len) {
+                    Some(l) if (l as u32) <= 0xFFFF => l as u16,
+                    _ => u,
+                }
+            };
+            if l != u {
+                out[i..i + 2].copy_from_slice(&l.to_le_bytes());
+            }
+            i += 2;
+        }
+    }
+
+    #[test]
+    fn folding_equals_the_unicode_lowercase_it_replaces() {
+        let (mut got, mut want) = (Vec::new(), Vec::new());
+        // Every scalar value, as UTF-8 and (in the BMP) as a UTF-16 unit.
+        let mut all8 = String::new();
+        all8.extend((0..=0x10_FFFFu32).filter_map(char::from_u32));
+        fold_utf8(all8.as_bytes(), &mut got);
+        reference_fold_utf8(all8.as_bytes(), &mut want);
+        assert!(got == want, "utf-8, all scalar values");
+        let all16: Vec<u8> = (0..=u16::MAX).flat_map(u16::to_le_bytes).collect();
+        for start in [0, 1] {
+            fold_utf16(&all16, start, &mut got);
+            reference_fold_utf16(&all16, start, &mut want);
+            assert!(got == want, "utf-16, all units, start {start}");
+        }
+        // Arbitrary bytes: invalid, overlong, surrogate and cut-off sequences.
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let noise: Vec<u8> = (0..1 << 20)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 32) as u8
+            })
+            .collect();
+        for cut in [noise.len(), noise.len() - 1, noise.len() - 2, 3, 2, 1, 0] {
+            fold_utf8(&noise[..cut], &mut got);
+            reference_fold_utf8(&noise[..cut], &mut want);
+            assert!(got == want, "utf-8 noise, {cut} bytes");
+            for start in [0, 1] {
+                fold_utf16(&noise[..cut], start, &mut got);
+                reference_fold_utf16(&noise[..cut], start, &mut want);
+                assert!(got == want, "utf-16 noise, {cut} bytes, start {start}");
+            }
+        }
+        // Lead bytes with every second byte: the edges of the valid ranges.
+        let mut edges = Vec::new();
+        for lead in 0xC0..=0xFFu8 {
+            for second in 0..=0xFFu8 {
+                edges.extend_from_slice(&[lead, second, 0x80, 0xBF, b'A']);
+            }
+        }
+        fold_utf8(&edges, &mut got);
+        reference_fold_utf8(&edges, &mut want);
+        assert!(got == want, "utf-8 edges");
+    }
+
+    #[test]
+    fn an_ascii_text_is_found_among_other_scripts() {
+        let m = ContentMatcher::new("Needle", false).unwrap();
+        assert!(m.find_in_bytes("ЖУК İ ß nEEDLE ёлка".as_bytes()));
+        assert!(m.find_in_bytes(&utf16le("ЖУК İ ß NEEDLe ёлка")));
+        assert!(!m.find_in_bytes("ЖУК İ ß nEEDL ёлка".as_bytes()));
+        // Bytes that are no UTF-8 at all around it.
+        let mut bin = vec![0xFF, 0xC3, 0xE2, 0x80, 0xF0];
+        bin.extend_from_slice(b"NEEDLE");
+        bin.extend_from_slice(&[0xC3, 0xFF]);
+        assert!(m.find_in_bytes(&bin));
     }
 
     #[test]

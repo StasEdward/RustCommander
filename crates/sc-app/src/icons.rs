@@ -9,11 +9,14 @@
 //! `desktop.ini`; Explorer reads it only for folders with the read-only or system attribute,
 //! and so do we. The shell is then asked about the folder itself, which reads that small
 //! file: done only on local drives (never a share, an optical disc or an archive), once per
-//! folder, the answer kept.
+//! folder, the answer kept. It is asked on a worker thread (`Lookups`): the list shows the
+//! plain folder icon at once and the folder's own when the answer is in, so a stick or a
+//! sleeping disk cannot hold up the painting of the panel.
 
 use sc_core::entry::{ATTR_READONLY, ATTR_SYSTEM, Entry};
 use sc_core::path::WPath;
 use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES, GetDriveTypeW,
 };
@@ -28,8 +31,45 @@ pub struct Icons {
     pub folder: i32,
     file: i32,
     by_ext: ExtCache,
-    /// Icon of each special folder asked about, by folded full path.
+    /// Icon of each special folder asked about, by folded full path; [`ASKED`] while the
+    /// answer is on its way.
     special: ExtCache,
+    /// The worker that asks the shell about special folders, once one was needed.
+    lookups: Option<Lookups>,
+}
+
+/// In `Icons::special`: the shell is being asked about this folder.
+const ASKED: i32 = -2;
+
+/// A worker thread that asks about folders (`ask`) and tells the window (`told`) when
+/// answers wait in `answers`. It ends when this is dropped.
+struct Lookups {
+    /// (key in `Icons::special`, full path with its NUL).
+    ask: Sender<(Vec<u16>, Vec<u16>)>,
+    answers: Receiver<(Vec<u16>, i32)>,
+}
+
+impl Lookups {
+    /// Starts the worker, which finds a folder's icon with `find` and calls `told` after
+    /// each answer. None when no thread can be had.
+    fn start(find: fn(&[u16]) -> i32, told: Box<dyn Fn() + Send>) -> Option<Lookups> {
+        let (ask, asked) = channel::<(Vec<u16>, Vec<u16>)>();
+        let (answer, answers) = channel();
+        std::thread::Builder::new()
+            .name("sc-folder-icons".into())
+            .spawn(move || {
+                // The shell wants COM on the thread that asks it.
+                let _com = sc_shell::ComApartment::init_sta();
+                for (key, path) in asked {
+                    if answer.send((key, find(&path))).is_err() {
+                        break;
+                    }
+                    told();
+                }
+            })
+            .ok()?;
+        Some(Lookups { ask, answers })
+    }
 }
 
 /// Longest path handed to the shell: it does not take the `\\?\` form.
@@ -94,13 +134,21 @@ impl Icons {
             file,
             by_ext: ExtCache::default(),
             special: ExtCache::default(),
+            lookups: None,
         }
     }
 
     /// The icon Explorer shows for the folder `name` in `dir`: its own when it is a special
     /// folder, else the plain folder. The caller checks [`may_be_special`] and
-    /// [`special_icons_allowed`] first. Asks the shell once per folder.
-    pub fn for_special_folder(&mut self, dir: &WPath, name: &[u16]) -> i32 {
+    /// [`special_icons_allowed`] first. The shell is asked once per folder, on a worker:
+    /// until its answer is in (`take_answers`, after `told` was called on that thread)
+    /// the plain folder icon is given.
+    pub fn for_special_folder(
+        &mut self,
+        dir: &WPath,
+        name: &[u16],
+        told: impl FnOnce() -> Box<dyn Fn() + Send>,
+    ) -> i32 {
         let path = dir.join(name);
         let path = path.as_wide();
         if path.len() > MAX_SHELL_PATH {
@@ -111,14 +159,46 @@ impl Icons {
             .map(|&c| sc_core::sort::fold(c) as u16)
             .collect();
         if let Some(i) = self.special.get(&key) {
-            return i;
+            return if i == ASKED { self.folder } else { i };
         }
         let mut full: Vec<u16> = path.to_vec();
         full.push(0);
-        let idx = query_real(&full);
-        let idx = if idx < 0 { self.folder } else { idx };
-        self.special.insert(key, idx);
-        idx
+        if self.lookups.is_none() {
+            self.lookups = Lookups::start(query_real, told());
+        }
+        match &self.lookups {
+            Some(l) if l.ask.send((key.clone(), full.clone())).is_ok() => {
+                self.special.insert(key, ASKED);
+                self.folder
+            }
+            // No worker to be had: asked here, as it was before there was one.
+            _ => {
+                let idx = query_real(&full);
+                let idx = if idx < 0 { self.folder } else { idx };
+                self.special.insert(key, idx);
+                idx
+            }
+        }
+    }
+
+    /// Takes in the answers the worker has ready; true when a folder's icon is another
+    /// than the plain one the list was given, so that it has to be painted again.
+    pub fn take_answers(&mut self) -> bool {
+        let Some(lookups) = &self.lookups else {
+            return false;
+        };
+        let answers: Vec<(Vec<u16>, i32)> = lookups.answers.try_iter().collect();
+        let mut changed = false;
+        for (key, idx) in answers {
+            // Forgotten meanwhile (Ctrl+R): asked again when it is painted next.
+            if self.special.get(&key) != Some(ASKED) {
+                continue;
+            }
+            let idx = if idx < 0 { self.folder } else { idx };
+            changed |= idx != self.folder;
+            self.special.insert(key, idx);
+        }
+        changed
     }
 
     /// Forgets the special folder icons, so they are asked again (F5 refresh, a changed
@@ -131,6 +211,17 @@ impl Icons {
     pub fn for_ext(&mut self, ext: &[u16]) -> i32 {
         if ext.is_empty() {
             return self.file;
+        }
+        // Folded on the stack: this is asked for every painted row, and nearly always
+        // finds the extension.
+        let mut stack = [0u16; 32];
+        if let Some(folded) = stack.get_mut(..ext.len()) {
+            for (to, &c) in folded.iter_mut().zip(ext) {
+                *to = sc_core::sort::fold(c) as u16;
+            }
+            if let Some(i) = self.by_ext.get(folded) {
+                return i;
+            }
         }
         let key: Vec<u16> = ext.iter().map(|&c| sc_core::sort::fold(c) as u16).collect();
         if let Some(i) = self.by_ext.get(&key) {
@@ -190,6 +281,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn folders_are_asked_about_on_a_worker() {
+        fn find(path: &[u16]) -> i32 {
+            // The "icon" of a path is its length; a path that starts with x has none.
+            if path.first() == Some(&u16::from(b'x')) {
+                -1
+            } else {
+                path.len() as i32
+            }
+        }
+        let (told_tx, told_rx) = channel();
+        let lookups = Lookups::start(
+            find,
+            Box::new(move || {
+                let _ = told_tx.send(());
+            }),
+        )
+        .expect("a worker");
+        let w = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+        lookups.ask.send((w("K1"), w("abc"))).unwrap();
+        lookups.ask.send((w("K2"), w("xy"))).unwrap();
+        for _ in 0..2 {
+            told_rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("told of an answer");
+        }
+        let got: Vec<(Vec<u16>, i32)> = lookups.answers.try_iter().collect();
+        assert_eq!(got, [(w("K1"), 3), (w("K2"), -1)]);
+    }
+
+    #[test]
     fn the_extension_cache_stays_bounded() {
         let mut cache = ExtCache::default();
         let ext = |i: usize| format!("e{i}").encode_utf16().collect::<Vec<u16>>();
@@ -244,10 +365,26 @@ mod tests {
         let _com = sc_shell::ComApartment::init_sta();
         let mut icons = Icons::new();
         let fonts: Vec<u16> = "Fonts".encode_utf16().collect();
-        let idx = icons.for_special_folder(&dir, &fonts);
+        let (told_tx, told_rx) = channel();
+        let told = || -> Box<dyn Fn() + Send> {
+            let tx = told_tx.clone();
+            Box::new(move || {
+                let _ = tx.send(());
+            })
+        };
+        // At once the plain folder: the shell is asked on the worker.
+        assert_eq!(icons.for_special_folder(&dir, &fonts, told), icons.folder);
+        // Asked once: while the answer is on its way (or waits to be taken in) nothing
+        // more is sent.
+        assert_eq!(icons.for_special_folder(&dir, &fonts, told), icons.folder);
+        told_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("told of the answer");
+        assert!(told_rx.try_recv().is_err(), "one question, one answer");
+        icons.take_answers();
+        let idx = icons.for_special_folder(&dir, &fonts, told);
         assert!(idx >= 0);
         assert_ne!(idx, icons.folder, "Fonts has its own icon");
-        // Asked once: the second answer comes from the cache.
-        assert_eq!(icons.for_special_folder(&dir, &fonts), idx);
+        assert!(told_rx.try_recv().is_err(), "the answer is kept");
     }
 }

@@ -39,8 +39,7 @@ use crate::tabs;
 use crate::terminal::{self, Terminal};
 use crate::theme::Theme;
 use crate::util::{
-    app_icons, copy_str, copy_text, format_filetime, hiword, loword, scale, shell_path_problem,
-    wide,
+    CellText, app_icons, copy_str, copy_text, hiword, loword, scale, shell_path_problem, wide,
 };
 use crate::viewer;
 use sc_core::command::{self, Command};
@@ -51,7 +50,7 @@ use sc_core::copy::{
 };
 use sc_core::dirsize::{SizeEvent, SizeRequest, spawn_sizes};
 use sc_core::entry::Entry;
-use sc_core::format::{attr_string, group_thousands, short_size};
+use sc_core::format::{group_thousands, short_size};
 use sc_core::listing::{ListEvent, ListRequest, spawn_listing};
 use sc_core::mask::MaskSet;
 use sc_core::panel::{PanelModel, Row};
@@ -61,7 +60,7 @@ use sc_core::settings::{
     PanelSession, Settings, TabSession, ThemeMode, WindowPlacement, push_copy_history,
 };
 use sc_core::sort::{self, SortKey, SortSpec, starts_with_ignore_case};
-use sc_core::watcher::{self, Watcher};
+use sc_core::watcher::{self, Pace, Watcher};
 use sc_shell::contextmenu::{self, MenuHandler};
 use sc_shell::fileop::{self, FileOp, OpOutcome};
 use sc_shell::{ComApartment, OleApartment};
@@ -124,6 +123,10 @@ const WM_APP_FILEOP_DONE: u32 = WM_APP + 4;
 const WM_APP_FEED_RESTAT: u32 = WM_APP + 14;
 /// Posted by a directory watcher: wparam = panel, lparam = watcher id.
 const WM_APP_DIRCHANGED: u32 = WM_APP + 5;
+/// The worker that asks the shell about special folders has answers (`Icons::take_answers`).
+const WM_APP_FOLDER_ICONS: u32 = WM_APP + 16;
+/// A save of the settings on the saving thread failed (`MainWindow::save_failure`).
+const WM_APP_SETTINGS_FAILED: u32 = WM_APP + 17;
 /// Folder size results are waiting in `size_rx`.
 const WM_APP_DIRSIZE: u32 = WM_APP + 6;
 /// Drive label/space results are waiting in `info_rx`.
@@ -636,6 +639,11 @@ struct MainWindow {
     settings_location: Option<SettingsLocation>,
     /// What went wrong reading or saving the settings, for the About box.
     settings_error: RefCell<Option<String>>,
+    /// Saves the settings off this thread (`save_settings_soon`); started when first
+    /// needed, None inside when no thread could be had.
+    saver: std::cell::OnceCell<Option<sc_core::settings::Saver>>,
+    /// What a save on that thread failed with, until `WM_APP_SETTINGS_FAILED` shows it.
+    save_failure: Arc<std::sync::Mutex<Option<String>>>,
     dark: DarkMode,
     theme: RefCell<Theme>,
     dpi_awareness_v2: bool,
@@ -936,6 +944,8 @@ pub fn run() -> Result<()> {
         settings: RefCell::new(settings),
         settings_location,
         settings_error: RefCell::new(settings_error),
+        saver: std::cell::OnceCell::new(),
+        save_failure: Arc::new(std::sync::Mutex::new(None)),
         dark,
         theme: RefCell::new(Theme::new(is_dark, system_dpi)),
         dpi_awareness_v2: is_per_monitor_v2(),
@@ -1753,6 +1763,30 @@ impl MainWindow {
                 self.on_dir_changed(wparam.0, lparam.0 as u64);
                 LRESULT(0)
             }
+            WM_APP_SETTINGS_FAILED => {
+                let failure = self
+                    .save_failure
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(text) = failure {
+                    self.show_save_failure(text);
+                }
+                LRESULT(0)
+            }
+            WM_APP_FOLDER_ICONS => {
+                // A special folder's own icon is known now: the rows are asked again.
+                let changed = self
+                    .icons
+                    .try_borrow_mut()
+                    .is_ok_and(|mut icons| icons.as_mut().is_some_and(Icons::take_answers));
+                if changed {
+                    for panel in &self.panels {
+                        listview::invalidate(panel.list());
+                    }
+                }
+                LRESULT(0)
+            }
             WM_APP_DRIVEINFO => {
                 let results: Vec<(usize, Option<DriveInfo>)> = self.info_rx.try_iter().collect();
                 for (idx, info) in results {
@@ -1797,6 +1831,24 @@ impl MainWindow {
                 LRESULT(0)
             }
             WM_NOTIFY => self.on_notify(wparam, lparam),
+            WM_ACTIVATEAPP => {
+                // Another program is in front, or this one is again: the folders shown on
+                // disks that are polled are looked at less often meanwhile.
+                let pace = if wparam.0 != 0 {
+                    Pace::Live
+                } else {
+                    Pace::Background
+                };
+                for panel in &self.panels {
+                    if let Some(st) = panel.try_st()
+                        && let Some(w) = &st.watcher
+                    {
+                        w.set_pace(pace);
+                    }
+                }
+                // SAFETY: the message goes on as it came.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
             WM_SETFOCUS => {
                 let list = self.focus_hwnd(self.active.get());
                 // SAFETY: valid child HWND.
@@ -2275,6 +2327,26 @@ impl MainWindow {
             .unwrap_or_else(|| ">".to_string())
     }
 
+    /// The width of the prompt's text. Measured again only when the text or the font is
+    /// another: the command line is laid out with every step of a resize or a splitter
+    /// drag and with every change around the panels, nearly always for the same folder.
+    fn prompt_width(&self, theme: &Theme) -> i32 {
+        thread_local! {
+            /// The text and font (handle and DPI) last measured, and what they gave.
+            static LAST: RefCell<(String, isize, u32, i32)> =
+                const { RefCell::new((String::new(), 0, 0, 0)) };
+        }
+        let text = self.prompt_text();
+        let font = theme.font.0 as isize;
+        LAST.with_borrow_mut(|last| {
+            if last.0 != text || last.1 != font || last.2 != theme.dpi {
+                let width = measure_text(self.hwnd(), theme, &text);
+                *last = (text, font, theme.dpi, width);
+            }
+            last.3
+        })
+    }
+
     /// Places the prompt and the combo box in the command row. The prompt is as wide as
     /// its text, but at most half of the row.
     fn layout_cmd_line(&self) {
@@ -2287,7 +2359,7 @@ impl MainWindow {
             return;
         };
         let pad = scale(TEXT_PADDING, theme.dpi);
-        let text_w = measure_text(self.hwnd(), &theme, &self.prompt_text());
+        let text_w = self.prompt_width(&theme);
         drop(theme);
         let max_w = (row.right - row.left) / 2;
         let prompt = RECT {
@@ -2327,6 +2399,16 @@ impl MainWindow {
         // SAFETY: valid HWND; client coordinates.
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd()), Some(&r), false);
+        }
+    }
+
+    /// The footer alone, for a change of marks or cursor that leaves the path, the drive
+    /// and the tabs as they are.
+    fn invalidate_footer(&self, idx: usize) {
+        let r = self.panels[idx].rects.get();
+        // SAFETY: valid HWND; the rect is in client coordinates.
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd()), Some(&r.footer), false);
         }
     }
 
@@ -2875,7 +2957,7 @@ impl MainWindow {
                     if let Some(row) = row {
                         listview::redraw_row(self.panels[i].list(), row);
                     }
-                    self.invalidate_chrome(i);
+                    self.invalidate_footer(i);
                 }
             }
             CmpMsg::Sync { token, result } => self.on_sync_compared(token, result),
@@ -2934,7 +3016,7 @@ impl MainWindow {
                 had
             };
             if had {
-                self.invalidate_chrome(i);
+                self.invalidate_footer(i);
             }
         }
     }
@@ -3030,6 +3112,8 @@ impl MainWindow {
         };
         let id = self.next_edit.get();
         self.next_edit.set(id + 1);
+        // The editor's copy stays as long as the program runs, whatever the temp budget.
+        archive_temp::TempArea::global().protect(&temp);
         self.edit_sessions.borrow_mut().push(Session {
             id,
             panel: idx,
@@ -3906,34 +3990,55 @@ impl MainWindow {
                 }
             }
             let same_folder = st.model.path() == Some(&pending.path);
-            let (focus, marks) = restore_after(
-                pending.opts.focus,
-                pending.opts.keep_live,
-                same_folder,
-                st.name_at(old_cursor),
-                st.model.marked_names(),
-            );
-            st.model.reset(pending.path, entries);
-            st.focus_after_load = focus;
-            st.marks_after_load = marks;
-            st.top_after_load = pending.opts.scroll_top;
-            (st.model.row_count(), rewatch)
-        };
-        self.update_tab_title(idx, panel.active_tab.get());
-        let list = panel.list();
-        listview::set_count(list, count, quiet);
-        if !self.focus_pending_name(idx) && count > 0 {
-            let row = if quiet {
-                fallback_row.unwrap_or(0).min(count - 1)
+            if refresh_found_nothing_new(&pending.opts, same_folder, st.model.entries(), &entries) {
+                // The panel is right as it stands: its rows, marks, cursor and scroll
+                // stay untouched, with no sort and no repaint of the list. Only a name the
+                // caller asked for gets the cursor (when the listing is done).
+                st.focus_after_load = pending.opts.focus;
+                (None, rewatch)
             } else {
-                0
-            };
-            listview::set_cursor(list, row);
+                let (focus, marks) = restore_after(
+                    pending.opts.focus,
+                    pending.opts.keep_live,
+                    same_folder,
+                    st.name_at(old_cursor),
+                    st.model.marked_names(),
+                );
+                st.model.reset(pending.path, entries);
+                st.focus_after_load = focus;
+                st.marks_after_load = marks;
+                st.top_after_load = pending.opts.scroll_top;
+                (Some(st.model.row_count()), rewatch)
+            }
+        };
+        if let Some(count) = count {
+            self.update_tab_title(idx, panel.active_tab.get());
+            let list = panel.list();
+            listview::set_count(list, count, quiet);
+            if !self.focus_pending_name(idx) && count > 0 {
+                let row = if quiet {
+                    fallback_row.unwrap_or(0).min(count - 1)
+                } else {
+                    0
+                };
+                listview::set_cursor(list, row);
+            }
         }
         if rewatch {
             self.start_watcher(idx);
         }
         self.prune_passwords();
+    }
+
+    /// How closely the folder of a tab on screen is watched now: less while another
+    /// program is in front.
+    fn watch_pace(&self) -> Pace {
+        // SAFETY: plain query of this thread's active window.
+        if unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() }.is_invalid() {
+            Pace::Background
+        } else {
+            Pace::Live
+        }
     }
 
     fn start_watcher(&self, idx: usize) {
@@ -3956,6 +4061,9 @@ impl MainWindow {
         let watcher = watcher::watch(path, move || {
             post(hwnd_raw, WM_APP_DIRCHANGED, idx, id as isize);
         });
+        if let Some(w) = &watcher {
+            w.set_pace(self.watch_pace());
+        }
         let mut st = self.panels[idx].st_mut();
         st.watch_id = id;
         // Dropping the old watcher stops its thread.
@@ -4310,9 +4418,62 @@ impl MainWindow {
         })
     }
 
-    /// Saves the settings with the current panels and window. A failure is shown in the
-    /// active panel and kept for the About box; the caller gets it too.
+    /// Saves the settings with the current panels and window, now and on this thread: for
+    /// the end of the program and where the caller needs to know. Anything still waiting
+    /// to be saved by `save_settings_soon` is written first, so that nothing older lands
+    /// on top of this. A failure is shown in the active panel and kept for the About box;
+    /// the caller gets it too.
     fn save_settings(&self) -> std::io::Result<()> {
+        if let Some(Some(saver)) = self.saver.get() {
+            saver.flush();
+        }
+        let Some((settings, file)) = self.settings_to_save() else {
+            return Ok(());
+        };
+        let saved = settings.save(&file);
+        if let Err(e) = &saved {
+            self.show_save_failure(format!("Settings not saved: {e}"));
+        }
+        saved
+    }
+
+    /// Saves the settings like `save_settings`, but on another thread: a write with its
+    /// flush to the disk is a pause one can feel on a slow drive, and this follows every
+    /// copy and every command. A failure is shown when it is known.
+    fn save_settings_soon(&self) {
+        let Some((settings, file)) = self.settings_to_save() else {
+            return;
+        };
+        let saver = self.saver.get_or_init(|| {
+            let hwnd_raw = self.hwnd().0 as isize;
+            let failure = self.save_failure.clone();
+            sc_core::settings::Saver::new(move |e| {
+                *failure
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(format!("Settings not saved: {e}"));
+                post(hwnd_raw, WM_APP_SETTINGS_FAILED, 0, 0);
+            })
+        });
+        match saver {
+            Some(saver) => saver.save_later(settings, &file),
+            // No thread to be had: saved here, as before there was one.
+            None => {
+                if let Err(e) = settings.save(&file) {
+                    self.show_save_failure(format!("Settings not saved: {e}"));
+                }
+            }
+        }
+    }
+
+    fn show_save_failure(&self, text: String) {
+        self.set_error(self.active.get(), text.clone());
+        *self.settings_error.borrow_mut() = Some(text);
+    }
+
+    /// Brings the settings up to date with the panels and the window, and gives a copy to
+    /// save with the file it goes to; None when the settings have no file.
+    fn settings_to_save(&self) -> Option<(Settings, std::path::PathBuf)> {
         let sessions = [self.panel_session(0), self.panel_session(1)];
         let placement = self.window_placement();
         let mut s = self.settings.borrow_mut();
@@ -4334,18 +4495,8 @@ impl MainWindow {
         if let Some(p) = viewer::placement() {
             s.viewer = Some(p);
         }
-        // One small write at exit; the only disk access on the UI thread besides start-up.
-        let Some(loc) = &self.settings_location else {
-            return Ok(());
-        };
-        let saved = s.save(&loc.file);
-        drop(s);
-        if let Err(e) = &saved {
-            let text = format!("Settings not saved: {e}");
-            self.set_error(self.active.get(), text.clone());
-            *self.settings_error.borrow_mut() = Some(text);
-        }
-        saved
+        let loc = self.settings_location.as_ref()?;
+        Some((s.clone(), loc.file.clone()))
     }
 
     // ----- keyboard ------------------------------------------------------------------
@@ -4497,14 +4648,14 @@ impl MainWindow {
         let panel = &self.panels[idx];
         panel.st_mut().model.toggle_mark(row);
         listview::redraw_row(panel.list(), row);
-        self.invalidate_chrome(idx);
+        self.invalidate_footer(idx);
     }
 
     fn change_marks(&self, idx: usize, f: impl FnOnce(&mut PanelModel)) {
         let panel = &self.panels[idx];
         f(&mut panel.st_mut().model);
         listview::invalidate(panel.list());
-        self.invalidate_chrome(idx);
+        self.invalidate_footer(idx);
     }
 
     // ----- M5: viewer, editor, quick filter, folder sizes, settings -------------------
@@ -4880,7 +5031,7 @@ impl MainWindow {
                 listview::invalidate(panel.list());
             }
         }
-        let _ = self.save_settings(); // a failure is shown by save_settings
+        self.save_settings_soon(); // a failure is shown when it is known
     }
 
     fn show_about(&self) {
@@ -5104,6 +5255,11 @@ impl MainWindow {
             st.loading = false;
             st.needs_refresh = true;
         }
+        // Behind another tab nobody sees it: a folder that is polled is not, until the
+        // tab is shown again (what changed meanwhile is then reported at once).
+        if let Some(w) = &st.watcher {
+            w.set_pace(Pace::Parked);
+        }
     }
 
     /// Shows the active tab's state in the list (no disk access unless the tab was never
@@ -5116,6 +5272,9 @@ impl MainWindow {
         tabs::set_current(strip, tab);
         invalidate(strip);
         self.show_tab_window(idx);
+        if let Some(w) = &panel.st().watcher {
+            w.set_pace(self.watch_pace());
+        }
         if self.console_hwnd(idx).is_some() {
             listview::set_count(list, 0, false);
             self.invalidate_chrome(idx);
@@ -6140,7 +6299,7 @@ impl MainWindow {
     /// line history), so it survives a crash.
     fn remember_copy_target(&self, target: &str) {
         push_copy_history(&mut self.settings.borrow_mut().copy_history, target);
-        let _ = self.save_settings(); // a failure is shown by save_settings
+        self.save_settings_soon(); // a failure is shown when it is known
     }
 
     /// Shift+F6, or a slow second click on the cursor row: rename the item under the
@@ -6379,9 +6538,12 @@ impl MainWindow {
         let Some(row) = listview::row_for_drag(list, pt.y) else {
             return;
         };
+        // Still on the row of the last move: it has its mark and the cursor already.
+        if row == last {
+            return;
+        }
         let value = match p.drag {
             Some(v) => v,
-            None if row == last => return,
             None => {
                 // SAFETY: valid HWND. No long press once a drag started.
                 unsafe {
@@ -6396,9 +6558,11 @@ impl MainWindow {
                 st.model.set_mark(r, value);
             }
         }
+        // Only the rows passed over and the footer's counts changed: not the whole list and
+        // the bars around it, on every mouse move.
         listview::set_cursor(list, row);
-        listview::invalidate(list);
-        self.invalidate_chrome(idx);
+        listview::redraw_rows(list, last.min(row), last.max(row));
+        self.invalidate_footer(idx);
         p.drag = Some(value);
         p.last = Some(row);
         self.right_press.set(Some(p));
@@ -7145,7 +7309,7 @@ impl MainWindow {
             }
         }
         // Persist at once so the history survives a crash or a killed process.
-        let _ = self.save_settings(); // a failure is shown by save_settings
+        self.save_settings_soon(); // a failure is shown when it is known
     }
 
     /// A printable character typed in a panel: appended to the command line.
@@ -7316,7 +7480,7 @@ impl MainWindow {
             Cmd::Options => self.show_settings(),
             Cmd::DarkMode => self.toggle_dark(),
             Cmd::SaveSettings => {
-                let _ = self.save_settings(); // a failure is shown by save_settings
+                self.save_settings_soon(); // a failure is shown when it is known
             }
             Cmd::About => self.show_about(),
             Cmd::CheckUpdates => self.check_for_updates(true),
@@ -7517,7 +7681,7 @@ impl MainWindow {
             *flag = !*flag;
         }
         self.apply_hide_attrs();
-        let _ = self.save_settings(); // a failure is shown by save_settings
+        self.save_settings_soon(); // a failure is shown when it is known
     }
 
     /// Re-filters every tab of both panels by the hidden/system files settings, keeping
@@ -7555,7 +7719,7 @@ impl MainWindow {
         self.refresh_theme(true);
         self.invalidate_chrome(0);
         self.invalidate_chrome(1);
-        let _ = self.save_settings(); // a failure is shown by save_settings
+        self.save_settings_soon(); // a failure is shown when it is known
     }
 
     fn drag_splitter(&self, x: i32) {
@@ -7695,7 +7859,12 @@ impl MainWindow {
             item.iImage = match row {
                 Row::Parent => icons.folder,
                 Row::Entry(_, e) if crate::icons::may_be_special(e) => match special_dir() {
-                    Some(dir) => icons.for_special_folder(dir, &e.name),
+                    Some(dir) => {
+                        let hwnd_raw = self.hwnd().0 as isize;
+                        icons.for_special_folder(dir, &e.name, || {
+                            Box::new(move || post(hwnd_raw, WM_APP_FOLDER_ICONS, 0, 0))
+                        })
+                    }
                     None => icons.folder,
                 },
                 Row::Entry(_, e) if e.is_dir() => icons.folder,
@@ -7713,16 +7882,16 @@ impl MainWindow {
             (Row::Entry(_, e), COL_NAME) => copy_text(item, e.stem()),
             (Row::Entry(_, e), COL_EXT) => copy_text(item, e.ext()),
             (Row::Entry(_, e), COL_SIZE) if e.is_dir() => match st.model.dir_size(&e.name) {
-                Some(size) => copy_str(item, &group_thousands(size)),
+                Some(size) => copy_text(item, CellText::grouped(size).units()),
                 None => copy_str(item, "<DIR>"),
             },
-            (Row::Entry(_, e), COL_SIZE) => copy_str(item, &group_thousands(e.size)),
-            (Row::Entry(_, e), COL_DATE) => copy_str(item, &format_filetime(e.mtime)),
+            (Row::Entry(_, e), COL_SIZE) => copy_text(item, CellText::grouped(e.size).units()),
+            (Row::Entry(_, e), COL_DATE) => copy_text(item, CellText::filetime(e.mtime).units()),
             // Permissions, as `chmod` takes them.
             (Row::Entry(_, e), COL_ATTR) if st.model.path().is_some_and(WPath::is_remote) => {
                 copy_str(item, &format!("{:03o}", e.reparse_tag & 0o7777))
             }
-            (Row::Entry(_, e), COL_ATTR) => copy_str(item, &attr_string(e.attrs)),
+            (Row::Entry(_, e), COL_ATTR) => copy_text(item, CellText::attrs(e.attrs).units()),
             _ => copy_text(item, &[]),
         }
     }
@@ -7792,6 +7961,10 @@ impl MainWindow {
         // before EndPaint; all brushes/fonts outlive this call. GDI calls do not re-enter.
         unsafe {
             let hdc = BeginPaint(self.hwnd(), &mut ps);
+            // Only what the update rectangle touches is worked out and drawn: a hovered
+            // drive button or a changed mark count must not cost the texts of both
+            // panels (the footer counts every entry of its folder).
+            let dirty = |r: &RECT| rects_touch(r, &ps.rcPaint);
             FillRect(hdc, &splitter, theme.brushes.splitter);
             let old_font = SelectObject(hdc, HGDIOBJ(theme.font.0));
             SetBkMode(hdc, TRANSPARENT);
@@ -7804,100 +7977,111 @@ impl MainWindow {
                 } else {
                     (theme.brushes.status_bg, pal.text)
                 };
-                FillRect(hdc, &r.pathbar, bar_brush);
-                FillRect(hdc, &r.footer, theme.brushes.status_bg);
 
                 // Drive bar and drive info bar.
-                let current = self.current_slot(idx);
                 let hot = self
                     .hot_top
                     .get()
                     .filter(|(i, _)| *i == idx)
                     .map(|(_, h)| h);
-                drivebar::paint_drive_bar(
-                    hdc,
-                    r.drivebar,
-                    &self.drives.borrow(),
-                    current,
-                    match hot {
-                        Some(TopHot::Drive(s)) => Some(s),
-                        _ => None,
-                    },
-                    &theme,
-                    &self.drive_icons,
-                );
-                let info = p
-                    .drive_info
-                    .try_borrow()
-                    .ok()
-                    .and_then(|i| i.as_ref().filter(|i| i.total > 0).map(drivebar::info_text))
-                    .unwrap_or_default();
-                drivebar::paint_info_bar(
-                    hdc,
-                    r.infobar,
-                    &info,
-                    match hot {
-                        Some(TopHot::Info(b)) => Some(b),
-                        _ => None,
-                    },
-                    &theme,
-                );
-                SetTextColor(hdc, bar_text);
+                if dirty(&r.drivebar) {
+                    drivebar::paint_drive_bar(
+                        hdc,
+                        r.drivebar,
+                        &self.drives.borrow(),
+                        self.current_slot(idx),
+                        match hot {
+                            Some(TopHot::Drive(s)) => Some(s),
+                            _ => None,
+                        },
+                        &theme,
+                        &self.drive_icons,
+                    );
+                }
+                if dirty(&r.infobar) {
+                    let info = p
+                        .drive_info
+                        .try_borrow()
+                        .ok()
+                        .and_then(|i| i.as_ref().filter(|i| i.total > 0).map(drivebar::info_text))
+                        .unwrap_or_default();
+                    drivebar::paint_info_bar(
+                        hdc,
+                        r.infobar,
+                        &info,
+                        match hot {
+                            Some(TopHot::Info(b)) => Some(b),
+                            _ => None,
+                        },
+                        &theme,
+                    );
+                }
 
-                let path = match &st.terminal {
-                    Some(t) => t.caption(),
-                    None => st.shown_path().map(|x| x.to_string()).unwrap_or_default(),
-                };
-                let mut rc = RECT {
-                    left: r.pathbar.left + pad,
-                    right: r.pathbar.right - pad,
-                    ..r.pathbar
-                };
-                draw_text(
-                    hdc,
-                    &path,
-                    &mut rc,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_PATH_ELLIPSIS,
-                );
+                if dirty(&r.pathbar) {
+                    FillRect(hdc, &r.pathbar, bar_brush);
+                    SetTextColor(hdc, bar_text);
+                    let path = match &st.terminal {
+                        Some(t) => t.caption(),
+                        None => st.shown_path().map(|x| x.to_string()).unwrap_or_default(),
+                    };
+                    let mut rc = RECT {
+                        left: r.pathbar.left + pad,
+                        right: r.pathbar.right - pad,
+                        ..r.pathbar
+                    };
+                    draw_text(
+                        hdc,
+                        &path,
+                        &mut rc,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_PATH_ELLIPSIS,
+                    );
+                }
 
-                let (footer, color) = footer_text(&st, &theme);
-                SetTextColor(hdc, color);
-                let mut rc = RECT {
-                    left: r.footer.left + pad,
-                    right: r.footer.right - pad,
-                    ..r.footer
-                };
-                draw_text(
-                    hdc,
-                    &footer,
-                    &mut rc,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-                );
+                if dirty(&r.footer) {
+                    FillRect(hdc, &r.footer, theme.brushes.status_bg);
+                    let (footer, color) = footer_text(&st, &theme);
+                    SetTextColor(hdc, color);
+                    let mut rc = RECT {
+                        left: r.footer.left + pad,
+                        right: r.footer.right - pad,
+                        ..r.footer
+                    };
+                    draw_text(
+                        hdc,
+                        &footer,
+                        &mut rc,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                    );
+                }
             }
             self.paint_banner(hdc, &theme);
             // Command line row: prompt on the left, the combo box paints itself.
             let cmd_row = self.cmd_row.get();
-            FillRect(hdc, &cmd_row, theme.brushes.status_bg);
-            let prompt = self.prompt_text();
-            SetTextColor(hdc, pal.text);
-            let mut rc = RECT {
-                left: cmd_row.left + pad,
-                right: self.prompt_rect.get().right - pad / 2,
-                ..cmd_row
-            };
-            draw_text(
-                hdc,
-                &prompt,
-                &mut rc,
-                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_PATH_ELLIPSIS,
-            );
-            cmdbar::paint_buttons(
-                hdc,
-                self.button_row.get(),
-                &theme,
-                self.hot_button.get(),
-                self.pressed_button.get(),
-            );
+            if dirty(&cmd_row) {
+                FillRect(hdc, &cmd_row, theme.brushes.status_bg);
+                let prompt = self.prompt_text();
+                SetTextColor(hdc, pal.text);
+                let mut rc = RECT {
+                    left: cmd_row.left + pad,
+                    right: self.prompt_rect.get().right - pad / 2,
+                    ..cmd_row
+                };
+                draw_text(
+                    hdc,
+                    &prompt,
+                    &mut rc,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_PATH_ELLIPSIS,
+                );
+            }
+            if dirty(&self.button_row.get()) {
+                cmdbar::paint_buttons(
+                    hdc,
+                    self.button_row.get(),
+                    &theme,
+                    self.hot_button.get(),
+                    self.pressed_button.get(),
+                );
+            }
             SelectObject(hdc, old_font);
             let _ = EndPaint(self.hwnd(), &ps);
         }
@@ -7949,6 +8133,11 @@ impl MainWindow {
         }
         text
     }
+}
+
+/// Whether two rectangles share any pixel (an empty one shares none).
+fn rects_touch(a: &RECT, b: &RECT) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
 fn footer_text(st: &TabState, theme: &Theme) -> (String, COLORREF) {
@@ -8846,6 +9035,21 @@ fn op_paths(op: &FileOp) -> impl Iterator<Item = &[u16]> {
     many.iter().chain(one).map(Vec::as_slice)
 }
 
+/// Whether a finished refresh found the folder exactly as the panel shows it: the same
+/// entries in the same order (a folder is listed in the same order each time, so a
+/// difference in order alone only costs the full swap). Then nothing needs doing, which is
+/// the usual end of the refresh after a file operation in the other panel, and of the one
+/// the folder watcher asks for right after it. Only for a refresh that keeps the panel as
+/// it is now (`keep_live`): any other listing resets marks and cursor.
+fn refresh_found_nothing_new(
+    opts: &NavOpts,
+    same_folder: bool,
+    shown: &[Entry],
+    found: &[Entry],
+) -> bool {
+    opts.quiet && opts.keep_live && opts.scroll_top.is_none() && same_folder && shown == found
+}
+
 /// What a finished listing restores. A refresh of the folder still shown (`keep_live`)
 /// takes the marks and the cursor's name from the panel as it is now: the user may have
 /// changed them while the folder was read, and marks taken back would be acted on by the
@@ -8905,6 +9109,40 @@ mod tests {
         assert!(new_file_name_problem("a/b").is_some(), "no folders");
         assert!(new_file_name_problem("a:b").is_some(), "not a valid name");
         assert!(new_file_name_problem("CON").is_some(), "a reserved name");
+    }
+
+    #[test]
+    fn a_refresh_that_finds_the_same_entries_changes_nothing() {
+        let e = |name: &str, size: u64| {
+            let name: Vec<u16> = name.encode_utf16().collect();
+            Entry::new(&name, size, 7, 0)
+        };
+        let shown = [e("a.txt", 1), e("b.txt", 2)];
+        let refresh = NavOpts {
+            quiet: true,
+            keep_live: true,
+            ..NavOpts::default()
+        };
+        let same = [e("a.txt", 1), e("b.txt", 2)];
+        assert!(refresh_found_nothing_new(&refresh, true, &shown, &same));
+        // Anything different is a real refresh: a size, a new or a missing file, the order.
+        for found in [
+            vec![e("a.txt", 1), e("b.txt", 3)],
+            vec![e("a.txt", 1), e("b.txt", 2), e("c.txt", 0)],
+            vec![e("a.txt", 1)],
+            vec![e("b.txt", 2), e("a.txt", 1)],
+        ] {
+            assert!(!refresh_found_nothing_new(&refresh, true, &shown, &found));
+        }
+        // So is the refresh that climbed to another folder, and any plain navigation.
+        assert!(!refresh_found_nothing_new(&refresh, false, &shown, &same));
+        let plain = NavOpts::default();
+        assert!(!refresh_found_nothing_new(&plain, true, &shown, &same));
+        let reset = NavOpts {
+            quiet: true,
+            ..NavOpts::default()
+        };
+        assert!(!refresh_found_nothing_new(&reset, true, &shown, &same));
     }
 
     #[test]

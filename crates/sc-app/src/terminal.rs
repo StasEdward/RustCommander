@@ -22,7 +22,7 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::{Cell as TermCell, Flags};
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::{
-    Config, Osc52, Term, TermMode, point_to_viewport, viewport_to_point,
+    Config, Osc52, Term, TermDamage, TermMode, point_to_viewport, viewport_to_point,
 };
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
 use conpty::{Pty, Spec};
@@ -30,7 +30,7 @@ use keys::{Mods, Mouse};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Once;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -83,6 +83,22 @@ const SYNC_MS: u32 = 150;
 /// Scrolls while the mouse is held outside, selecting on.
 const TIMER_SCROLL: usize = 2;
 const SCROLL_MS: u32 = 50;
+/// What a program writes is put on the screen at most once in this time. A build log or a
+/// `dir /s` wakes the window thousands of times a second; a scroll bar update and a repaint
+/// for each kept the thread of the panels busy with frames nobody could see.
+const TIMER_FRAME: usize = 3;
+/// The window stopped being resized: the screen gets its new number of cells (`fit_soon`).
+const TIMER_FIT: usize = 4;
+const FRAME: Duration = Duration::from_millis(16);
+
+/// How long output waits to be shown when the screen was last brought up to date
+/// `since_last` ago: not at all (None) after a frame's time, or when nothing was shown yet.
+fn frame_wait(since_last: Option<Duration>) -> Option<Duration> {
+    match since_last {
+        Some(d) if d < FRAME => Some(FRAME - d),
+        _ => None,
+    }
+}
 
 const HISTORY: usize = 10_000;
 /// Space left of the text, in 96-DPI pixels.
@@ -299,6 +315,14 @@ struct View {
     /// The character of a key already handled is dropped.
     swallow: Cell<bool>,
     high: Cell<Option<u16>>,
+    /// When output was last put on the screen (see `FRAME`).
+    /// What `paint` draws into, kept between paints.
+    back: crate::util::BackBuffer,
+    /// When the screen was last fitted to the window (`fit_soon`).
+    fitted_at: Cell<Option<Instant>>,
+    shown_at: Cell<Option<Instant>>,
+    /// Output waits for `TIMER_FRAME` to be shown.
+    frame_due: Cell<bool>,
 }
 
 /// A console in a tab. Dropping it closes its window and ends its program.
@@ -342,6 +366,10 @@ impl Terminal {
             wheel: Cell::new(0),
             swallow: Cell::new(false),
             high: Cell::new(None),
+            back: Default::default(),
+            fitted_at: Cell::new(None),
+            shown_at: Cell::new(None),
+            frame_due: Cell::new(false),
         });
         view.make_fonts();
         let param = Rc::into_raw(view.clone());
@@ -657,8 +685,81 @@ impl View {
                 _ => {}
             }
         }
+        self.present_soon();
+    }
+
+    /// Shows what the output changed: now, or together with what else comes before the
+    /// frame is over. While output pours this is called for every piece of it, so the
+    /// screen is brought up to date from here each time a frame's time has passed; the
+    /// timer only shows the last pieces, after which nothing more comes.
+    fn present_soon(&self) {
+        let hwnd = self.hwnd.get();
+        match frame_wait(self.shown_at.get().map(|t| t.elapsed())) {
+            Some(wait) if !hwnd.is_invalid() => {
+                if !self.frame_due.replace(true) {
+                    let ms = (wait.as_millis() as u32).max(1);
+                    // SAFETY: valid HWND; our own timer, killed in `present`.
+                    unsafe {
+                        SetTimer(Some(hwnd), TIMER_FRAME, ms, None);
+                    }
+                }
+            }
+            _ => self.present(),
+        }
+    }
+
+    /// Brings the scroll bar and the screen up to date with the terminal.
+    fn present(&self) {
+        if self.frame_due.replace(false) {
+            // SAFETY: valid HWND (or null once the window is gone, which fails); our timer.
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd.get()), TIMER_FRAME);
+            }
+        }
+        self.shown_at.set(Some(Instant::now()));
         self.update_scrollbar();
-        self.redraw();
+        // Only the rows the output changed, where the terminal can tell: a line of output
+        // at the bottom of a full screen is then one row painted, not the whole window.
+        // At the end of the scrollback (nothing scrolled back) and with no selection: in
+        // those cases rows move or light up without the terminal counting them as changed.
+        let rows = {
+            let mut term = self.term.borrow_mut();
+            let at_end = term.grid().display_offset() == 0 && term.selection.is_none();
+            let rows = match term.damage() {
+                TermDamage::Partial(lines) if at_end => {
+                    Some(lines.map(|d| d.line).collect::<Vec<usize>>())
+                }
+                _ => None,
+            };
+            term.reset_damage();
+            rows
+        };
+        match rows {
+            Some(rows) => self.redraw_rows(rows.as_slice()),
+            None => self.redraw(),
+        }
+    }
+
+    /// Repaints rows `rows` of the screen.
+    fn redraw_rows(&self, rows: &[usize]) {
+        let hwnd = self.hwnd.get();
+        if hwnd.is_invalid() {
+            return;
+        }
+        let (_, ch) = self.cell.get();
+        let width = self.client().right;
+        for &row in rows {
+            let r = RECT {
+                left: 0,
+                top: row as i32 * ch,
+                right: width,
+                bottom: (row as i32 + 1) * ch,
+            };
+            // SAFETY: valid HWND; client coordinates.
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), Some(&r), false);
+            }
+        }
     }
 
     // ----- size and scrolling --------------------------------------------------------------
@@ -727,7 +828,25 @@ impl View {
     }
 
     /// The screen gets as many cells as the window has room for.
+    /// `fit`, now or (while the window keeps being resized) once the sizes stop coming:
+    /// each new number of cells reflows the whole scrollback and resizes the console.
+    fn fit_soon(&self) {
+        if crate::util::relayout_now(self.fitted_at.get()) {
+            self.fit();
+            return;
+        }
+        let ms = crate::util::RELAYOUT_PAUSE.as_millis() as u32;
+        // SAFETY: valid HWND; our own timer, killed when it fires. Setting it again
+        // restarts it.
+        unsafe {
+            SetTimer(Some(self.hwnd.get()), TIMER_FIT, ms, None);
+        }
+        // Meanwhile the old screen is painted at the new size.
+        self.redraw();
+    }
+
     fn fit(&self) {
+        self.fitted_at.set(Some(Instant::now()));
         let rc = self.client();
         let (cw, ch) = self.cell.get();
         if rc.right <= 0 || rc.bottom <= 0 {
@@ -1203,9 +1322,17 @@ impl View {
         match msg {
             WM_ERASEBKGND => return Some(LRESULT(1)),
             WM_PAINT => self.paint(),
-            WM_SIZE => self.fit(),
+            WM_SIZE => self.fit_soon(),
+            WM_TIMER if wparam.0 == TIMER_FIT => {
+                // SAFETY: valid HWND; our own timer.
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd.get()), TIMER_FIT);
+                }
+                self.fit();
+            }
             WM_OUTPUT => self.on_output(),
             WM_TIMER if wparam.0 == TIMER_SYNC => self.end_sync(),
+            WM_TIMER if wparam.0 == TIMER_FRAME => self.present(),
             WM_TIMER if wparam.0 == TIMER_SCROLL => {
                 if self.selecting.get() {
                     self.scroll_select();
@@ -1354,18 +1481,25 @@ impl View {
         let pad = self.pad();
         let rc = self.client();
         let mut ps = PAINTSTRUCT::default();
-        // SAFETY: BeginPaint/EndPaint pair; all GDI objects created here are selected out and
-        // deleted; the fonts are ours and live on.
+        // SAFETY: BeginPaint/EndPaint pair; the fonts are ours and live on, the back buffer
+        // is the window's (`View::back`).
         unsafe {
             let hdc = BeginPaint(hwnd, &mut ps);
-            let mem = CreateCompatibleDC(Some(hdc));
-            let bmp = CreateCompatibleBitmap(hdc, rc.right.max(1), rc.bottom.max(1));
-            let old_bmp = SelectObject(mem, HGDIOBJ(bmp.0));
+            let Some(mem) = self.back.dc(hdc, rc.right, rc.bottom) else {
+                let _ = EndPaint(hwnd, &ps);
+                return;
+            };
+            // Only what is to be painted: the rest of the kept buffer is right as it is
+            // (output repaints the rows it changed, see `present`).
+            let dirty = ps.rcPaint;
             let fonts = self.fonts.get();
             let old_font = SelectObject(mem, HGDIOBJ(fonts[0].0));
-            fill(mem, &rc, scheme.bg);
+            fill(mem, &dirty, scheme.bg);
             for (y, row) in rows.iter().enumerate() {
                 let top = y as i32 * ch;
+                if top >= dirty.bottom || top + ch <= dirty.top {
+                    continue;
+                }
                 for run in row {
                     let left = pad + run.col as i32 * cw;
                     let cell = RECT {
@@ -1391,11 +1525,19 @@ impl View {
                     .and_then(|r| r.iter().find(|r| (r.col..r.col + r.cols).contains(&col)));
                 self.draw_cursor(mem, cell, shape, under, scheme);
             }
-            let _ = BitBlt(hdc, 0, 0, rc.right, rc.bottom, Some(mem), 0, 0, SRCCOPY);
+            let (w, h) = (dirty.right - dirty.left, dirty.bottom - dirty.top);
+            let _ = BitBlt(
+                hdc,
+                dirty.left,
+                dirty.top,
+                w,
+                h,
+                Some(mem),
+                dirty.left,
+                dirty.top,
+                SRCCOPY,
+            );
             SelectObject(mem, old_font);
-            SelectObject(mem, old_bmp);
-            let _ = DeleteObject(HGDIOBJ(bmp.0));
-            let _ = DeleteDC(mem);
             let _ = EndPaint(hwnd, &ps);
         }
     }
@@ -1568,6 +1710,10 @@ mod tests {
             wheel: Cell::new(0),
             swallow: Cell::new(false),
             high: Cell::new(None),
+            back: Default::default(),
+            fitted_at: Cell::new(None),
+            shown_at: Cell::new(None),
+            frame_due: Cell::new(false),
         }
     }
 
@@ -1579,6 +1725,30 @@ mod tests {
 
     fn text(run: &Run) -> String {
         String::from_utf16(&run.text).unwrap()
+    }
+
+    #[test]
+    fn output_is_shown_once_a_frame() {
+        let ms = Duration::from_millis;
+        assert_eq!(frame_wait(None), None, "the first output shows at once");
+        assert_eq!(frame_wait(Some(ms(16))), None);
+        assert_eq!(
+            frame_wait(Some(ms(500))),
+            None,
+            "so does output after a pause"
+        );
+        assert_eq!(frame_wait(Some(ms(0))), Some(ms(16)));
+        assert_eq!(
+            frame_wait(Some(ms(10))),
+            Some(ms(6)),
+            "the rest of the frame"
+        );
+        // Without a window nothing can wait for a timer: output is shown as it comes.
+        let v = view(80, 25);
+        v.show(b"one");
+        v.show(b" two");
+        assert!(!v.frame_due.get());
+        assert!(v.shown_at.get().is_some());
     }
 
     #[test]

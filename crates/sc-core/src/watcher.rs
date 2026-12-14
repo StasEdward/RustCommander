@@ -18,11 +18,27 @@ pub const DEBOUNCE: Duration = Duration::from_millis(150);
 /// ...or at the latest after this long during a continuous stream of changes.
 pub const MAX_DELAY: Duration = Duration::from_millis(1000);
 
+/// How closely a folder is watched. Only a polled folder (see [`POLL_INTERVAL`]) is
+/// watched less closely: a change notification costs nothing while nothing changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pace {
+    /// On screen, in the program the user works in.
+    Live,
+    /// On screen, but another program is in front: polled [`BACKGROUND_SLOWER`] times
+    /// less often.
+    Background,
+    /// Not on screen (a tab behind another one): not polled at all. A change made
+    /// meanwhile is reported as soon as the pace is another.
+    Parked,
+}
+
 /// Stops the watcher thread when dropped.
 pub struct Watcher {
     path: WPath,
     #[cfg(windows)]
     stop: Arc<imp::Event>,
+    #[cfg(windows)]
+    pacing: Arc<imp::Pacing>,
     #[cfg(not(windows))]
     _stop: Arc<()>,
 }
@@ -30,6 +46,15 @@ pub struct Watcher {
 impl Watcher {
     pub fn path(&self) -> &WPath {
         &self.path
+    }
+
+    /// Says how closely the folder needs watching from now on. Coming back from a slower
+    /// pace looks at the folder at once.
+    pub fn set_pace(&self, pace: Pace) {
+        #[cfg(windows)]
+        self.pacing.set(pace);
+        #[cfg(not(windows))]
+        let _ = pace;
     }
 }
 
@@ -48,13 +73,14 @@ where
     F: Fn() + Send + 'static,
 {
     let stop = Arc::new(imp::Event::new()?);
-    let thread_stop = stop.clone();
+    let pacing = Arc::new(imp::Pacing::new()?);
+    let (thread_stop, thread_pacing) = (stop.clone(), pacing.clone());
     let thread_path = path.clone();
     std::thread::Builder::new()
         .name("sc-watcher".into())
-        .spawn(move || imp::run(&thread_path, &thread_stop, &notify))
+        .spawn(move || imp::run(&thread_path, &thread_stop, &thread_pacing, &notify))
         .ok()?;
-    Some(Watcher { path, stop })
+    Some(Watcher { path, stop, pacing })
 }
 
 #[cfg(not(windows))]
@@ -70,6 +96,8 @@ where
 
 /// How often a folder on a removable volume is listed again to look for changes.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// How many times less often while the program is in the background ([`Pace::Background`]).
+pub const BACKGROUND_SLOWER: u32 = 5;
 
 /// True if the folder should be watched by polling: its volume can be unplugged or
 /// ejected (USB sticks, card readers, optical drives, external disks, hot-swap bays,
@@ -94,10 +122,11 @@ fn should_poll(facts: &crate::storage::VolumeFacts) -> bool {
 
 #[cfg(windows)]
 mod imp {
-    use super::{DEBOUNCE, MAX_DELAY};
+    use super::{BACKGROUND_SLOWER, DEBOUNCE, MAX_DELAY, Pace};
     use crate::entry::Entry;
     use crate::listing::enumerate;
     use crate::path::WPath;
+    use std::sync::atomic::{AtomicU8, Ordering};
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows::Win32::Storage::FileSystem::{
@@ -106,7 +135,7 @@ mod imp {
         FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
     };
     use windows::Win32::System::Threading::{
-        CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+        CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects,
     };
     use windows::core::PCWSTR;
 
@@ -133,12 +162,11 @@ mod imp {
             }
         }
 
-        /// Waits up to `timeout` for the event; true if it was set (or the wait failed,
-        /// which ends a polling loop rather than spinning).
-        pub fn wait(&self, timeout: Duration) -> bool {
-            let ms = u32::try_from(timeout.as_millis()).unwrap_or(INFINITE - 1);
+        fn reset(&self) {
             // SAFETY: the handle is valid until drop.
-            unsafe { WaitForSingleObject(self.0, ms) != WAIT_TIMEOUT }
+            unsafe {
+                let _ = ResetEvent(self.0);
+            }
         }
     }
 
@@ -147,6 +175,35 @@ mod imp {
             // SAFETY: we own the handle and close it once.
             unsafe {
                 let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    /// The pace a watcher is asked to keep, and the event that tells its thread of a new one.
+    pub struct Pacing {
+        pace: AtomicU8,
+        changed: Event,
+    }
+
+    impl Pacing {
+        pub fn new() -> Option<Self> {
+            Some(Pacing {
+                pace: AtomicU8::new(Pace::Live as u8),
+                changed: Event::new()?,
+            })
+        }
+
+        pub fn set(&self, pace: Pace) {
+            if self.pace.swap(pace as u8, Ordering::SeqCst) != pace as u8 {
+                self.changed.set();
+            }
+        }
+
+        fn get(&self) -> Pace {
+            match self.pace.load(Ordering::SeqCst) {
+                p if p == Pace::Parked as u8 => Pace::Parked,
+                p if p == Pace::Background as u8 => Pace::Background,
+                _ => Pace::Live,
             }
         }
     }
@@ -174,11 +231,38 @@ mod imp {
 
     /// Watches by listing the folder every `interval` and comparing a fingerprint of its
     /// entries (names, sizes, times, attributes). A handle is open only while listing.
-    pub fn poll(path: &WPath, stop: &Event, notify: &dyn Fn(), interval: Duration) {
+    /// The interval follows `pacing`: longer in the background, and no listing at all
+    /// while parked. A new pace is taken up at once, with a look at the folder unless it
+    /// is parked now, so what changed while nobody looked is reported when someone does.
+    pub fn poll(
+        path: &WPath,
+        stop: &Event,
+        pacing: &Pacing,
+        notify: &dyn Fn(),
+        interval: Duration,
+    ) {
         let Some(mut last) = fingerprint(path) else {
             return; // not listable: no live updates, as when a notification fails
         };
-        while !stop.wait(interval) {
+        loop {
+            let ms = match pacing.get() {
+                Pace::Live => u32::try_from(interval.as_millis()).unwrap_or(INFINITE - 1),
+                Pace::Background => u32::try_from(interval.as_millis())
+                    .unwrap_or(INFINITE - 1)
+                    .saturating_mul(BACKGROUND_SLOWER)
+                    .min(INFINITE - 1),
+                Pace::Parked => INFINITE,
+            };
+            match wait(stop, pacing.changed.0, ms) {
+                Wake::Stop | Wake::Error => break,
+                Wake::Change => {
+                    pacing.changed.reset();
+                    if pacing.get() == Pace::Parked {
+                        continue;
+                    }
+                }
+                Wake::Timeout => {}
+            }
             match fingerprint(path) {
                 None => {
                     notify(); // the folder is probably gone: let the UI find out
@@ -210,10 +294,10 @@ mod imp {
         Some(sum ^ count.rotate_left(32))
     }
 
-    pub fn run(path: &WPath, stop: &Event, notify: &dyn Fn()) {
+    pub fn run(path: &WPath, stop: &Event, pacing: &Pacing, notify: &dyn Fn()) {
         // Asked here, on the worker thread: the volume query may be slow.
         if super::should_poll(&crate::storage::volume_facts(path)) {
-            return poll(path, stop, notify, super::POLL_INTERVAL);
+            return poll(path, stop, pacing, notify, super::POLL_INTERVAL);
         }
         let filter: FILE_NOTIFY_CHANGE = FILE_NOTIFY_CHANGE(
             FILE_NOTIFY_CHANGE_FILE_NAME.0
@@ -357,21 +441,73 @@ mod tests {
         Arc<imp::Event>,
         std::thread::JoinHandle<()>,
     ) {
+        let (hits, stop, _, thread) = start_paced(dir);
+        (hits, stop, thread)
+    }
+
+    /// `start_polling`, with the pace to set.
+    fn start_paced(
+        dir: &std::path::Path,
+    ) -> (
+        Arc<AtomicUsize>,
+        Arc<imp::Event>,
+        Arc<imp::Pacing>,
+        std::thread::JoinHandle<()>,
+    ) {
         let hits = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(imp::Event::new().unwrap());
+        let pacing = Arc::new(imp::Pacing::new().unwrap());
         let path = WPath::parse(&dir.to_string_lossy()).unwrap();
-        let (h, s) = (hits.clone(), stop.clone());
+        let (h, s, p) = (hits.clone(), stop.clone(), pacing.clone());
         let thread = std::thread::spawn(move || {
             imp::poll(
                 &path,
                 &s,
+                &p,
                 &|| {
                     h.fetch_add(1, Ordering::SeqCst);
                 },
                 Duration::from_millis(50),
             )
         });
-        (hits, stop, thread)
+        (hits, stop, pacing, thread)
+    }
+
+    #[test]
+    fn a_parked_folder_is_not_polled_and_catches_up_when_shown() {
+        let dir = temp_dir("poll-parked");
+        std::fs::write(dir.join("a"), b"x").unwrap();
+        let (hits, stop, pacing, thread) = start_paced(&dir);
+        std::thread::sleep(Duration::from_millis(150));
+        pacing.set(Pace::Parked);
+        std::thread::sleep(Duration::from_millis(100));
+        std::fs::write(dir.join("b"), b"x").unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "nobody looks while it is parked"
+        );
+        // Shown again: looked at at once, not after the next interval.
+        pacing.set(Pace::Background);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "what changed meanwhile");
+        // In the background it is still polled, five intervals apart.
+        std::fs::write(dir.join("c"), b"x").unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "slower, not never");
+        // A parked watcher stops at once too.
+        pacing.set(Pace::Parked);
+        std::thread::sleep(Duration::from_millis(50));
+        let t = std::time::Instant::now();
+        stop.set();
+        thread.join().unwrap();
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            t.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

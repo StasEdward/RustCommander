@@ -1,6 +1,10 @@
 //! Small helpers shared by the UI modules.
 
 use windows::Win32::Foundation::{FILETIME, HINSTANCE, SYSTEMTIME};
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, HBITMAP, HDC, HGDIOBJ,
+    SelectObject,
+};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Controls::{LIM_LARGE, LIM_SMALL, LVITEMW, LoadIconMetric};
 use windows::Win32::UI::WindowsAndMessaging::{HICON, MB_ICONERROR, MB_OK, MessageBoxW};
@@ -73,6 +77,89 @@ pub fn fatal_error(text: &str) {
     };
 }
 
+/// How long after one costly re-layout (re-wrapping a document, reflowing a terminal) the
+/// next waits while a window keeps being resized: a drag sends a size for every mouse move.
+pub const RELAYOUT_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Whether a re-layout asked for now is done now (true), or left to a timer that fires once
+/// the sizes stop coming: when the last one was done less than `RELAYOUT_PAUSE` ago. `last`
+/// is when the last one was done.
+pub fn relayout_now(last: Option<std::time::Instant>) -> bool {
+    last.is_none_or(|t| t.elapsed() >= RELAYOUT_PAUSE)
+}
+
+/// The off-screen bitmap a window paints into before one copy to the screen, kept from one
+/// paint to the next. Made anew for every paint it cost a bitmap the size of the window
+/// (8 MB at 1920x1080, 33 MB at 4K) to be allocated and cleared each time; now only when
+/// the window's size changes. It is freed when dropped (with the window's state).
+#[derive(Default)]
+pub struct BackBuffer {
+    kept: std::cell::Cell<Option<Kept>>,
+}
+
+/// The memory DC, its bitmap, what was selected in it before, and the bitmap's size.
+#[derive(Clone, Copy)]
+struct Kept {
+    mem: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    w: i32,
+    h: i32,
+}
+
+impl BackBuffer {
+    /// A memory DC of at least `w` x `h` pixels, compatible with `hdc`, its bitmap selected.
+    /// What was painted into it before is still there. None when GDI cannot make one.
+    pub fn dc(&self, hdc: HDC, w: i32, h: i32) -> Option<HDC> {
+        let (w, h) = (w.max(1), h.max(1));
+        if let Some(k) = self.kept.get()
+            && k.w == w
+            && k.h == h
+        {
+            return Some(k.mem);
+        }
+        self.free();
+        // SAFETY: plain GDI object creation; what is made here is freed in `free`.
+        unsafe {
+            let mem = CreateCompatibleDC(Some(hdc));
+            if mem.is_invalid() {
+                return None;
+            }
+            let bmp = CreateCompatibleBitmap(hdc, w, h);
+            if bmp.is_invalid() {
+                let _ = DeleteDC(mem);
+                return None;
+            }
+            let old = SelectObject(mem, HGDIOBJ(bmp.0));
+            self.kept.set(Some(Kept {
+                mem,
+                bmp,
+                old,
+                w,
+                h,
+            }));
+            Some(mem)
+        }
+    }
+
+    fn free(&self) {
+        if let Some(k) = self.kept.take() {
+            // SAFETY: made in `dc`; the bitmap is selected out before both are deleted.
+            unsafe {
+                SelectObject(k.mem, k.old);
+                let _ = DeleteObject(HGDIOBJ(k.bmp.0));
+                let _ = DeleteDC(k.mem);
+            }
+        }
+    }
+}
+
+impl Drop for BackBuffer {
+    fn drop(&mut self) {
+        self.free();
+    }
+}
+
 /// Copies `text` into the list view's buffer, truncated and NUL-terminated.
 pub fn copy_text(item: &mut LVITEMW, text: &[u16]) {
     if item.pszText.is_null() || item.cchTextMax <= 0 {
@@ -87,12 +174,147 @@ pub fn copy_text(item: &mut LVITEMW, text: &[u16]) {
 }
 
 pub fn copy_str(item: &mut LVITEMW, text: &str) {
-    let buf: Vec<u16> = text.encode_utf16().collect();
-    copy_text(item, &buf);
+    // On the stack when it is short, as a cell's text is: no heap for every painted cell.
+    let mut stack = [0u16; 64];
+    if text.len() <= stack.len() {
+        let mut n = 0;
+        for unit in text.encode_utf16() {
+            stack[n] = unit;
+            n += 1;
+        }
+        copy_text(item, &stack[..n]);
+    } else {
+        let buf: Vec<u16> = text.encode_utf16().collect();
+        copy_text(item, &buf);
+    }
+}
+
+/// The text of a list cell, made on the stack. The list asks for every cell of a row each
+/// time it paints it; a size, a date and attributes made as strings were ten allocations
+/// a row.
+pub struct CellText {
+    units: [u16; 32],
+    len: usize,
+}
+
+impl CellText {
+    fn new() -> CellText {
+        CellText {
+            units: [0; 32],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, c: u8) {
+        if self.len < self.units.len() {
+            self.units[self.len] = u16::from(c);
+            self.len += 1;
+        }
+    }
+
+    /// `value` in decimal, with zeros in front up to `width` digits.
+    fn number(&mut self, value: u32, width: usize) {
+        let mut digits = [0u8; 10];
+        let (mut v, mut n) = (value, 0);
+        loop {
+            digits[n] = b'0' + (v % 10) as u8;
+            n += 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        for _ in n..width {
+            self.push(b'0');
+        }
+        for i in (0..n).rev() {
+            self.push(digits[i]);
+        }
+    }
+
+    pub fn units(&self) -> &[u16] {
+        &self.units[..self.len]
+    }
+
+    /// `1234567` as `1,234,567`: what `sc_core::format::group_thousands` gives.
+    pub fn grouped(n: u64) -> CellText {
+        let mut digits = [0u8; 20];
+        let (mut v, mut count) = (n, 0);
+        loop {
+            digits[count] = b'0' + (v % 10) as u8;
+            count += 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        let mut text = CellText::new();
+        for i in (0..count).rev() {
+            text.push(digits[i]);
+            if i > 0 && i % 3 == 0 {
+                text.push(b',');
+            }
+        }
+        text
+    }
+
+    /// The attributes as `ra--` or `-ahs`: what `sc_core::format::attr_string` gives.
+    pub fn attrs(attrs: u32) -> CellText {
+        use sc_core::entry::{ATTR_ARCHIVE, ATTR_HIDDEN, ATTR_READONLY, ATTR_SYSTEM};
+        let mut text = CellText::new();
+        for (bit, c) in [
+            (ATTR_READONLY, b'r'),
+            (ATTR_ARCHIVE, b'a'),
+            (ATTR_HIDDEN, b'h'),
+            (ATTR_SYSTEM, b's'),
+        ] {
+            text.push(if attrs & bit != 0 { c } else { b'-' });
+        }
+        text
+    }
+
+    /// FILETIME (UTC ticks) as local "YYYY-MM-DD HH:MM", using the DST rules of that date;
+    /// empty for no date or one that cannot be converted.
+    pub fn filetime(ticks: u64) -> CellText {
+        let mut text = CellText::new();
+        if ticks == 0 {
+            return text;
+        }
+        let ft = FILETIME {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        let mut utc = SYSTEMTIME::default();
+        let mut local = SYSTEMTIME::default();
+        // SAFETY: valid in/out pointers; None means the current time zone.
+        let ok = unsafe {
+            FileTimeToSystemTime(&ft, &mut utc).is_ok()
+                && SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_ok()
+        };
+        if !ok {
+            return text;
+        }
+        text.number(u32::from(local.wYear), 4);
+        text.push(b'-');
+        text.number(u32::from(local.wMonth), 2);
+        text.push(b'-');
+        text.number(u32::from(local.wDay), 2);
+        text.push(b' ');
+        text.number(u32::from(local.wHour), 2);
+        text.push(b':');
+        text.number(u32::from(local.wMinute), 2);
+        text
+    }
 }
 
 /// FILETIME (UTC ticks) -> local "YYYY-MM-DD HH:MM", using the DST rules of that date.
 pub fn format_filetime(ticks: u64) -> String {
+    String::from_utf16_lossy(CellText::filetime(ticks).units())
+}
+
+/// `format_filetime` as it was first written, for the test that holds `CellText` to it.
+#[cfg(test)]
+fn format_filetime_reference(ticks: u64) -> String {
     if ticks == 0 {
         return String::new();
     }
@@ -206,6 +428,53 @@ mod tests {
 
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn a_resize_right_after_another_waits() {
+        use std::time::{Duration, Instant};
+        assert!(relayout_now(None), "the first is done at once");
+        assert!(
+            !relayout_now(Some(Instant::now())),
+            "one right after it waits"
+        );
+        let long_ago = Instant::now() - RELAYOUT_PAUSE - Duration::from_millis(1);
+        assert!(
+            relayout_now(Some(long_ago)),
+            "after a pause it is done at once again"
+        );
+    }
+
+    #[test]
+    fn cell_texts_are_the_strings_they_replace() {
+        let text = |c: CellText| String::from_utf16_lossy(c.units());
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut numbers = vec![0, 1, 9, 10, 999, 1000, 1001, 999_999, 1_000_000, u64::MAX];
+        for _ in 0..2000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            numbers.push(x >> (x % 64));
+        }
+        for n in numbers {
+            assert_eq!(
+                text(CellText::grouped(n)),
+                sc_core::format::group_thousands(n)
+            );
+        }
+        for attrs in 0..0x80u32 {
+            assert_eq!(
+                text(CellText::attrs(attrs)),
+                sc_core::format::attr_string(attrs)
+            );
+        }
+        // Dates from 1601 to past 9999, and none.
+        let mut ticks = vec![0u64, 1, 116_444_736_000_000_000, 133_000_000_000_000_000];
+        ticks.extend((0..400u64).map(|i| i * 7_000_000_000_000_000 + i * 600_000_000));
+        for t in ticks {
+            assert_eq!(format_filetime(t), format_filetime_reference(t), "{t}");
+        }
+        assert_eq!(format_filetime(0), "");
     }
 
     #[test]

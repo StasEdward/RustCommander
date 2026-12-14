@@ -13,7 +13,7 @@ use super::{E_DAMAGED, E_DUPLICATE_NAMES, io_hr, names};
 use crate::copy::file::{Control, Counters, E_ABORTED};
 use crate::path::WPath;
 use std::collections::{HashMap, HashSet};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -525,7 +525,8 @@ fn rewrite_unguarded(
         return Err(E_DISK_FULL);
     }
     let stored_count = cd_entry_count(&file, size);
-    let mut src = zip::ZipArchive::new(BufReader::new(file)).map_err(|e| zip_err(&e))?;
+    let mut src = zip::ZipArchive::new(std::io::BufReader::with_capacity(super::PASS_BUFFER, file))
+        .map_err(|e| zip_err(&e))?;
     // The reader keeps one of several entries with the same name: a rewrite would lose
     // the others. The reader says so itself; the count in the end record also catches
     // entries it left out for any other reason, when that record can be read.

@@ -50,6 +50,10 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+# Zip files for the tests of opening entries from archives (not in the exe).
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+
 [build-dependencies]
 embed-resource = "3"
 

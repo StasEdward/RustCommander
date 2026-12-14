@@ -403,7 +403,7 @@ mod tests {
         let v = viewer(b"\xCF\xF0\xE8\xE2\n");
         assert_eq!(v.row_cells(0).offs, [0, 1, 2, 3, 4]);
         let mut v = viewer(b"a\xFF\xFEb");
-        v.encoding = Encoding::Utf8;
+        v.doc.get_mut().unwrap().encoding = Encoding::Utf8;
         assert_eq!(v.row_cells(0).offs, [0, 1, 2, 3, 4]);
     }
 
@@ -499,7 +499,7 @@ mod tests {
         let v = viewer("let  x_1 = \u{43F}\u{440}(a);\n\nz".as_bytes());
         let word = |off| {
             let (a, b) = v.word_at(off);
-            std::str::from_utf8(&v.data.bytes()[a..b]).unwrap()
+            std::str::from_utf8(&v.doc().data.bytes()[a..b]).unwrap()
         };
         assert_eq!(word(1), "let");
         assert_eq!(word(3), "  ");

@@ -96,15 +96,76 @@ struct Side {
     part: Part,
     encoding: Encoding,
     no_text: Option<NoText>,
-    /// Decoded text and its lines as (start, end) in `text` (text mode only).
-    text: Vec<u16>,
-    lines: Vec<(usize, usize)>,
+    /// The lines of the text as byte ranges of `data` (text mode only; a file compared as
+    /// text is at most `TEXT_LIMIT` bytes). A line is decoded when it is shown: the
+    /// window keeps no decoded copy of the files.
+    lines: Vec<(u32, u32)>,
 }
 
 impl Side {
-    fn line(&self, i: usize) -> &[u16] {
-        self.lines.get(i).map_or(&[], |&(s, e)| &self.text[s..e])
+    /// The bytes of line `i`, without its line break.
+    fn line_bytes(&self, i: usize) -> &[u8] {
+        self.lines
+            .get(i)
+            .map_or(&[], |&(s, e)| &self.data.bytes()[s as usize..e as usize])
     }
+
+    /// Line `i` decoded, as far as it can be shown (`LINE_CHARS`).
+    fn line(&self, i: usize) -> Vec<u16> {
+        let bytes = self.line_bytes(i);
+        // No character takes more than four bytes; an even count keeps UTF-16 whole.
+        let shown = &bytes[..bytes.len().min(LINE_CHARS * 4 + 4)];
+        viewer::decode(shown, self.encoding, 0)
+    }
+}
+
+/// The lines of the text in `bytes` from `start` on, as byte ranges: split at line feeds,
+/// with a carriage return before one dropped and no empty last line after a final line
+/// feed, exactly as `filediff::split_lines` splits the decoded text. None when there are
+/// more than `max` lines.
+fn line_ranges(
+    bytes: &[u8],
+    encoding: Encoding,
+    start: usize,
+    max: usize,
+) -> Option<Vec<(u32, u32)>> {
+    let start = start.min(bytes.len());
+    // The width of a unit, and the text cut to whole units (a decoder drops half a one).
+    let unit = if encoding == Encoding::Utf16 { 2 } else { 1 };
+    let end = start + (bytes.len() - start) / unit * unit;
+    let is = |at: usize, c: u8| bytes[at] == c && (unit == 1 || bytes[at + 1] == 0);
+    let mut lines = Vec::new();
+    let mut from = start;
+    let mut at = start;
+    let mut push = |from: usize, to: usize| {
+        let to = if to - from >= unit && is(to - unit, b'\r') {
+            to - unit
+        } else {
+            to
+        };
+        lines.push((from as u32, to as u32));
+        lines.len() <= max
+    };
+    while at < end {
+        let feed = if unit == 1 {
+            memchr::memchr(b'\n', &bytes[at..end]).map(|i| at + i)
+        } else {
+            (at..end).step_by(2).find(|&i| is(i, b'\n'))
+        };
+        let Some(feed) = feed else {
+            break;
+        };
+        if !push(from, feed) {
+            return None;
+        }
+        from = feed + unit;
+        at = from;
+    }
+    // A last line without a line break counts too.
+    if from < end && !push(from, end) {
+        return None;
+    }
+    Some(lines)
 }
 
 /// The comparison, made on the worker.
@@ -146,6 +207,8 @@ struct Colors {
 }
 
 struct Compare {
+    /// What `paint` draws into, kept between paints.
+    back: crate::util::BackBuffer,
     a_path: WPath,
     b_path: WPath,
     loaded: OnceCell<Loaded>,
@@ -261,14 +324,6 @@ fn first_row(mode: Mode, blocks: &[usize], first_diff: Option<usize>) -> Option<
     }
 }
 
-/// Lines of decoded text, counted like `filediff::split_lines` splits them.
-fn line_count(text: &[u16]) -> usize {
-    const LF: u16 = 0x0A;
-    let breaks = text.iter().filter(|&&c| c == LF).count();
-    // A last line without a line break counts too.
-    breaks + usize::from(text.last().is_some_and(|&c| c != LF))
-}
-
 /// A hex search for the next difference, run a slice at a time (see `run_search`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct HexSearch {
@@ -337,34 +392,42 @@ fn load_side(path: &WPath) -> Result<Side, String> {
     let (data, file_size, part) = viewer::load(path)?;
     let (encoding, start) = viewer::detect_encoding(data.bytes());
     let binary = encoding != Encoding::Utf16 && data.bytes().iter().take(64 << 10).any(|&b| b == 0);
-    let mut text = Vec::new();
+    let mut lines = Vec::new();
     let no_text = text_refusal(binary, file_size, || {
-        text = viewer::decode(data.bytes(), encoding, start);
-        line_count(&text)
+        match line_ranges(data.bytes(), encoding, start, TEXT_LINES) {
+            Some(found) => {
+                lines = found;
+                lines.len()
+            }
+            None => TEXT_LINES + 1,
+        }
     });
-    if no_text.is_some() {
-        text = Vec::new();
-    }
-    let mut side = Side {
+    lines.shrink_to_fit();
+    Ok(Side {
         data,
         file_size,
         part,
         encoding,
         no_text,
-        text,
-        lines: Vec::new(),
-    };
-    if no_text.is_none() {
-        let base = side.text.as_ptr() as usize;
-        side.lines = filediff::split_lines(&side.text)
-            .iter()
-            .map(|l| {
-                let s = (l.as_ptr() as usize - base) / 2;
-                (s, s + l.len())
-            })
-            .collect();
+        lines,
+    })
+}
+
+/// The line diff of two sides that both have text. Lines are compared as the bytes they
+/// are when both files have one encoding; otherwise the same text has other bytes, and
+/// the lines are compared decoded (only for the time of the diff).
+fn diff_sides(a: &Side, b: &Side) -> (Vec<Row>, bool) {
+    if a.encoding == b.encoding {
+        let la: Vec<&[u8]> = (0..a.lines.len()).map(|i| a.line_bytes(i)).collect();
+        let lb: Vec<&[u8]> = (0..b.lines.len()).map(|i| b.line_bytes(i)).collect();
+        return filediff::diff_rows_checked(&la, &lb, DIFF_DEADLINE);
     }
-    Ok(side)
+    let whole = |s: &Side| -> Vec<Vec<u16>> {
+        (0..s.lines.len())
+            .map(|i| viewer::decode(s.line_bytes(i), s.encoding, 0))
+            .collect()
+    };
+    filediff::diff_rows_checked(&whole(a), &whole(b), DIFF_DEADLINE)
 }
 
 /// Loads and compares the two files (on the worker). Ok(None) when cancelled.
@@ -380,13 +443,13 @@ fn compute(a: &WPath, b: &WPath, cancel: &AtomicBool) -> Result<Option<Loaded>, 
     };
     let identical = first_diff.is_none() && sa.part == Part::Whole && sb.part == Part::Whole;
     let no_text = sa.no_text.or(sb.no_text);
-    let (rows, approximate) = if no_text.is_none() {
-        let la: Vec<&[u16]> = (0..sa.lines.len()).map(|i| sa.line(i)).collect();
-        let lb: Vec<&[u16]> = (0..sb.lines.len()).map(|i| sb.line(i)).collect();
-        filediff::diff_rows_checked(&la, &lb, DIFF_DEADLINE)
+    let (mut rows, approximate) = if no_text.is_none() {
+        diff_sides(&sa, &sb)
     } else {
         (Vec::new(), false)
     };
+    // Kept as long as the window: without the room it grew by last.
+    rows.shrink_to_fit();
     let blocks = filediff::block_list(&rows);
     Ok(Some(Loaded {
         a: sa,
@@ -445,8 +508,8 @@ impl Compare {
         let Some(&Row::Changed(x, y)) = l.rows.get(row) else {
             return None;
         };
-        let da = viewer::display_units_upto(l.a.line(x), LINE_CHARS);
-        let db = viewer::display_units_upto(l.b.line(y), LINE_CHARS);
+        let da = viewer::display_units_upto(&l.a.line(x), LINE_CHARS);
+        let db = viewer::display_units_upto(&l.b.line(y), LINE_CHARS);
         changed_span(&da, &db)
     }
 }
@@ -492,6 +555,7 @@ pub fn open(
     let cancel = Arc::new(AtomicBool::new(false));
     let p = &theme.palette;
     let cmp = Box::new(Compare {
+        back: Default::default(),
         a_path: a.clone(),
         b_path: b.clone(),
         loaded: OnceCell::new(),
@@ -772,7 +836,8 @@ unsafe fn text_at(hdc: HDC, x: i32, cw: i32, col: usize, y: i32, text: &[u16]) {
 
 fn paint(c: &Compare, hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
-    // SAFETY: BeginPaint/EndPaint pair; all GDI objects created here are deleted here.
+    // SAFETY: BeginPaint/EndPaint pair; what is made here is deleted here; the back buffer
+    // is the window's (`Compare::back`) and outlives the paint.
     unsafe {
         let hdc = BeginPaint(hwnd, &mut ps);
         let (w, h) = client_size(hwnd);
@@ -782,9 +847,10 @@ fn paint(c: &Compare, hwnd: HWND) {
             right: w,
             bottom: h,
         };
-        let mem = CreateCompatibleDC(Some(hdc));
-        let bmp = CreateCompatibleBitmap(hdc, w.max(1), h.max(1));
-        let old_bmp = SelectObject(mem, HGDIOBJ(bmp.0));
+        let Some(mem) = c.back.dc(hdc, w, h) else {
+            let _ = EndPaint(hwnd, &ps);
+            return;
+        };
         let k = c.colors;
         fill(mem, &rc, k.bg);
         let old_font = SelectObject(mem, HGDIOBJ(c.font.get().0));
@@ -873,9 +939,6 @@ fn paint(c: &Compare, hwnd: HWND) {
         let _ = TextOutW(mem, 4, h - ch - 2, &s);
         let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
         SelectObject(mem, old_font);
-        SelectObject(mem, old_bmp);
-        let _ = DeleteObject(HGDIOBJ(bmp.0));
-        let _ = DeleteDC(mem);
         let _ = EndPaint(hwnd, &ps);
     }
 }
@@ -937,7 +1000,7 @@ unsafe fn paint_rows(
                         let num: Vec<u16> = format!("{:>6} ", n + 1).encode_utf16().collect();
                         text_at(mem, x, cw, 0, y, &num);
                         SetTextColor(mem, k.text);
-                        let t = viewer::display_units_upto(side.line(n), LINE_CHARS);
+                        let t = viewer::display_units_upto(&side.line(n), LINE_CHARS);
                         let from = left.min(t.len());
                         let to = (left + visible).min(t.len());
                         text_at(mem, x, cw, NUM_CHARS, y, &t[from..to]);
@@ -1349,12 +1412,123 @@ mod tests {
         assert_eq!(first_row(Mode::Hex, &[], None), None);
     }
 
-    #[test]
-    fn lines_are_counted_like_they_are_split() {
-        for s in ["", "a", "a\n", "a\r\nb", "a\n\nb\n", "\n", "\n\n"] {
-            let t: Vec<u16> = s.encode_utf16().collect();
-            assert_eq!(line_count(&t), filediff::split_lines(&t).len(), "{s:?}");
+    /// The bytes of `s` in `encoding`, after `bom` bytes that are not text.
+    fn encoded(s: &str, encoding: Encoding, bom: usize) -> Vec<u8> {
+        let mut bytes = vec![0xEE; bom];
+        match encoding {
+            Encoding::Utf16 => bytes.extend(s.encode_utf16().flat_map(u16::to_le_bytes)),
+            _ => bytes.extend_from_slice(s.as_bytes()),
         }
+        bytes
+    }
+
+    #[test]
+    fn lines_of_the_bytes_are_the_lines_of_the_decoded_text() {
+        let texts = [
+            "",
+            "a",
+            "a\n",
+            "a\r\nb",
+            "a\n\nb\n",
+            "\n",
+            "\n\n",
+            "\r\n",
+            "\r",
+            "a\rb\n\r\n",
+            "x\r\r\ny",
+            "Жук\r\nёлка\nlast",
+            "\u{0A0D}\u{0D0A}\n\u{010A}",
+        ];
+        for s in texts {
+            for (encoding, bom) in [
+                (Encoding::Utf8, 0),
+                (Encoding::Utf8, 3),
+                (Encoding::Ansi, 0),
+                (Encoding::Utf16, 0),
+                (Encoding::Utf16, 2),
+            ] {
+                // The ANSI code page is whatever this PC has: plain ASCII there.
+                if encoding == Encoding::Ansi && !s.is_ascii() {
+                    continue;
+                }
+                let bytes = encoded(s, encoding, bom);
+                let whole = viewer::decode(&bytes, encoding, bom);
+                let want: Vec<Vec<u16>> = filediff::split_lines(&whole)
+                    .iter()
+                    .map(|l| l.to_vec())
+                    .collect();
+                let ranges = line_ranges(&bytes, encoding, bom, usize::MAX).unwrap();
+                let got: Vec<Vec<u16>> = ranges
+                    .iter()
+                    .map(|&(a, b)| viewer::decode(&bytes[a as usize..b as usize], encoding, 0))
+                    .collect();
+                assert_eq!(got, want, "{s:?} as {encoding:?} after {bom}");
+                // No more lines than asked for: one too many is a refusal.
+                assert!(line_ranges(&bytes, encoding, bom, want.len()).is_some());
+                if !want.is_empty() {
+                    assert!(line_ranges(&bytes, encoding, bom, want.len() - 1).is_none());
+                }
+            }
+        }
+        // Half a UTF-16 unit at the end is no text, as for the decoder.
+        let mut odd = encoded("a\nb", Encoding::Utf16, 0);
+        odd.push(0x0A);
+        assert_eq!(
+            line_ranges(&odd, Encoding::Utf16, 0, 9),
+            Some(vec![(0, 2), (4, 6)])
+        );
+    }
+
+    /// A side with this text, for the diff.
+    fn side_of(s: &str, encoding: Encoding) -> Side {
+        let bytes = encoded(s, encoding, 0);
+        let lines = line_ranges(&bytes, encoding, 0, usize::MAX).unwrap();
+        Side {
+            file_size: bytes.len() as u64,
+            data: Data::Owned(bytes),
+            part: Part::Whole,
+            encoding,
+            no_text: None,
+            lines,
+        }
+    }
+
+    #[test]
+    fn the_same_text_in_two_encodings_has_no_changed_lines() {
+        let text = "first\r\nвторая строка\r\nthird\r\n";
+        let other = "first\r\nдругая строка\r\nthird\r\n";
+        let same = |rows: &[Row]| rows.iter().all(|r| r.is_same());
+        for (ea, eb) in [
+            (Encoding::Utf8, Encoding::Utf8),
+            (Encoding::Utf16, Encoding::Utf16),
+            (Encoding::Utf8, Encoding::Utf16),
+            (Encoding::Utf16, Encoding::Utf8),
+        ] {
+            let (rows, _) = diff_sides(&side_of(text, ea), &side_of(text, eb));
+            assert!(
+                rows.len() == 3 && same(&rows),
+                "{ea:?} and {eb:?}: {rows:?}"
+            );
+            // Other line ends are the same lines too.
+            let unix = text.replace("\r\n", "\n");
+            let (rows, _) = diff_sides(&side_of(text, ea), &side_of(&unix, eb));
+            assert!(
+                rows.len() == 3 && same(&rows),
+                "{ea:?} and {eb:?}, LF: {rows:?}"
+            );
+            let (rows, _) = diff_sides(&side_of(text, ea), &side_of(other, eb));
+            assert_eq!(
+                rows,
+                [Row::Same(0, 0), Row::Changed(1, 1), Row::Same(2, 2)],
+                "{ea:?} and {eb:?}"
+            );
+        }
+        // A shown line is the decoded text, cut where it can no longer be shown.
+        let side = side_of("ab\r\nЖук", Encoding::Utf16);
+        assert_eq!(String::from_utf16_lossy(&side.line(1)), "Жук");
+        assert!(side.line(7).is_empty());
+        let long = side_of(&"x".repeat(LINE_CHARS * 5), Encoding::Utf8);
+        assert_eq!(long.line(0).len(), LINE_CHARS * 4 + 4);
     }
 
     #[test]

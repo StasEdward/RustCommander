@@ -149,3 +149,70 @@ Same dev PC. Release build of `crates/sc-core/examples/archive_bench.rs zipwrite
 - A rewrite costs one read and one write of the archive, so adding to a large zip takes as long as copying it. With many entries the per-entry work (central directory, local headers) dominates: 10,000 entries take about 8 us each.
 - Warm cache, one machine, 3 runs.
 - Release exe: 4,588,032 bytes before (commit fe1f69d, the branch point), 5,013,504 bytes after (+425,472 bytes, +9%). The growth is the zip writer with its deflate compressor and the write paths in the copy engine and the UI.
+
+## Build profile (2026-12-14)
+Same dev PC, `lto = "fat"`, `codegen-units = 1`, `panic = "unwind"`, static CRT. The exe was built with each profile; the speeds are a scratch benchmark of the hot paths built the same way (median of 3 inside one run, warm cache, so differences of a few percent are noise). "hot at 3" keeps `sc-core` and the decompressors and checksums (`zlib-rs`, `flate2`, `lzma-rust2`, `libbz2-rs-sys`, `deflate64`, `crc32fast`, `memchr`, `sha2`, `aes`, `blake2s_simd`) at `opt-level = 3`.
+
+| | 3 everywhere | `s` everywhere | `s`, hot at 3 | `z`, hot at 3 |
+|---|---|---|---|---|
+| exe, bytes | 7,221,248 | 5,753,344 (−20.3%) | 6,215,168 (−13.9%) | 5,818,880 (−19.4%) |
+| sort 300,000 names by name / ext / size, ms | 93 / 119 / 30 | 89 / 109 / 28 | 86 / 110 / 29 | 95 / 111 / 31 |
+| content search without case, ASCII text in Cyrillic text / binary, MB/s | 4,026 / 3,436 | 1,635 / 1,557 | 4,005 / 3,288 | 4,060 / 3,447 |
+| the same, Cyrillic text in Cyrillic text / binary, MB/s | 1,648 / 227 | 1,480 / 223 | 1,645 / 217 | 1,596 / 217 |
+| extract 128 MiB from a zip (deflate), MiB/s | 268 | 251 | 267 | 247 |
+| extract 64 MiB from a 7z (LZMA2), MiB/s | 46 | 39 | 43 | 42 |
+| extract 128 MiB from a RAR5, MiB/s | 377 | 356 | 364 | 316 |
+| list a 256 MiB tar.gz, ms | 659 | 739 | 690 | 677 |
+| index a zip of 200,000 entries, ms | 428 | 433 | 405 | 406 |
+
+- The release profile is now "`s`, hot at 3": a megabyte less for no speed that shows here. `release-small` is "`z`, hot at 3".
+- `s` everywhere loses the vectorized folding of the content search and some LZMA and gzip speed.
+- Where the exe's bytes are (linker map of the profile before): about 1.7 MB is unwinding (cleanup code, `.xdata`, `.pdata`), the price of `panic = "unwind"`; `rars` 0.94 MB; the program itself 0.79 MB; `sc-core` 0.47 MB; `core`, `std` and `alloc` 1.08 MB. `panic = "abort"` would give 5.4 MB at opt-level 3 and is not taken, for the reason given at the profile.
+- Not measured: the speed of the window code itself (painting, the terminal, Markdown), which is now built for size.
+
+## Optimizations, before and after (2026-12-14)
+Same dev PC (NVMe), warm cache, release builds; mostly the median of 3 runs. Each "before" was measured on the code just before the change, each "after" right after it, by a scratch benchmark of that one path (not kept in the repo). The rows are separate scenarios: they do not add up to one figure for the whole program.
+
+Speed:
+
+| what | before | after | change |
+|---|---|---|---|
+| F6 of 10,000 files to a folder on the same volume | 72 s | 4.1 s | 17.6x faster |
+| console tab under `dir /s`: UI time spent on output, per second | 566-876 ms | 4-23 ms | 25-200x less |
+| console tab under `dir /s`: repaints per second | 168-863 | 64-66 | 2.6-13x fewer |
+| content search without case, ASCII text in ASCII text | 196 MB/s | 3,590 MB/s | 18x faster |
+| the same, ASCII text in Cyrillic text | 105 MB/s | 3,460 MB/s | 33x faster |
+| the same, ASCII text in binary data | 103 MB/s | 3,020 MB/s | 29x faster |
+| the same, Cyrillic text in Cyrillic text | 108 MB/s | 1,540 MB/s | 14x faster |
+| the same, Cyrillic text in ASCII text | 192 MB/s | 1,420 MB/s | 7.4x faster |
+| the same, Cyrillic text in binary data | 105 MB/s | 221 MB/s | 2.1x faster |
+| reading a zip's catalogue, 100,000 entries | 170 ms | 15 ms | 11x faster |
+| extracting 5,000 files of 2 KB | 10.2-11.0 s | 2.2-2.6 s | 4.5x faster |
+| file compare of two 33 MB logs | 216 ms | 84 ms | 2.6x faster |
+| 8 lanes copying out of a 200,000-entry zip (ready, and 32 files out) | 76-80 ms | 44-47 ms | 1.7x faster |
+| F6 of a folder of 60,000 files on the same volume | 51-60 ms (its scan alone) | 17-33 ms (the whole job) | about 2x faster |
+| building the index of a 500,000-entry archive | 1.22 s | 0.89 s | 1.4x faster |
+| F5 of 10,000 marked files of one folder | 2.8-2.9 s | 2.0-2.4 s | 1.3x faster |
+| 10,000 marked files from 25 folders (400 each): wait before the files start | 801-932 ms | 413-451 ms | about 2x faster |
+| the same, F5 in all | 3.25-3.27 s | 2.60-2.96 s | 1.1-1.25x faster |
+| the same, F6 in all | 5.2-5.7 s | 4.6-5.0 s | 1.1-1.2x faster |
+| adding one file to a 256 MiB zip (a rewrite), read buffer 8 KB -> 256 KB | 236-241 ms | 206 ms | 1.15x faster |
+| listing a 256 MiB tar.gz / unpacking 64 MiB from a 7z, the same buffers | 661-674 ms / 1,552-1,593 ms | the same | no change: the decompressor is the limit |
+| looking up a name in an archive index | 0.84 us | 2.36 us | 2.8x slower (the price of the smaller index) |
+| F3 of a file on a slow source (a read slowed to 6 s on purpose) | window after the read | window in 194 ms, the file when read | the program no longer stands still |
+
+Memory:
+
+| what | before | after | change |
+|---|---|---|---|
+| 8 lanes copying out of a 200,000-entry zip | 298.8 MB | 37.4 MB | 8x less |
+| file compare window, two 33 MB logs | 222.3 MB | 22.9 MB | 9.7x less |
+| peak while comparing them | 254 MB | 69 MB | 3.7x less |
+| index of a 500,000-entry archive | 123.4 MB | 55.5 MB | 2.2x less |
+| peak while building it | 539 MB | 280 MB | 1.9x less |
+
+Exe: 7,221,248 bytes before, 6,215,168 after (-13.9%), with no speed change beyond noise (see "Build profile" above).
+
+- Not measured: changes that take work away without a benchmark of their own: allocations per list cell and per panel row, footer and main window repaints, refreshes that find nothing new, layout during a splitter drag, settings saved on a worker, special folder icons on a worker, polling of removable volumes while not seen, the search and extraction buffers, temp copies kept within 1 GB, kept footer totals, the button bar's one glyph font, kept paint buffers in the viewer, file compare and console, console rows repainted only where output changed them, re-layout at most every 100 ms while a window is resized, and the zip catalogue kept between F3 opens.
+- The 25-folder rows: "before" is the same build with the shared look at the selected items switched off (each step then looks for itself, as before the change); a separate build of the commit before could not be made, the compiler crashed building it in a new folder.
+- The lanes of a same-volume move: renames into one folder from eight threads at once took 27 s for 4,000 files here, one thread 1-1.4 s. That, not the scan, was most of the 72 s above.

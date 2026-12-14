@@ -12,6 +12,10 @@ use std::sync::{Arc, Mutex};
 
 /// How many archives stay indexed at once.
 pub const CAPACITY: usize = 8;
+/// How many entries the cached indexes hold together at most (about 120 bytes each, so
+/// some 120 MB): a few huge archives must not stay in memory for the rest of the session
+/// because eight others were not opened since. The one used last always stays.
+pub const ROOM: usize = 1_000_000;
 
 /// The index of the archive at `path`: cached if its files are unchanged (and, for
 /// encrypted names, the password is the same), else built on the caller's thread,
@@ -69,6 +73,8 @@ type Slot = (Vec<u16>, Option<Password>, Arc<ArchiveIndex>);
 /// A small LRU of indexes; the most recently used entry is last.
 pub struct Cache {
     capacity: usize,
+    /// Entries of all indexes together, see `ROOM`.
+    room: usize,
     entries: Mutex<Vec<Slot>>,
 }
 
@@ -95,8 +101,14 @@ impl Cache {
     }
 
     pub fn new(capacity: usize) -> Self {
+        Cache::with_room(capacity, ROOM)
+    }
+
+    /// A cache of at most `capacity` indexes holding at most `room` entries together.
+    pub fn with_room(capacity: usize, room: usize) -> Self {
         Cache {
             capacity: capacity.max(1),
+            room,
             entries: Mutex::new(Vec::new()),
         }
     }
@@ -140,7 +152,8 @@ impl Cache {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries.retain(|(k, _, _)| *k != key);
         entries.push((key, password.cloned(), index.clone()));
-        while entries.len() > self.capacity {
+        let held = |e: &[Slot]| e.iter().map(|(_, _, i)| i.entry_count()).sum::<usize>();
+        while entries.len() > self.capacity || (entries.len() > 1 && held(&entries) > self.room) {
             entries.remove(0);
         }
         Ok(index)
@@ -341,6 +354,41 @@ mod tests {
             "rebuilt with the volume that came back"
         );
         assert_eq!(b.missing_volume, None);
+    }
+
+    #[test]
+    fn large_indexes_push_older_ones_out() {
+        let t = TempDir::new("cache-size");
+        let paths: Vec<_> = (0..3)
+            .map(|i| {
+                let p = t.file(&format!("{i}.zip"));
+                make_zip(&p);
+                p
+            })
+            .collect();
+        let never = AtomicBool::new(false);
+        let one = build_index(&wpath(&paths[0]), None, &never)
+            .unwrap()
+            .entry_count();
+        assert_eq!(one, 5, "a, b, c.txt, d.txt, e");
+        // Room for two such archives, however many the cache may hold by number.
+        let cache = Cache::with_room(CAPACITY, 2 * one);
+        for p in &paths {
+            cache.get(&wpath(p), None, &never).unwrap();
+        }
+        assert!(
+            cache.peek(&wpath(&paths[0]), None).is_none(),
+            "the oldest went"
+        );
+        assert!(cache.peek(&wpath(&paths[1]), None).is_some());
+        assert!(cache.peek(&wpath(&paths[2]), None).is_some());
+        // An archive larger than all the room is still kept: it is the one in use.
+        let small = Cache::with_room(CAPACITY, 1);
+        small.get(&wpath(&paths[0]), None, &never).unwrap();
+        assert!(small.peek(&wpath(&paths[0]), None).is_some());
+        small.get(&wpath(&paths[1]), None, &never).unwrap();
+        assert!(small.peek(&wpath(&paths[0]), None).is_none());
+        assert!(small.peek(&wpath(&paths[1]), None).is_some());
     }
 
     #[test]

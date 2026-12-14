@@ -47,8 +47,149 @@ pub struct Plan {
     pub bytes: u64,
 }
 
+/// How many selected items of one folder make it cheaper to list the folder once than to
+/// look at each of them: a listing costs a fraction of a microsecond an entry, a look at
+/// one file tens of microseconds, so this pays off unless the folder holds a hundred times
+/// more than was selected in it.
+pub(crate) const LIST_FROM: usize = 512;
+
+/// The listing entries of the selected files, found in one listing of each folder that
+/// `LIST_FROM` or more of them are in, by the index of the item in `sources`. Folders and
+/// what is not found are left to be looked at one by one.
+pub(crate) fn listed_files(sources: &[WPath], from: usize) -> HashMap<usize, crate::entry::Entry> {
+    let mut by_parent: HashMap<WPath, HashMap<Vec<u16>, usize>> = HashMap::new();
+    for (k, s) in sources.iter().enumerate() {
+        if let Some((parent, name)) = s.parent() {
+            by_parent.entry(parent).or_default().insert(name, k);
+        }
+    }
+    let mut found = HashMap::new();
+    for (parent, names) in by_parent.into_iter().filter(|(_, n)| n.len() >= from) {
+        let _ = enumerate(&parent, &mut |e| {
+            if !e.is_dir()
+                && let Some(&k) = names.get(&*e.name)
+            {
+                found.insert(k, e);
+            }
+            true
+        });
+    }
+    found
+}
+
+/// What a look at a selected item found, as the listing of its folder or
+/// `symlink_metadata` tells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Facts {
+    pub attrs: u32,
+    pub size: u64,
+    /// FILETIME ticks.
+    pub mtime: u64,
+    /// A link (a name-surrogate reparse point: symbolic link, junction), not followed.
+    pub link: bool,
+}
+
+impl Facts {
+    pub(crate) fn is_dir(&self) -> bool {
+        self.attrs & ATTR_DIRECTORY != 0
+    }
+
+    fn of_entry(e: &crate::entry::Entry) -> Facts {
+        Facts {
+            attrs: e.attrs,
+            size: e.size,
+            mtime: e.mtime,
+            link: e.is_link(),
+        }
+    }
+}
+
+/// The selected items of a job, each looked at once, for every step before its files are
+/// done (which items are outermost, which are folder links, which can be renamed whole,
+/// the plan). Each step looked at every item for itself before: two to four opens of
+/// each, tens of microseconds apiece, for every one of thousands of marked files.
+#[derive(Default)]
+pub(crate) struct SourceFacts(HashMap<WPath, Result<Facts, i32>>);
+
+#[cfg(test)]
+thread_local! {
+    /// Paths looked at one by one (`look_one`), for tests that count looks. The tests
+    /// that run a job read it from the job's thread through `LOOKED_ALL`.
+    static LOOKED: std::cell::RefCell<Vec<WPath>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Every path looked at one by one, by any thread (tests only).
+#[cfg(test)]
+pub(crate) static LOOKED_ALL: std::sync::Mutex<Vec<WPath>> = std::sync::Mutex::new(Vec::new());
+
+/// One item looked at by itself. `\\?\` like the rest of the engine: the plain form would
+/// lose a trailing dot.
+fn look_one(path: &WPath) -> Result<Facts, i32> {
+    #[cfg(test)]
+    {
+        LOOKED.with(|l| l.borrow_mut().push(path.clone()));
+        LOOKED_ALL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(path.clone());
+    }
+    let md = std::fs::symlink_metadata(path.to_extended_os()).map_err(|e| hresult(&e))?;
+    let attrs = md.file_attributes();
+    Ok(Facts {
+        attrs,
+        size: md.len(),
+        mtime: md.last_write_time(),
+        link: attrs & ATTR_REPARSE_POINT != 0 && md.file_type().is_symlink(),
+    })
+}
+
+impl SourceFacts {
+    /// Looks at `sources`: the files of a folder `from` or more of them are in, from one
+    /// listing of it; every other item by itself.
+    pub(crate) fn look(sources: &[WPath], from: usize) -> SourceFacts {
+        let listed = listed_files(sources, from);
+        let facts = sources
+            .iter()
+            .enumerate()
+            .map(|(k, s)| {
+                let found = match listed.get(&k) {
+                    Some(e) => Ok(Facts::of_entry(e)),
+                    None => look_one(s),
+                };
+                (s.clone(), found)
+            })
+            .collect();
+        SourceFacts(facts)
+    }
+
+    /// What `path` is: as it was looked at, or looked at now if it was not.
+    pub(crate) fn of(&self, path: &WPath) -> Result<Facts, i32> {
+        match self.0.get(path) {
+            Some(found) => *found,
+            None => look_one(path),
+        }
+    }
+}
+
 /// Never fails as a whole: what cannot be read goes to [`Plan::unreadable`].
 pub fn scan(sources: &[WPath], target: &Target, mask: &MaskSet, cancel: &AtomicBool) -> Plan {
+    scan_looked(
+        sources,
+        target,
+        mask,
+        cancel,
+        &SourceFacts::look(sources, LIST_FROM),
+    )
+}
+
+/// `scan` of items already looked at.
+pub(crate) fn scan_looked(
+    sources: &[WPath],
+    target: &Target,
+    mask: &MaskSet,
+    cancel: &AtomicBool,
+    facts: &SourceFacts,
+) -> Plan {
     let mut plan = Plan::default();
     // Parent index of each planned dir, for the bottom-up `has_files` pass.
     let mut parents: Vec<Option<usize>> = Vec::new();
@@ -57,28 +198,25 @@ pub fn scan(sources: &[WPath], target: &Target, mask: &MaskSet, cancel: &AtomicB
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        // `\\?\` like the rest of the engine: the plain form would lose a trailing dot.
-        let md = match std::fs::symlink_metadata(source.to_extended_os()) {
-            Ok(md) => md,
-            Err(e) => {
-                plan.unreadable.push((source.clone(), hresult(&e)));
+        let f = match facts.of(source) {
+            Ok(f) => f,
+            Err(hr) => {
+                plan.unreadable.push((source.clone(), hr));
                 continue;
             }
         };
-        let attrs = md.file_attributes();
-        let mtime = md.last_write_time();
+        let (attrs, mtime) = (f.attrs, f.mtime);
         let dest = target.dest_of(source);
-        if attrs & ATTR_DIRECTORY == 0 {
+        if !f.is_dir() {
             if mask.matches(&leaf_name(source)) {
-                let is_link = attrs & ATTR_REPARSE_POINT != 0 && md.file_type().is_symlink();
-                plan.bytes += md.len();
+                plan.bytes += f.size;
                 plan.files.push(PlanFile {
                     source: source.clone(),
                     target: dest,
-                    size: md.len(),
+                    size: f.size,
                     mtime,
                     attrs,
-                    is_link,
+                    is_link: f.link,
                     dir_index: None,
                 });
             }
@@ -202,7 +340,7 @@ pub fn plan_from_archive(
                     mtime: e.entry.mtime,
                     has_files: false,
                 });
-            } else if matches!(e.link, Some(LinkKind::Symlink(_))) {
+            } else if matches!(e.link.as_deref(), Some(LinkKind::Symlink(_))) {
                 plan.links_skipped.push(src);
             } else if mask.matches(&e.entry.name) {
                 plan.bytes += e.entry.size;
@@ -276,6 +414,51 @@ fn hresult(e: &std::io::Error) -> i32 {
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn files_found_in_their_folders_listing_are_planned_as_when_looked_at() {
+        let t = Tmp::new("listed");
+        for i in 0..40 {
+            t.file(&format!("a\\f{i:02}.txt"), i);
+        }
+        t.file("a\\sub\\in.txt", 3);
+        t.file("b\\other.txt", 5);
+        std::fs::write(t.0.join("a\\ro.txt"), b"ro").unwrap();
+        let mut perms = std::fs::metadata(t.0.join("a\\ro.txt"))
+            .unwrap()
+            .permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(t.0.join("a\\ro.txt"), perms).unwrap();
+        let w = |rel: &str| WPath::parse(&t.0.join(rel).to_string_lossy()).unwrap();
+        let mut sources: Vec<WPath> = (0..40).map(|i| w(&format!("a\\f{i:02}.txt"))).collect();
+        sources.extend([
+            w("a\\ro.txt"),
+            w("a\\sub"),
+            w("a\\gone.txt"),
+            w("b\\other.txt"),
+        ]);
+        let target = Target::Into(w("dst"));
+        let never = AtomicBool::new(false);
+        for mask in ["*.*", "f1*.txt"] {
+            let mask = MaskSet::parse(mask);
+            let looked = |from| SourceFacts::look(&sources, from);
+            let one_by_one = scan_looked(&sources, &target, &mask, &never, &looked(usize::MAX));
+            let listed = scan_looked(&sources, &target, &mask, &never, &looked(2));
+            assert_eq!(listed, one_by_one);
+        }
+        // From the folder with many, not the one with one; never a folder or a missing name.
+        let found = listed_files(&sources, 2);
+        assert_eq!(found.len(), 41, "the forty files and ro.txt");
+        assert!(found.keys().all(|&k| k <= 40));
+        let _ = std::fs::set_permissions(t.0.join("a\\ro.txt"), {
+            let mut p = std::fs::metadata(t.0.join("a\\ro.txt"))
+                .unwrap()
+                .permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            p.set_readonly(false);
+            p
+        });
+    }
 
     struct Tmp(PathBuf);
     impl Tmp {

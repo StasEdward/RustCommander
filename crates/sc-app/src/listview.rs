@@ -116,6 +116,14 @@ pub fn fit_columns_with(hwnd: HWND, dpi: u32, columns: &[Column]) {
     if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() {
         return;
     }
+    // A width is set only when it differs: this runs for every step of a resize or a
+    // splitter drag, where the fixed columns stay as they are and setting one again makes
+    // the list lay its header out and repaint.
+    let set = |i: usize, w: i32| {
+        if send(hwnd, LVM_GETCOLUMNWIDTH, i, 0) != w as isize {
+            send(hwnd, LVM_SETCOLUMNWIDTH, i, w as isize);
+        }
+    };
     let mut fixed = 0;
     let mut fill = None;
     for (i, (_, width, _)) in columns.iter().enumerate() {
@@ -125,11 +133,11 @@ pub fn fit_columns_with(hwnd: HWND, dpi: u32, columns: &[Column]) {
         }
         let w = scale(*width, dpi);
         fixed += w;
-        send(hwnd, LVM_SETCOLUMNWIDTH, i, w as isize);
+        set(i, w);
     }
     if let Some(i) = fill {
         let w = (rc.right - rc.left - fixed).max(scale(NAME_MIN_WIDTH, dpi));
-        send(hwnd, LVM_SETCOLUMNWIDTH, i, w as isize);
+        set(i, w);
     }
 }
 
@@ -195,6 +203,11 @@ pub fn invalidate(hwnd: HWND) {
 
 pub fn redraw_row(hwnd: HWND, row: usize) {
     send(hwnd, LVM_REDRAWITEMS, row, row as isize);
+}
+
+/// Marks rows `first..=last` for repainting.
+pub fn redraw_rows(hwnd: HWND, first: usize, last: usize) {
+    send(hwnd, LVM_REDRAWITEMS, first, last as isize);
 }
 
 pub fn cursor(hwnd: HWND) -> Option<usize> {

@@ -6,6 +6,7 @@ use super::{E_NOT_ARCHIVE, Format, detect_by_content, names};
 use crate::entry::Entry;
 use crate::path::WPath;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 
 /// Where an entry's data is, for the reader that extracts it.
@@ -47,7 +48,9 @@ pub struct IndexEntry {
     /// Sanitized name, unpacked size, mtime (FILETIME, UTC) and attributes.
     pub entry: Entry,
     pub locator: Locator,
-    pub link: Option<LinkKind>,
+    /// Boxed: nearly no entry is a link, and an index holds one of these for every file
+    /// of the archive.
+    pub link: Option<Box<LinkKind>>,
     /// The entry's data is encrypted: extracting it gives `E_ENCRYPTED`.
     pub encrypted: bool,
 }
@@ -77,12 +80,48 @@ pub(crate) enum RawKind {
     Special,
 }
 
+/// The entries of one folder of an archive.
+struct Folder {
+    /// In archive order.
+    entries: Vec<IndexEntry>,
+    /// Positions in `entries` in the order of their names ignoring case, for `get`. Made
+    /// when a name is first looked up in this folder: four bytes an entry, where a second
+    /// copy of every name (which a table by name needs) nearly doubled the index.
+    by_name: OnceLock<Box<[u32]>>,
+}
+
+impl Folder {
+    fn new(mut entries: Vec<IndexEntry>) -> Folder {
+        entries.shrink_to_fit();
+        Folder {
+            entries,
+            by_name: OnceLock::new(),
+        }
+    }
+
+    /// The entry called `name`, ignoring case (names in a folder differ by more than case).
+    fn get(&self, name: &[u16]) -> Option<&IndexEntry> {
+        let by_name = self.by_name.get_or_init(|| {
+            let mut order: Vec<u32> = (0..self.entries.len() as u32).collect();
+            order.sort_unstable_by(|&a, &b| {
+                cmp_upper(
+                    &self.entries[a as usize].entry.name,
+                    &self.entries[b as usize].entry.name,
+                )
+            });
+            order.into_boxed_slice()
+        });
+        let at = by_name
+            .binary_search_by(|&i| cmp_upper(&self.entries[i as usize].entry.name, name))
+            .ok()?;
+        self.entries.get(by_name[at] as usize)
+    }
+}
+
 pub struct ArchiveIndex {
     pub format: Format,
     /// Folder (upper-cased inner path, "" = root) → its entries.
-    folders: HashMap<Vec<u16>, Vec<IndexEntry>>,
-    /// Folder → upper-cased entry name → position in `folders`, for `get`.
-    names: HashMap<Vec<u16>, HashMap<Vec<u16>, usize>>,
+    folders: HashMap<Vec<u16>, Folder>,
     /// Path and stamp of every file the index was read from (one per RAR volume, else
     /// one; empty for indexes not built from a file): its locators are only valid for
     /// those files.
@@ -110,6 +149,18 @@ fn upper(s: &[u16]) -> Vec<u16> {
         .collect()
 }
 
+/// The characters of `upper(s)`, without building it.
+fn upper_chars(s: &[u16]) -> impl Iterator<Item = char> + '_ {
+    char::decode_utf16(s.iter().copied())
+        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .flat_map(char::to_uppercase)
+}
+
+/// An order of names in which two are equal exactly when `upper` makes them the same.
+fn cmp_upper(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
+    upper_chars(a).cmp(upper_chars(b))
+}
+
 fn join(parent: &[u16], name: &[u16]) -> Vec<u16> {
     let mut p = parent.to_vec();
     if !p.is_empty() {
@@ -122,7 +173,9 @@ fn join(parent: &[u16], name: &[u16]) -> Vec<u16> {
 impl ArchiveIndex {
     /// Entries of the folder `inner` (components joined by `\`, "" = root).
     pub fn list(&self, inner: &[u16]) -> Option<&[IndexEntry]> {
-        self.folders.get(&upper(inner)).map(Vec::as_slice)
+        self.folders
+            .get(&upper(inner))
+            .map(|f| f.entries.as_slice())
     }
 
     /// `inner` itself and, for a folder, everything below it, with inner paths. Folders
@@ -159,11 +212,16 @@ impl ArchiveIndex {
             .sum()
     }
 
+    /// How many entries the index holds, folders included: what it costs to keep.
+    pub fn entry_count(&self) -> usize {
+        self.folders.values().map(|f| f.entries.len()).sum()
+    }
+
     /// How many distinct data locations `wanted` picks (a one-pass read can stop after them).
     pub fn wanted_count(&self, wanted: &dyn Fn(&Locator) -> Option<usize>) -> usize {
         self.folders
             .values()
-            .flatten()
+            .flat_map(|f| &f.entries)
             .map(|e| e.locator)
             .filter(|l| wanted(l).is_some())
             .collect::<std::collections::HashSet<_>>()
@@ -177,9 +235,7 @@ impl ArchiveIndex {
             Some(i) => (&inner[..i], &inner[i + 1..]),
             None => (&inner[..0], inner),
         };
-        let folder = upper(parent);
-        let at = *self.names.get(&folder)?.get(&upper(name))?;
-        self.folders.get(&folder)?.get(at)
+        self.folders.get(&upper(parent))?.get(name)
     }
 }
 
@@ -292,23 +348,15 @@ fn hidden_noise(comps: &[String]) -> bool {
 
 pub(crate) fn from_raw(format: Format, raw: Vec<RawEntry>) -> ArchiveIndex {
     let root = tree(raw, false);
-    let mut folders = HashMap::new();
-    emit(&root, &[], &mut folders, None);
-    let names = folders
-        .iter()
-        .map(|(k, list)| {
-            let by_name = list
-                .iter()
-                .enumerate()
-                .map(|(i, e)| (upper(&e.entry.name), i))
-                .collect();
-            (k.clone(), by_name)
-        })
+    let mut listed = HashMap::new();
+    emit(&root, &[], &mut listed, None);
+    let folders = listed
+        .into_iter()
+        .map(|(path, entries)| (path, Folder::new(entries)))
         .collect();
     ArchiveIndex {
         format,
         folders,
-        names,
         stamp: Vec::new(),
         headers_encrypted: false,
         solid: false,
@@ -352,7 +400,9 @@ pub(crate) fn shown_paths(entries: &[(String, bool)]) -> Vec<Option<String>> {
 /// The folder tree of `raw`: entries normalized, hard links resolved. With `keep_noise`,
 /// hidden `.DS_Store` files are attached to their folder (if it is listed anyway).
 fn tree(raw: Vec<RawEntry>, keep_noise: bool) -> Dir {
-    // Files by normalized path, for resolving hard links.
+    // Files by normalized path, for resolving hard links: only an archive that has one
+    // needs them (tar, RAR), and they are a copy of every path.
+    let links = raw.iter().any(|r| matches!(r.kind, RawKind::HardLink(_)));
     let mut files: HashMap<String, (Locator, u64, u64)> = HashMap::new();
     let mut entries = Vec::with_capacity(raw.len());
     let mut noise = Vec::new();
@@ -369,7 +419,7 @@ fn tree(raw: Vec<RawEntry>, keep_noise: bool) -> Dir {
             }
             continue;
         }
-        if r.kind == RawKind::File {
+        if links && r.kind == RawKind::File {
             files.insert(
                 comps.join("\\").to_uppercase(),
                 (r.locator, r.size, r.mtime),
@@ -403,7 +453,13 @@ fn tree(raw: Vec<RawEntry>, keep_noise: bool) -> Dir {
             d.meta = Some((r.mtime, r.attrs));
             d.entries.push(r.locator);
         } else {
-            dir.node(last).files.push((last.clone(), r));
+            let files = &mut dir.node(last).files;
+            // Nearly every name is one file: room for one, not the four a first push takes
+            // (half a kilobyte for each file of the archive while the index is built).
+            if files.is_empty() {
+                files.reserve_exact(1);
+            }
+            files.push((last.clone(), r));
         }
     }
     // Only into folders that exist anyway: a hidden file must not make one appear.
@@ -521,16 +577,13 @@ fn emit(
             let (attrs, link) = match &r.kind {
                 RawKind::Symlink(t) => (
                     attrs | ATTR_REPARSE_POINT,
-                    Some(LinkKind::Symlink(t.clone())),
+                    Some(Box::new(LinkKind::Symlink(t.clone()))),
                 ),
-                RawKind::HardLink(t) => (attrs, Some(LinkKind::Hard(t.clone()))),
+                RawKind::HardLink(t) => (attrs, Some(Box::new(LinkKind::Hard(t.clone())))),
                 _ => (attrs, None),
             };
             let mut entry = Entry::new(&name, r.size, r.mtime, attrs);
-            if link
-                .as_ref()
-                .is_some_and(|l| matches!(l, LinkKind::Symlink(_)))
-            {
+            if matches!(link.as_deref(), Some(LinkKind::Symlink(_))) {
                 entry.reparse_tag = TAG_SYMLINK;
             }
             list.push(IndexEntry {
@@ -651,6 +704,40 @@ pub(crate) mod tests {
             locator: Locator::Zip(0),
             encrypted: false,
         }
+    }
+
+    #[test]
+    fn names_are_found_ignoring_case_as_the_listing_made_them_differ() {
+        // What `upper` makes equal is one name, whatever the script; the rest are apart.
+        let names = [
+            "readme.TXT",
+            "Readme (2).txt",
+            "ЖУК.md",
+            "жук2.md",
+            "straße.txt",
+            "STRASSE2.txt",
+            "a\u{1F600}.bin",
+            "ａ.txt",
+            "z",
+            "A",
+        ];
+        let entries: Vec<(&str, bool)> = names.iter().map(|n| (*n, false)).collect();
+        let ix = from_raw_for_tests(&entries);
+        for name in names {
+            for spelling in [name.to_string(), name.to_uppercase(), name.to_lowercase()] {
+                // A spelling that `upper` tells apart from the name is another name.
+                let same = upper(&w(&spelling)) == upper(&w(name));
+                let found = ix.get(&w(&spelling)).map(|e| e.entry.name.to_vec());
+                assert_eq!(found, same.then(|| w(name)), "{spelling} for {name}");
+            }
+        }
+        assert!(ix.get(&w("readme")).is_none() && ix.get(&w("")).is_none());
+        // In a folder too, and the folder itself by any case.
+        let ix = from_raw_for_tests(&[("Dir/Sub/File.TXT", false), ("Dir/other", false)]);
+        assert_eq!(names_of(&ix, "DIR"), ["Sub", "other"]);
+        assert!(ix.get(&w("dir\\SUB\\file.txt")).is_some());
+        assert!(ix.get(&w("dir\\sub")).is_some_and(|e| e.entry.is_dir()));
+        assert!(ix.get(&w("dir\\sub\\file")).is_none());
     }
 
     #[test]
@@ -854,11 +941,17 @@ pub(crate) mod tests {
         );
         let hard = ix.get(&w("hard.txt")).unwrap();
         let real = ix.get(&w("real.txt")).unwrap();
-        assert_eq!(hard.link, Some(LinkKind::Hard("real.txt".into())));
+        assert_eq!(
+            hard.link.as_deref(),
+            Some(&LinkKind::Hard("real.txt".into()))
+        );
         assert_eq!(hard.entry.size, 5);
         assert_eq!(hard.locator, real.locator);
         let sym = ix.get(&w("sym")).unwrap();
-        assert_eq!(sym.link, Some(LinkKind::Symlink("real.txt".into())));
+        assert_eq!(
+            sym.link.as_deref(),
+            Some(&LinkKind::Symlink("real.txt".into()))
+        );
         assert_eq!(ix.get(&w("dangling")).unwrap().locator, Locator::Missing);
     }
 

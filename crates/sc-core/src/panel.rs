@@ -29,6 +29,9 @@ pub struct Stats {
 #[derive(Debug, Default)]
 pub struct PanelModel {
     path: Option<WPath>,
+    /// Whether `path` has somewhere to go up to, so the view starts with a ".." row. Kept
+    /// here because `row` asks for every painted cell and `WPath::up` allocates.
+    has_parent: bool,
     entries: Vec<Entry>,
     view: Vec<u32>,
     marked: Vec<bool>,
@@ -41,6 +44,9 @@ pub struct PanelModel {
     /// Computed folder sizes (Space, Alt+Shift+Enter) by name: the Size column and, after
     /// `resort_now`, the sort by size. Kept across a refresh of the same folder.
     dir_sizes: HashMap<Box<[u16]>, u64>,
+    /// `stats()` as last worked out; dropped by every change of the model. The footer asks
+    /// for it at each paint, and it counts every entry shown.
+    stats: std::cell::Cell<Option<Stats>>,
 }
 
 /// Whether an entry is shown: quick filter and the hidden/system files settings.
@@ -72,7 +78,7 @@ impl PanelModel {
     /// A ".." row wherever "up" leads somewhere: also on a share root (to its computer) and
     /// on a computer (to the network).
     fn has_parent_row(&self) -> bool {
-        self.path.as_ref().is_some_and(|p| p.up().is_some())
+        self.has_parent
     }
 
     fn row_offset(&self) -> usize {
@@ -81,6 +87,8 @@ impl PanelModel {
 
     /// Starts showing a new directory with its first batch of entries.
     pub fn reset(&mut self, path: WPath, entries: Vec<Entry>) {
+        self.stats.set(None);
+        self.has_parent = path.up().is_some();
         self.path = Some(path);
         self.entries.clear();
         self.view.clear();
@@ -90,7 +98,9 @@ impl PanelModel {
 
     /// Adds more entries of the current directory and re-sorts.
     pub fn append(&mut self, entries: Vec<Entry>) {
+        self.stats.set(None);
         let start = self.entries.len() as u32;
+        let shown = self.view.len();
         self.marked.resize(self.marked.len() + entries.len(), false);
         let (filter, hide) = (&self.filter, self.hide_attrs);
         self.view.extend(
@@ -101,13 +111,14 @@ impl PanelModel {
                 .map(|(i, _)| start + i as u32),
         );
         self.entries.extend(entries);
-        self.resort();
+        self.resort_after(shown);
     }
 
     /// Quick filter text (mask rules of search: substring unless it has `*` or `?`).
     /// Empty text removes the filter. Marks on entries that get hidden are cleared, so
     /// an operation never touches files the user cannot see.
     pub fn set_filter(&mut self, text: &str) {
+        self.stats.set(None);
         self.filter_text = text.to_string();
         self.filter = Mask::new(text);
         self.rebuild_view();
@@ -118,6 +129,7 @@ impl PanelModel {
     /// [`ATTR_SYSTEM`](crate::entry::ATTR_SYSTEM), 0 shows everything. Same mark rule as
     /// the filter.
     pub fn set_hide_attrs(&mut self, attrs: u32) {
+        self.stats.set(None);
         if attrs != self.hide_attrs {
             self.hide_attrs = attrs;
             self.rebuild_view();
@@ -153,28 +165,46 @@ impl PanelModel {
     }
 
     pub fn set_sort(&mut self, sort: SortSpec) {
+        self.stats.set(None);
         self.sort = sort;
         self.resort();
     }
 
     fn resort(&mut self) {
+        self.resort_after(0);
+    }
+
+    /// Sorts the view, whose first `sorted` rows were in order before more were added
+    /// behind them (a listing arrives in batches): the new rows are sorted alone and the
+    /// two runs merged, not everything sorted again for every batch.
+    fn resort_after(&mut self, sorted: usize) {
         let entries = &self.entries;
         let spec = self.sort;
         let sizes = &self.dir_sizes;
         let size = |e: &Entry| sizes.get(&e.name).copied();
+        let by_spec = |a: &u32, b: &u32| {
+            compare_with(&entries[*a as usize], &entries[*b as usize], spec, &size)
+        };
         // Names are unique within a directory, so an unstable sort is deterministic.
-        self.view.sort_unstable_by(|&a, &b| {
-            compare_with(&entries[a as usize], &entries[b as usize], spec, &size)
-        });
+        if sorted == 0 || sorted >= self.view.len() {
+            self.view.sort_unstable_by(by_spec);
+            return;
+        }
+        self.view[sorted..].sort_unstable_by(by_spec);
+        // A stable sort merges runs it finds, and is a full sort where the head was not in
+        // order after all (folder sizes that came in since).
+        self.view.sort_by(by_spec);
     }
 
     /// Re-sorts with the folder sizes known now (the end of a size calculation).
     pub fn resort_now(&mut self) {
+        self.stats.set(None);
         self.resort();
     }
 
     /// A computed folder size; the order changes only at the next re-sort.
     pub fn set_dir_size(&mut self, name: Box<[u16]>, bytes: u64) {
+        self.stats.set(None);
         self.dir_sizes.insert(name, bytes);
     }
 
@@ -183,6 +213,7 @@ impl PanelModel {
     }
 
     pub fn clear_dir_sizes(&mut self) {
+        self.stats.set(None);
         self.dir_sizes.clear();
     }
 
@@ -242,6 +273,7 @@ impl PanelModel {
 
     /// Toggles the mark of a row; ".." cannot be marked. Returns the new state.
     pub fn toggle_mark(&mut self, row: usize) -> bool {
+        self.stats.set(None);
         match self.entry_index(row) {
             Some(i) => {
                 let m = &mut self.marked[i as usize];
@@ -255,6 +287,7 @@ impl PanelModel {
     /// Sets the mark of a row (right-button drag marking); ".." is left alone.
     /// Returns true if the mark changed.
     pub fn set_mark(&mut self, row: usize, value: bool) -> bool {
+        self.stats.set(None);
         match self.entry_index(row) {
             Some(i) if self.marked[i as usize] != value => {
                 self.marked[i as usize] = value;
@@ -266,6 +299,7 @@ impl PanelModel {
 
     /// Marks every visible entry (the quick filter limits it).
     pub fn mark_all(&mut self, include_dirs: bool) {
+        self.stats.set(None);
         for &i in &self.view {
             if include_dirs || !self.entries[i as usize].is_dir() {
                 self.marked[i as usize] = true;
@@ -275,6 +309,7 @@ impl PanelModel {
 
     /// Sets the mark of every visible entry for which `pred` holds (".." excluded).
     pub fn set_marks_where(&mut self, value: bool, pred: impl Fn(&Entry) -> bool) {
+        self.stats.set(None);
         for &i in &self.view {
             if pred(&self.entries[i as usize]) {
                 self.marked[i as usize] = value;
@@ -283,11 +318,13 @@ impl PanelModel {
     }
 
     pub fn unmark_all(&mut self) {
+        self.stats.set(None);
         self.marked.iter_mut().for_each(|m| *m = false);
     }
 
     /// Inverts marks on files (directories are left alone, as in Total Commander).
     pub fn invert_marks(&mut self) {
+        self.stats.set(None);
         for &i in &self.view {
             if !self.entries[i as usize].is_dir() {
                 let m = &mut self.marked[i as usize];
@@ -307,6 +344,7 @@ impl PanelModel {
 
     /// Re-applies marks by name after a refresh.
     pub fn mark_names(&mut self, names: &HashSet<Box<[u16]>>) {
+        self.stats.set(None);
         for &i in &self.view {
             if names.contains(&self.entries[i as usize].name) {
                 self.marked[i as usize] = true;
@@ -315,6 +353,15 @@ impl PanelModel {
     }
 
     pub fn stats(&self) -> Stats {
+        if let Some(s) = self.stats.get() {
+            return s;
+        }
+        let s = self.count_stats();
+        self.stats.set(Some(s));
+        s
+    }
+
+    fn count_stats(&self) -> Stats {
         let mut s = Stats::default();
         // Visible entries only: the footer describes what the panel shows.
         for &i in &self.view {
@@ -353,6 +400,100 @@ mod tests {
         match m.row(r).unwrap() {
             Row::Parent => "..".into(),
             Row::Entry(_, e) => String::from_utf16_lossy(&e.name),
+        }
+    }
+
+    #[test]
+    fn kept_totals_follow_every_change() {
+        let mut m = PanelModel::new(SortSpec::default());
+        let mut x = 0x2545_F491u32;
+        let mut next = |n: u32| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x % n
+        };
+        let entries = |next: &mut dyn FnMut(u32) -> u32, from: u32| -> Vec<Entry> {
+            (from..from + 40)
+                .map(|i| {
+                    let attrs = [0, ATTR_DIRECTORY, crate::entry::ATTR_HIDDEN][next(3) as usize];
+                    Entry::new(
+                        &w(&format!("n{i:03}.{}", ["txt", "md"][next(2) as usize])),
+                        u64::from(next(1000)),
+                        0,
+                        attrs,
+                    )
+                })
+                .collect()
+        };
+        m.reset(WPath::parse(r"C:\x").unwrap(), entries(&mut next, 0));
+        for step in 0..400u32 {
+            let _ = m.stats(); // kept, so that a change that forgot to drop it shows
+            let rows = m.row_count();
+            match next(13) {
+                0 => m.append(entries(&mut next, 1000 + step * 40)),
+                1 => m.set_filter(["", "*.md", "n0"][next(3) as usize]),
+                2 => m.set_hide_attrs([0, crate::entry::ATTR_HIDDEN][next(2) as usize]),
+                3 => {
+                    let _ = m.toggle_mark(next(rows.max(1) as u32) as usize);
+                }
+                4 => {
+                    let _ = m.set_mark(next(rows.max(1) as u32) as usize, next(2) == 0);
+                }
+                5 => m.mark_all(next(2) == 0),
+                6 => m.set_marks_where(next(2) == 0, |e| e.size % 2 == 0),
+                7 => m.unmark_all(),
+                8 => m.invert_marks(),
+                9 => {
+                    let names = m.marked_names();
+                    m.unmark_all();
+                    m.mark_names(&names);
+                }
+                10 => m.set_sort(SortSpec {
+                    key: [SortKey::Name, SortKey::Size][next(2) as usize],
+                    descending: next(2) == 0,
+                }),
+                11 => m.reset(WPath::parse(r"C:\y").unwrap(), entries(&mut next, 5000)),
+                _ => m.set_dir_size(w("n001.txt").into(), 7),
+            }
+            assert_eq!(m.stats(), m.count_stats(), "step {step}");
+        }
+    }
+
+    #[test]
+    fn batches_sort_as_one_listing_would() {
+        let names: Vec<String> = (0..500u32)
+            .map(|i| format!("f{:03}.txt", i.wrapping_mul(7919) % 500))
+            .collect();
+        let entry = |n: &String| e(n, u64::from(n.as_bytes()[2]), n.ends_with("7.txt"));
+        for key in [SortKey::Name, SortKey::Size, SortKey::Ext] {
+            for descending in [false, true] {
+                let spec = SortSpec { key, descending };
+                let mut whole = PanelModel::new(spec);
+                whole.reset(
+                    WPath::parse(r"C:\x").unwrap(),
+                    names.iter().map(entry).collect(),
+                );
+                let mut parts = PanelModel::new(spec);
+                parts.reset(WPath::parse(r"C:\x").unwrap(), Vec::new());
+                for chunk in names.chunks(64) {
+                    parts.append(chunk.iter().map(entry).collect());
+                }
+                // Sizes that arrive between two batches leave the head out of order.
+                parts.set_dir_size(w("f007.txt").into(), 1 << 40);
+                whole.set_dir_size(w("f007.txt").into(), 1 << 40);
+                parts.append(vec![e("zz-last", 3, false)]);
+                whole.append(vec![e("zz-last", 3, false)]);
+                whole.resort_now();
+                let rows = |m: &PanelModel| -> Vec<String> {
+                    (0..m.row_count()).map(|r| row_name(m, r)).collect()
+                };
+                assert_eq!(
+                    rows(&parts),
+                    rows(&whole),
+                    "{key:?} descending {descending}"
+                );
+            }
         }
     }
 
