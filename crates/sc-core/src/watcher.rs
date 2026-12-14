@@ -241,9 +241,21 @@ mod imp {
         notify: &dyn Fn(),
         interval: Duration,
     ) {
-        let Some(mut last) = fingerprint(path) else {
+        let Some(last) = fingerprint(path) else {
             return; // not listable: no live updates, as when a notification fails
         };
+        poll_from(path, last, stop, pacing, notify, interval);
+    }
+
+    /// `poll` from a fingerprint `last` already taken: changes are what differs from it.
+    pub fn poll_from(
+        path: &WPath,
+        mut last: u64,
+        stop: &Event,
+        pacing: &Pacing,
+        notify: &dyn Fn(),
+        interval: Duration,
+    ) {
         loop {
             let ms = match pacing.get() {
                 Pace::Live => u32::try_from(interval.as_millis()).unwrap_or(INFINITE - 1),
@@ -278,7 +290,7 @@ mod imp {
     }
 
     /// A hash of what a listing shows, independent of the order of the entries.
-    fn fingerprint(path: &WPath) -> Option<u64> {
+    pub fn fingerprint(path: &WPath) -> Option<u64> {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut sum = 0u64;
         let mut count = 0u64;
@@ -360,6 +372,22 @@ mod tests {
     use crate::storage::VolumeFacts;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// How long a test waits for something that must happen: long enough for a loaded CI
+    /// machine, and only spent in full when the test is failing anyway.
+    const DEADLINE: Duration = Duration::from_secs(5);
+
+    /// Waits until `hits` reaches `want` (or DEADLINE passes) and returns what it is then.
+    fn wait_for(hits: &AtomicUsize, want: usize) -> usize {
+        let start = std::time::Instant::now();
+        loop {
+            let n = hits.load(Ordering::SeqCst);
+            if n >= want || start.elapsed() >= DEADLINE {
+                return n;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn reports_changes_and_stops() {
         let dir = std::env::temp_dir().join(format!("sc-watch-{}", std::process::id()));
@@ -376,8 +404,10 @@ mod tests {
         for i in 0..50 {
             std::fs::write(dir.join(format!("f{i}")), b"x").unwrap();
         }
+        // Long enough for every notification of the burst; on a slow machine the first
+        // may take longer still.
         std::thread::sleep(DEBOUNCE * 4 + MAX_DELAY);
-        let n = hits.load(Ordering::SeqCst);
+        let n = wait_for(&hits, 1);
         assert!((1..=3).contains(&n), "expected 1-3 notifications, got {n}");
         drop(w);
         std::thread::sleep(Duration::from_millis(100));
@@ -441,13 +471,16 @@ mod tests {
         Arc<imp::Event>,
         std::thread::JoinHandle<()>,
     ) {
-        let (hits, stop, _, thread) = start_paced(dir);
+        let (hits, stop, _, thread) = start_paced(dir, Duration::from_millis(50));
         (hits, stop, thread)
     }
 
-    /// `start_polling`, with the pace to set.
+    /// `start_polling` looking every `interval`, with the pace to set. The folder's first
+    /// fingerprint is taken here, before the thread starts: what the test changes afterwards
+    /// is a change, however late the thread gets going.
     fn start_paced(
         dir: &std::path::Path,
+        interval: Duration,
     ) -> (
         Arc<AtomicUsize>,
         Arc<imp::Event>,
@@ -458,29 +491,44 @@ mod tests {
         let stop = Arc::new(imp::Event::new().unwrap());
         let pacing = Arc::new(imp::Pacing::new().unwrap());
         let path = WPath::parse(&dir.to_string_lossy()).unwrap();
+        let first = imp::fingerprint(&path).unwrap();
         let (h, s, p) = (hits.clone(), stop.clone(), pacing.clone());
         let thread = std::thread::spawn(move || {
-            imp::poll(
+            imp::poll_from(
                 &path,
+                first,
                 &s,
                 &p,
                 &|| {
                     h.fetch_add(1, Ordering::SeqCst);
                 },
-                Duration::from_millis(50),
+                interval,
             )
         });
         (hits, stop, pacing, thread)
+    }
+
+    /// Stops the watcher's thread and checks that it ends at once: woken by the stop, not
+    /// at its next look (never, when parked). The bound leaves room for a slow machine.
+    fn stop_at_once(stop: &imp::Event, thread: std::thread::JoinHandle<()>) {
+        let t = std::time::Instant::now();
+        stop.set();
+        thread.join().unwrap();
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
     }
 
     #[test]
     fn a_parked_folder_is_not_polled_and_catches_up_when_shown() {
         let dir = temp_dir("poll-parked");
         std::fs::write(dir.join("a"), b"x").unwrap();
-        let (hits, stop, pacing, thread) = start_paced(&dir);
+        // In the background a look comes five intervals apart: 2 s, so "at once" below can
+        // be told from "at the next look" with room to spare.
+        let interval = Duration::from_millis(400);
+        let (hits, stop, pacing, thread) = start_paced(&dir, interval);
         std::thread::sleep(Duration::from_millis(150));
         pacing.set(Pace::Parked);
-        std::thread::sleep(Duration::from_millis(100));
+        // A look already under way when the pace changed may still finish.
+        std::thread::sleep(Duration::from_millis(200));
         std::fs::write(dir.join("b"), b"x").unwrap();
         std::thread::sleep(Duration::from_millis(400));
         assert_eq!(
@@ -488,25 +536,23 @@ mod tests {
             0,
             "nobody looks while it is parked"
         );
-        // Shown again: looked at at once, not after the next interval.
+        // Shown again: looked at at once, not at the next look in the background.
+        let shown = std::time::Instant::now();
         pacing.set(Pace::Background);
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(hits.load(Ordering::SeqCst), 1, "what changed meanwhile");
+        assert_eq!(wait_for(&hits, 1), 1, "what changed meanwhile");
+        let background = interval * BACKGROUND_SLOWER;
+        assert!(
+            shown.elapsed() < background / 2,
+            "looked at after {:?}, not at once",
+            shown.elapsed()
+        );
         // In the background it is still polled, five intervals apart.
         std::fs::write(dir.join("c"), b"x").unwrap();
-        std::thread::sleep(Duration::from_millis(600));
-        assert_eq!(hits.load(Ordering::SeqCst), 2, "slower, not never");
+        assert_eq!(wait_for(&hits, 2), 2, "slower, not never");
         // A parked watcher stops at once too.
         pacing.set(Pace::Parked);
         std::thread::sleep(Duration::from_millis(50));
-        let t = std::time::Instant::now();
-        stop.set();
-        thread.join().unwrap();
-        assert!(
-            t.elapsed() < Duration::from_millis(500),
-            "{:?}",
-            t.elapsed()
-        );
+        stop_at_once(&stop, thread);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -518,19 +564,13 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(hits.load(Ordering::SeqCst), 0, "nothing changed yet");
         std::fs::write(dir.join("b"), b"x").unwrap();
-        std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(hits.load(Ordering::SeqCst), 1, "a new file");
+        assert_eq!(wait_for(&hits, 1), 1, "a new file");
         std::fs::write(dir.join("a"), b"longer").unwrap();
+        assert_eq!(wait_for(&hits, 2), 2, "a file changed size");
+        // Nothing more without a change.
         std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(hits.load(Ordering::SeqCst), 2, "a file changed size");
-        let t = std::time::Instant::now();
-        stop.set();
-        thread.join().unwrap();
-        assert!(
-            t.elapsed() < Duration::from_millis(500),
-            "{:?}",
-            t.elapsed()
-        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "no change, no report");
+        stop_at_once(&stop, thread);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
