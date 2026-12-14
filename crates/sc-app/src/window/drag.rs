@@ -241,7 +241,7 @@ impl ListDropTarget {
 
 /// Dropped file paths, or None if any is unusable: not a full path, or a drive root
 /// (copying a whole drive is not something a drop should start).
-fn parse_paths(paths: &[Vec<u16>]) -> Option<Vec<WPath>> {
+pub(super) fn parse_paths(paths: &[Vec<u16>]) -> Option<Vec<WPath>> {
     paths
         .iter()
         .map(|p| WPath::parse_wide(p).filter(|w| w.parent().is_some()))
@@ -593,26 +593,11 @@ impl MainWindow {
         let mut items = match dropped {
             Dropped::Panel(d) => CopyItems::listed(d.panel, d.base, d.names, d.archive),
             Dropped::Unread => return, // read above
-            Dropped::Files(sources) => {
-                // The deepest folder holding them all, whichever came first; there is one:
-                // items sharing none were refused at the drop.
-                let Some(base) = dnd::drop_base(&sources) else {
-                    return;
-                };
-                let names = sources
-                    .iter()
-                    .filter_map(|p| p.parent().map(|(_, leaf)| leaf))
-                    .collect();
-                CopyItems {
-                    panel: drop.panel,
-                    base,
-                    names,
-                    sources,
-                    archive: None,
-                    listed: false,
-                    hold: None,
-                }
-            }
+            // There is a folder holding them all: items sharing none were refused at the drop.
+            Dropped::Files(sources) => match CopyItems::files(drop.panel, sources) {
+                Some(items) => items,
+                None => return,
+            },
         };
         items.hold = drop.hold;
         self.copy_or_move_items(items, is_move, Some(&drop.target));

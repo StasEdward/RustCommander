@@ -67,9 +67,12 @@ pub enum Cmd {
     ImportButtonBar,
     SystemFiles,
     CheckUpdates,
+    CutToClipboard,
+    CopyToClipboard,
+    PasteFromClipboard,
 }
 
-const ALL: [Cmd; 40] = [
+const ALL: [Cmd; 43] = [
     Cmd::Attributes,
     Cmd::Properties,
     Cmd::CalcSpace,
@@ -110,6 +113,9 @@ const ALL: [Cmd; 40] = [
     Cmd::ImportButtonBar,
     Cmd::SystemFiles,
     Cmd::CheckUpdates,
+    Cmd::CutToClipboard,
+    Cmd::CopyToClipboard,
+    Cmd::PasteFromClipboard,
 ];
 
 impl Cmd {
@@ -137,6 +143,10 @@ const MENUS: &[(&str, &[Item])] = &[
             C(Cmd::Properties, "&Properties...\tAlt+Enter"),
             C(Cmd::CalcSpace, "Calculate &Occupied Space\tCtrl+L"),
             C(Cmd::CompareFiles, "Compare by &Content...\tCtrl+Shift+F3"),
+            Sep,
+            C(Cmd::CutToClipboard, "Cu&t to Clipboard\tCtrl+X"),
+            C(Cmd::CopyToClipboard, "Cop&y to Clipboard\tCtrl+C"),
+            C(Cmd::PasteFromClipboard, "Pa&ste from Clipboard...\tCtrl+V"),
             Sep,
             C(Cmd::Quit, "&Quit\tAlt+F4"),
         ],
@@ -305,6 +315,9 @@ fn cmd_name(cmd: Cmd) -> &'static str {
         Cmd::ImportButtonBar => "cm_ImportButtonBar",
         Cmd::SystemFiles => "cm_SwitchSystemFiles",
         Cmd::CheckUpdates => "cm_CheckForUpdates",
+        Cmd::CutToClipboard => "cm_CutToClipboard",
+        Cmd::CopyToClipboard => "cm_CopyToClipboard",
+        Cmd::PasteFromClipboard => "cm_PasteFromClipboard",
     }
 }
 
