@@ -1182,6 +1182,9 @@ fn move_out_of_zip(
     use crate::archive::zip_write::ZipChange;
     let mut copy = spec.clone();
     copy.kind = Kind::Copy;
+    // What is extracted is deleted from the archive below: each file has to be on the
+    // disk, not only in the system's cache, before that.
+    sh.ctl.flush_files.store(true, Ordering::Relaxed);
     let mut extracted = Vec::new();
     let mut summary = run_job_listing(id, &copy, sh, events, wake, Some(&mut extracted));
     if summary.state != JobState::Done {
@@ -4769,6 +4772,20 @@ mod tests {
             "skipped: stays in the zip"
         );
         assert_eq!(std::fs::read(t.path("dst\\b.txt")).unwrap(), b"mine");
+        // The entry is about to leave the archive: its copy has to be on the disk first.
+        assert!(crate::archive::extract::was_flushed(&t.path("dst\\a.txt")));
+    }
+
+    #[test]
+    fn copying_out_of_a_zip_does_not_flush_every_file() {
+        let t = Tmp::new("zr_copy_no_flush");
+        let z = t.path("a.zip");
+        zip_with(&z, &[("a.txt", b"aaa")]);
+        let spec = archive_spec(&z, &["a.txt"], t.w("dst"), OverwriteMode::Ask);
+        let out = run(spec, no_questions);
+        assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        assert_eq!(std::fs::read(t.path("dst\\a.txt")).unwrap(), b"aaa");
+        assert!(!crate::archive::extract::was_flushed(&t.path("dst\\a.txt")));
     }
 
     fn zip_names(p: &Path) -> Vec<String> {

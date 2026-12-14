@@ -413,8 +413,9 @@ pub fn write_entry(
         path: Some(&dst_str),
         counters,
     };
-    let result =
-        stream(src, out, size, ctl, counters).and_then(|out| finish(out, entry, archive, &dst_str));
+    let flush = ctl.flush_files.load(Ordering::Relaxed);
+    let result = stream(src, out, size, ctl, counters)
+        .and_then(|out| finish(out, entry, archive, &dst_str, flush));
     if result.is_ok() {
         partial.path = None;
     }
@@ -475,11 +476,26 @@ fn stream(
 
 /// Date, Mark of the Web (where the volume can hold it) and attributes, in an order that leaves a read-only file
 /// writable until its last step.
-fn finish(out: std::fs::File, entry: &IndexEntry, archive: &WPath, dst: &str) -> Result<(), i32> {
+fn finish(
+    out: std::fs::File,
+    entry: &IndexEntry,
+    archive: &WPath,
+    dst: &str,
+    flush: bool,
+) -> Result<(), i32> {
     if let Some(mtime) = filetime_to_system(entry.entry.mtime) {
         out.set_modified(mtime).map_err(|e| io_hr(&e))?;
     }
-    out.sync_data().ok();
+    // A flush for every file is what extracting many small ones spent its time on. It is
+    // kept where the entry is deleted from the archive next (`Control::flush_files`).
+    if flush {
+        out.sync_data().ok();
+        #[cfg(test)]
+        FLUSHED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(dst.to_string());
+    }
     drop(out);
     if let Ok(zone) = std::fs::read(format!("{}:Zone.Identifier", os_path(archive))) {
         let stream = format!("{dst}:Zone.Identifier");
@@ -706,6 +722,21 @@ thread_local! {
     static ENTRIES_SEEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Makes the Mark of the Web write fail, as on a volume without streams.
     static FAIL_MOTW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Targets flushed to the disk by `finish`, for tests of any thread to look their own up.
+#[cfg(test)]
+pub(crate) static FLUSHED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether `finish` flushed the file at `dst` (a path as `Path::display` gives it).
+#[cfg(test)]
+pub(crate) fn was_flushed(dst: &std::path::Path) -> bool {
+    let want = dst.to_string_lossy().to_uppercase();
+    FLUSHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|p| p.to_uppercase().trim_start_matches(r"\\?\") == want)
 }
 
 #[cfg(test)]
@@ -1042,6 +1073,43 @@ mod tests {
         let dst2 = t.file("d2.txt");
         extract(&plain, "d.txt", &dst2).unwrap();
         assert!(std::fs::read(format!("{}:Zone.Identifier", dst2.display())).is_err());
+    }
+
+    #[test]
+    fn a_file_is_flushed_only_when_the_job_asks() {
+        let t = TempDir::new("x-flush");
+        let zp = t.file("a.zip");
+        make_zip(&zp);
+        let index = index_of(&zp);
+        let counters = Counters::default();
+        let plain = t.file("plain.txt");
+        let ctl = Control::default();
+        extract_entry(
+            &wpath(&zp),
+            &index,
+            &w("d.txt"),
+            &wpath(&plain),
+            &ctl,
+            &counters,
+        )
+        .unwrap();
+        assert!(
+            !was_flushed(&plain),
+            "left to the cache, like a copied file"
+        );
+        let kept = t.file("kept.txt");
+        ctl.flush_files.store(true, Ordering::Relaxed);
+        extract_entry(
+            &wpath(&zp),
+            &index,
+            &w("d.txt"),
+            &wpath(&kept),
+            &ctl,
+            &counters,
+        )
+        .unwrap();
+        assert!(was_flushed(&kept));
+        assert_eq!(std::fs::read(&kept).unwrap(), b"dd");
     }
 
     #[test]

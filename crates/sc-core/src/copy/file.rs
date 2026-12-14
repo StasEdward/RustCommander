@@ -34,6 +34,10 @@ pub struct Control {
     pub paused: Mutex<bool>,
     pub cv: Condvar,
     pub cancel: AtomicBool,
+    /// Set by a job that removes the source once its copy is written (a move out of an
+    /// archive): each extracted file is then flushed to the disk before it is closed. Any
+    /// other extraction leaves that to the system's cache, as a plain copy does.
+    pub flush_files: AtomicBool,
 }
 
 impl Control {
