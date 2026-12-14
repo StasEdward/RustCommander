@@ -193,6 +193,9 @@ Speed:
 | F6 of a folder of 60,000 files on the same volume | 51-60 ms (its scan alone) | 17-33 ms (the whole job) | about 2x faster |
 | building the index of a 500,000-entry archive | 1.22 s | 0.89 s | 1.4x faster |
 | F5 of 10,000 marked files of one folder | 2.8-2.9 s | 2.0-2.4 s | 1.3x faster |
+| 10,000 marked files from 25 folders (400 each): wait before the files start | 801-932 ms | 413-451 ms | about 2x faster |
+| the same, F5 in all | 3.25-3.27 s | 2.60-2.96 s | 1.1-1.25x faster |
+| the same, F6 in all | 5.2-5.7 s | 4.6-5.0 s | 1.1-1.2x faster |
 | looking up a name in an archive index | 0.84 us | 2.36 us | 2.8x slower (the price of the smaller index) |
 | F3 of a file on a slow source (a read slowed to 6 s on purpose) | window after the read | window in 194 ms, the file when read | the program no longer stands still |
 
@@ -209,4 +212,5 @@ Memory:
 Exe: 7,221,248 bytes before, 6,215,168 after (-13.9%), with no speed change beyond noise (see "Build profile" above).
 
 - Not measured: changes that take work away without a benchmark of their own: allocations per list cell and per panel row, footer and main window repaints, refreshes that find nothing new, layout during a splitter drag, settings saved on a worker, special folder icons on a worker, polling of removable volumes while not seen, the search and extraction buffers, temp copies kept within 1 GB.
+- The 25-folder rows: "before" is the same build with the shared look at the selected items switched off (each step then looks for itself, as before the change); a separate build of the commit before could not be made, the compiler crashed building it in a new folder.
 - The lanes of a same-volume move: renames into one folder from eight threads at once took 27 s for 4,000 files here, one thread 1-1.4 s. That, not the scan, was most of the 72 s above.
