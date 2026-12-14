@@ -3916,29 +3916,39 @@ impl MainWindow {
                 }
             }
             let same_folder = st.model.path() == Some(&pending.path);
-            let (focus, marks) = restore_after(
-                pending.opts.focus,
-                pending.opts.keep_live,
-                same_folder,
-                st.name_at(old_cursor),
-                st.model.marked_names(),
-            );
-            st.model.reset(pending.path, entries);
-            st.focus_after_load = focus;
-            st.marks_after_load = marks;
-            st.top_after_load = pending.opts.scroll_top;
-            (st.model.row_count(), rewatch)
-        };
-        self.update_tab_title(idx, panel.active_tab.get());
-        let list = panel.list();
-        listview::set_count(list, count, quiet);
-        if !self.focus_pending_name(idx) && count > 0 {
-            let row = if quiet {
-                fallback_row.unwrap_or(0).min(count - 1)
+            if refresh_found_nothing_new(&pending.opts, same_folder, st.model.entries(), &entries) {
+                // The panel is right as it stands: its rows, marks, cursor and scroll
+                // stay untouched, with no sort and no repaint of the list. Only a name the
+                // caller asked for gets the cursor (when the listing is done).
+                st.focus_after_load = pending.opts.focus;
+                (None, rewatch)
             } else {
-                0
-            };
-            listview::set_cursor(list, row);
+                let (focus, marks) = restore_after(
+                    pending.opts.focus,
+                    pending.opts.keep_live,
+                    same_folder,
+                    st.name_at(old_cursor),
+                    st.model.marked_names(),
+                );
+                st.model.reset(pending.path, entries);
+                st.focus_after_load = focus;
+                st.marks_after_load = marks;
+                st.top_after_load = pending.opts.scroll_top;
+                (Some(st.model.row_count()), rewatch)
+            }
+        };
+        if let Some(count) = count {
+            self.update_tab_title(idx, panel.active_tab.get());
+            let list = panel.list();
+            listview::set_count(list, count, quiet);
+            if !self.focus_pending_name(idx) && count > 0 {
+                let row = if quiet {
+                    fallback_row.unwrap_or(0).min(count - 1)
+                } else {
+                    0
+                };
+                listview::set_cursor(list, row);
+            }
         }
         if rewatch {
             self.start_watcher(idx);
@@ -8881,6 +8891,21 @@ fn op_paths(op: &FileOp) -> impl Iterator<Item = &[u16]> {
     many.iter().chain(one).map(Vec::as_slice)
 }
 
+/// Whether a finished refresh found the folder exactly as the panel shows it: the same
+/// entries in the same order (a folder is listed in the same order each time, so a
+/// difference in order alone only costs the full swap). Then nothing needs doing, which is
+/// the usual end of the refresh after a file operation in the other panel, and of the one
+/// the folder watcher asks for right after it. Only for a refresh that keeps the panel as
+/// it is now (`keep_live`): any other listing resets marks and cursor.
+fn refresh_found_nothing_new(
+    opts: &NavOpts,
+    same_folder: bool,
+    shown: &[Entry],
+    found: &[Entry],
+) -> bool {
+    opts.quiet && opts.keep_live && opts.scroll_top.is_none() && same_folder && shown == found
+}
+
 /// What a finished listing restores. A refresh of the folder still shown (`keep_live`)
 /// takes the marks and the cursor's name from the panel as it is now: the user may have
 /// changed them while the folder was read, and marks taken back would be acted on by the
@@ -8940,6 +8965,40 @@ mod tests {
         assert!(new_file_name_problem("a/b").is_some(), "no folders");
         assert!(new_file_name_problem("a:b").is_some(), "not a valid name");
         assert!(new_file_name_problem("CON").is_some(), "a reserved name");
+    }
+
+    #[test]
+    fn a_refresh_that_finds_the_same_entries_changes_nothing() {
+        let e = |name: &str, size: u64| {
+            let name: Vec<u16> = name.encode_utf16().collect();
+            Entry::new(&name, size, 7, 0)
+        };
+        let shown = [e("a.txt", 1), e("b.txt", 2)];
+        let refresh = NavOpts {
+            quiet: true,
+            keep_live: true,
+            ..NavOpts::default()
+        };
+        let same = [e("a.txt", 1), e("b.txt", 2)];
+        assert!(refresh_found_nothing_new(&refresh, true, &shown, &same));
+        // Anything different is a real refresh: a size, a new or a missing file, the order.
+        for found in [
+            vec![e("a.txt", 1), e("b.txt", 3)],
+            vec![e("a.txt", 1), e("b.txt", 2), e("c.txt", 0)],
+            vec![e("a.txt", 1)],
+            vec![e("b.txt", 2), e("a.txt", 1)],
+        ] {
+            assert!(!refresh_found_nothing_new(&refresh, true, &shown, &found));
+        }
+        // So is the refresh that climbed to another folder, and any plain navigation.
+        assert!(!refresh_found_nothing_new(&refresh, false, &shown, &same));
+        let plain = NavOpts::default();
+        assert!(!refresh_found_nothing_new(&plain, true, &shown, &same));
+        let reset = NavOpts {
+            quiet: true,
+            ..NavOpts::default()
+        };
+        assert!(!refresh_found_nothing_new(&reset, true, &shown, &same));
     }
 
     #[test]
