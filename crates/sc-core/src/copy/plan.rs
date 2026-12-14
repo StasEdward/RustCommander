@@ -47,15 +47,73 @@ pub struct Plan {
     pub bytes: u64,
 }
 
+/// How many selected items of one folder make it cheaper to list the folder once than to
+/// look at each of them: a listing costs a fraction of a microsecond an entry, a look at
+/// one file tens of microseconds, so this pays off unless the folder holds a hundred times
+/// more than was selected in it.
+pub(crate) const LIST_FROM: usize = 512;
+
+/// The listing entries of the selected files, found in one listing of each folder that
+/// `LIST_FROM` or more of them are in, by the index of the item in `sources`. Folders and
+/// what is not found are left to be looked at one by one.
+pub(crate) fn listed_files(sources: &[WPath], from: usize) -> HashMap<usize, crate::entry::Entry> {
+    let mut by_parent: HashMap<WPath, HashMap<Vec<u16>, usize>> = HashMap::new();
+    for (k, s) in sources.iter().enumerate() {
+        if let Some((parent, name)) = s.parent() {
+            by_parent.entry(parent).or_default().insert(name, k);
+        }
+    }
+    let mut found = HashMap::new();
+    for (parent, names) in by_parent.into_iter().filter(|(_, n)| n.len() >= from) {
+        let _ = enumerate(&parent, &mut |e| {
+            if !e.is_dir()
+                && let Some(&k) = names.get(&*e.name)
+            {
+                found.insert(k, e);
+            }
+            true
+        });
+    }
+    found
+}
+
 /// Never fails as a whole: what cannot be read goes to [`Plan::unreadable`].
 pub fn scan(sources: &[WPath], target: &Target, mask: &MaskSet, cancel: &AtomicBool) -> Plan {
+    scan_listing_from(sources, target, mask, cancel, LIST_FROM)
+}
+
+/// `scan`, listing a folder for its selected files from `from` of them on.
+fn scan_listing_from(
+    sources: &[WPath],
+    target: &Target,
+    mask: &MaskSet,
+    cancel: &AtomicBool,
+    from: usize,
+) -> Plan {
     let mut plan = Plan::default();
+    let listed = listed_files(sources, from);
     // Parent index of each planned dir, for the bottom-up `has_files` pass.
     let mut parents: Vec<Option<usize>> = Vec::new();
 
-    for source in sources {
+    for (k, source) in sources.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             break;
+        }
+        // A file its folder's listing already told about: no look of its own.
+        if let Some(e) = listed.get(&k) {
+            if mask.matches(&leaf_name(source)) {
+                plan.bytes += e.size;
+                plan.files.push(PlanFile {
+                    source: source.clone(),
+                    target: target.dest_of(source),
+                    size: e.size,
+                    mtime: e.mtime,
+                    attrs: e.attrs,
+                    is_link: e.is_link(),
+                    dir_index: None,
+                });
+            }
+            continue;
         }
         // `\\?\` like the rest of the engine: the plain form would lose a trailing dot.
         let md = match std::fs::symlink_metadata(source.to_extended_os()) {
@@ -276,6 +334,50 @@ fn hresult(e: &std::io::Error) -> i32 {
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn files_found_in_their_folders_listing_are_planned_as_when_looked_at() {
+        let t = Tmp::new("listed");
+        for i in 0..40 {
+            t.file(&format!("a\\f{i:02}.txt"), i);
+        }
+        t.file("a\\sub\\in.txt", 3);
+        t.file("b\\other.txt", 5);
+        std::fs::write(t.0.join("a\\ro.txt"), b"ro").unwrap();
+        let mut perms = std::fs::metadata(t.0.join("a\\ro.txt"))
+            .unwrap()
+            .permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(t.0.join("a\\ro.txt"), perms).unwrap();
+        let w = |rel: &str| WPath::parse(&t.0.join(rel).to_string_lossy()).unwrap();
+        let mut sources: Vec<WPath> = (0..40).map(|i| w(&format!("a\\f{i:02}.txt"))).collect();
+        sources.extend([
+            w("a\\ro.txt"),
+            w("a\\sub"),
+            w("a\\gone.txt"),
+            w("b\\other.txt"),
+        ]);
+        let target = Target::Into(w("dst"));
+        let never = AtomicBool::new(false);
+        for mask in ["*.*", "f1*.txt"] {
+            let mask = MaskSet::parse(mask);
+            let one_by_one = scan_listing_from(&sources, &target, &mask, &never, usize::MAX);
+            let listed = scan_listing_from(&sources, &target, &mask, &never, 2);
+            assert_eq!(listed, one_by_one);
+        }
+        // From the folder with many, not the one with one; never a folder or a missing name.
+        let found = listed_files(&sources, 2);
+        assert_eq!(found.len(), 41, "the forty files and ro.txt");
+        assert!(found.keys().all(|&k| k <= 40));
+        let _ = std::fs::set_permissions(t.0.join("a\\ro.txt"), {
+            let mut p = std::fs::metadata(t.0.join("a\\ro.txt"))
+                .unwrap()
+                .permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            p.set_readonly(false);
+            p
+        });
+    }
 
     struct Tmp(PathBuf);
     impl Tmp {

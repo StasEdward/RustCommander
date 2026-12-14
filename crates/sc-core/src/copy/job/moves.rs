@@ -512,9 +512,11 @@ pub(super) fn scan_move(spec: &JobSpec, links: &[bool], cancel: &AtomicBool) -> 
 /// for the job proper like any other. So is everything once the job is cancelled.
 ///
 /// Gives the number of folders moved, and the sources left with their `links` flags.
+/// `files` are sources known to be files (from a listing of their folder): not looked at.
 pub(super) fn rename_first(
     spec: &JobSpec,
     links: &[bool],
+    files: &std::collections::HashSet<usize>,
     ctl: &Control,
 ) -> (u64, Vec<WPath>, Vec<bool>) {
     // Into a folder that is not there yet nothing can be renamed: the job makes it first,
@@ -526,11 +528,12 @@ pub(super) fn rename_first(
         };
     let mut moved = 0;
     let (mut rest, mut rest_links) = (Vec::new(), Vec::new());
-    for (source, &link) in spec.sources.iter().zip(links) {
-        let whole = ready && !link && ctl.wait_if_paused() && is_dir(source) && {
-            let target = spec.target.dest_of(source);
-            stat(&target).is_none() && rename(source, &target, false).is_ok()
-        };
+    for (k, (source, &link)) in spec.sources.iter().zip(links).enumerate() {
+        let whole =
+            ready && !link && !files.contains(&k) && ctl.wait_if_paused() && is_dir(source) && {
+                let target = spec.target.dest_of(source);
+                stat(&target).is_none() && rename(source, &target, false).is_ok()
+            };
         if whole {
             moved += 1;
         } else {

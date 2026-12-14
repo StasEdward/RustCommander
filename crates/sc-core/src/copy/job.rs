@@ -612,12 +612,14 @@ fn outermost_sources(sources: &[WPath], on_disk: bool) -> Option<Vec<WPath>> {
     for (k, s) in sources.iter().enumerate() {
         first_of.entry(key(s.as_wide())).or_insert(k);
     }
-    // Selected folders by id (a link by its own id), the first of each.
+    // Selected folders by id (a link by its own id), the first of each. The files of a
+    // folder with many selected are known from one listing of it, not looked at each.
     let mut folder_ids: HashMap<(u32, u32, u32), usize> = HashMap::new();
     let mut own_id = vec![None; sources.len()];
     if on_disk {
+        let files = crate::copy::plan::listed_files(sources, crate::copy::plan::LIST_FROM);
         for (k, s) in sources.iter().enumerate() {
-            if is_dir(s) {
+            if !files.contains_key(&k) && is_dir(s) {
                 own_id[k] = moves::file_id(s);
                 if let Some(id) = own_id[k] {
                     folder_ids.entry(id).or_insert(k);
@@ -721,9 +723,19 @@ fn run_job_listing(
     let mut summary = empty_summary();
     let moving = spec.kind == Kind::Move;
     *lock(&sh.state) = JobState::Scanning;
-    // Move: selected folder links move as one item, never emptied (see `moves`).
+    // Move: selected folder links move as one item, never emptied (see `moves`). The
+    // files of a folder with many selected are known from one listing of it.
+    let listed: std::collections::HashSet<usize> = if moving && spec.source_archive.is_none() {
+        crate::copy::plan::listed_files(&spec.sources, crate::copy::plan::LIST_FROM)
+            .into_keys()
+            .collect()
+    } else {
+        Default::default()
+    };
     let links: Vec<bool> = if moving {
-        spec.sources.iter().map(is_folder_link).collect()
+        (spec.sources.iter().enumerate())
+            .map(|(k, s)| !listed.contains(&k) && is_folder_link(s))
+            .collect()
     } else {
         Vec::new()
     };
@@ -773,7 +785,7 @@ fn run_job_listing(
         // Running, not scanning: this is the job's work already, and it waits while the
         // job is paused, which only a running job shows.
         *lock(&sh.state) = JobState::Running;
-        let (moved, sources, links) = moves::rename_first(spec, &links, &sh.ctl);
+        let (moved, sources, links) = moves::rename_first(spec, &links, &listed, &sh.ctl);
         *lock(&sh.state) = JobState::Scanning;
         summary.folders_moved = moved;
         rest = JobSpec {
@@ -1619,7 +1631,17 @@ impl<'a> Job<'a> {
             self.extract_in_one_pass(todo);
             return;
         }
-        let n = self.lane_count(todo.len());
+        // Renames on one volume go one at a time: several at once into one folder wait on
+        // each other (and on whatever scans new names), and were twenty times slower here
+        // than one after the other.
+        let renames_only = todo
+            .iter()
+            .all(|&i| self.method(self.file_top[i]) == Method::Rename);
+        let n = if renames_only {
+            1
+        } else {
+            self.lane_count(todo.len())
+        };
         {
             let mut q = lock(&self.queues);
             for i in todo {
@@ -1949,6 +1971,7 @@ impl<'a> Job<'a> {
                 }
                 Action::Stop => return Outcome::Stopped,
             };
+
             let fail = match res {
                 // The copy is complete: only now may the source go.
                 Ok(()) if method == Method::CopyThenDelete => return self.delete_source(f),
@@ -3395,6 +3418,35 @@ mod tests {
     }
 
     #[test]
+    fn files_renamed_on_one_volume_go_through_one_lane() {
+        let t = Tmp::new("mv_one_lane");
+        for i in 0..40 {
+            t.file(&format!("src\\f{i:02}.txt"), b"x");
+        }
+        t.dir("dst");
+        let sources: Vec<WPath> = (0..40).map(|i| t.w(&format!("src\\f{i:02}.txt"))).collect();
+        let (h, rx) = launch(move_spec(sources, t.w("dst"), OverwriteMode::Ask, "*.*"));
+        let out = drive(&h, &rx, no_questions);
+        assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        assert_eq!(out.summary.files_copied, 40);
+        assert_eq!(
+            super::lock(&h.shared.lanes).len(),
+            1,
+            "renames, one after the other"
+        );
+        assert_eq!(all_names(&t.path("dst")).len(), 40);
+        // A copy of the same files still has its lanes (where the machine has the CPUs).
+        let sources: Vec<WPath> = (0..40).map(|i| t.w(&format!("dst\\f{i:02}.txt"))).collect();
+        let (h, rx) = launch(spec(sources, t.w("copy"), OverwriteMode::Ask));
+        let out = drive(&h, &rx, no_questions);
+        assert_eq!(out.summary.files_copied, 40);
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        if cpus > 1 && has_seek_penalty(&t.w("copy")) != Some(true) {
+            assert!(super::lock(&h.shared.lanes).len() > 1);
+        }
+    }
+
+    #[test]
     fn folders_free_to_go_are_renamed_before_anything_is_scanned() {
         let t = Tmp::new("mv_rename_first");
         t.file("src\\A\\one.txt", b"1");
@@ -3414,17 +3466,23 @@ mod tests {
         let spec = move_spec(sources.clone(), t.w("dst"), OverwriteMode::Ask, "*.*");
         // Only matching files move with another mask: nothing goes whole.
         let masked = move_spec(sources.clone(), t.w("dst"), OverwriteMode::Ask, "*.txt");
-        assert_eq!(moves::rename_first(&masked, &links, &ctl).0, 0);
+        assert_eq!(
+            moves::rename_first(&masked, &links, &Default::default(), &ctl).0,
+            0
+        );
         // Into a folder that is not there yet: the job makes it first.
         let nowhere = move_spec(sources.clone(), t.w("none"), OverwriteMode::Ask, "*.*");
-        assert_eq!(moves::rename_first(&nowhere, &links, &ctl).0, 0);
+        assert_eq!(
+            moves::rename_first(&nowhere, &links, &Default::default(), &ctl).0,
+            0
+        );
         assert!(t.path("src\\A").exists() && !t.path("none").exists());
 
         // A scanner may still hold a file made a moment ago, and its folder cannot be
         // renamed meanwhile (the job then moves the files one by one): try until it can.
         let mut tries = 0;
         let (moved, rest, rest_links) = loop {
-            let got = moves::rename_first(&spec, &links, &ctl);
+            let got = moves::rename_first(&spec, &links, &Default::default(), &ctl);
             tries += 1;
             if got.0 == 1 || tries == 100 {
                 break got;
@@ -3450,7 +3508,10 @@ mod tests {
         t.file("src\\C\\c.txt", b"c");
         ctl.cancel();
         let again = move_spec(vec![t.w("src\\C")], t.w("dst"), OverwriteMode::Ask, "*.*");
-        assert_eq!(moves::rename_first(&again, &[false], &ctl).0, 0);
+        assert_eq!(
+            moves::rename_first(&again, &[false], &Default::default(), &ctl).0,
+            0
+        );
         assert!(t.path("src\\C\\c.txt").exists());
     }
 
