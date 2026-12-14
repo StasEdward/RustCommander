@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SignPath artifact configuration for the release exe (docs/code-signing.md). It is kept
+  here for review; SignPath uses the copy pasted into the project's artifact configuration.
+
+  The GitHub artifact the release workflow uploads is a zip with RustCommander.exe at its
+  root. SignPath signs the exe only if its version resource names the product
+  "Rust Commander" and the version the workflow passes as the "version" parameter
+  (X.Y.Z.0, as stamped into resources/app.rc).
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <pe-file path="RustCommander.exe" product-name="Rust Commander" product-version="${version}">
+      <authenticode-sign />
+    </pe-file>
+  </zip-file>
+</artifact-configuration>
