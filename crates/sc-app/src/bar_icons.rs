@@ -11,7 +11,7 @@ use std::sync::mpsc::Sender;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DT_CENTER, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, HDC, HGDIOBJ, OUT_DEFAULT_PRECIS,
+    DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
     SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
@@ -234,8 +234,8 @@ pub fn draw(
             stock.get(id, size > 20)
         }
     };
-    // SAFETY: valid paint DC; the icon outlives the call; the font made here is selected
-    // out and deleted.
+    // SAFETY: valid paint DC; the icon outlives the call; the glyph font is kept (see
+    // `glyph_font`) and selected out again before the call returns.
     unsafe {
         if let Some(h) = icon {
             let _ = DrawIconEx(hdc, x, y, h, size, size, 0, None, DI_NORMAL);
@@ -244,6 +244,42 @@ pub fn draw(
         let Action::Internal(command) = button.action() else {
             return;
         };
+        let font = glyph_font(size);
+        if font.is_invalid() {
+            return;
+        }
+        let old = SelectObject(hdc, HGDIOBJ(font.0));
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, text);
+        let mut symbol = [glyph(command) as u16];
+        let mut rc = *rc;
+        DrawTextW(
+            hdc,
+            &mut symbol,
+            &mut rc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        SelectObject(hdc, old);
+    }
+}
+
+thread_local! {
+    /// The glyph font of the button bar and the size it was made for. It was made and
+    /// deleted for every button at every paint of the bar; now when the size changes (DPI).
+    /// The bar is painted on the UI thread only; the last one is freed with the process.
+    static GLYPH_FONT: std::cell::Cell<(i32, HFONT)> =
+        const { std::cell::Cell::new((0, HFONT(std::ptr::null_mut()))) };
+}
+
+/// The Segoe MDL2 Assets font `size` pixels high, made once per size.
+fn glyph_font(size: i32) -> HFONT {
+    let (kept_size, kept) = GLYPH_FONT.get();
+    if kept_size == size && !kept.is_invalid() {
+        return kept;
+    }
+    // SAFETY: plain font creation; the one it replaces is no longer selected anywhere (it
+    // is selected only for the length of a `draw`), so deleting it is safe.
+    let font = unsafe {
         let font = CreateFontW(
             -size,
             0,
@@ -260,21 +296,11 @@ pub fn draw(
             0,
             w!("Segoe MDL2 Assets"),
         );
-        if font.is_invalid() {
-            return;
+        if !kept.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(kept.0));
         }
-        let old = SelectObject(hdc, HGDIOBJ(font.0));
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, text);
-        let mut symbol = [glyph(command) as u16];
-        let mut rc = *rc;
-        DrawTextW(
-            hdc,
-            &mut symbol,
-            &mut rc,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
-        SelectObject(hdc, old);
-        let _ = DeleteObject(HGDIOBJ(font.0));
-    }
+        font
+    };
+    GLYPH_FONT.set((size, font));
+    font
 }
