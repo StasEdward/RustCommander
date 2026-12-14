@@ -370,7 +370,7 @@ impl MainWindow {
         match effect {
             Dismiss::Hide(version) => {
                 self.settings.borrow_mut().update.dismissed = Some(version);
-                let _ = self.save_settings();
+                self.save_settings_soon();
                 self.set_update_state(State::Idle);
             }
             Dismiss::BackToOffer(release) => self.set_update_state(State::Available(release)),
@@ -518,7 +518,7 @@ impl MainWindow {
             u.last_check = Some(now_secs());
             u.found = newest.as_ref().map(|r| r.version).filter(|&v| v > current);
         }
-        let _ = self.save_settings();
+        self.save_settings_soon();
         *self.updates.releases.borrow_mut() = releases;
         // A download or a waiting update is not replaced by a newer offer.
         let busy = matches!(

@@ -123,6 +123,10 @@ const WM_APP_FILEOP_DONE: u32 = WM_APP + 4;
 const WM_APP_FEED_RESTAT: u32 = WM_APP + 14;
 /// Posted by a directory watcher: wparam = panel, lparam = watcher id.
 const WM_APP_DIRCHANGED: u32 = WM_APP + 5;
+/// The worker that asks the shell about special folders has answers (`Icons::take_answers`).
+const WM_APP_FOLDER_ICONS: u32 = WM_APP + 16;
+/// A save of the settings on the saving thread failed (`MainWindow::save_failure`).
+const WM_APP_SETTINGS_FAILED: u32 = WM_APP + 17;
 /// Folder size results are waiting in `size_rx`.
 const WM_APP_DIRSIZE: u32 = WM_APP + 6;
 /// Drive label/space results are waiting in `info_rx`.
@@ -635,6 +639,11 @@ struct MainWindow {
     settings_location: Option<SettingsLocation>,
     /// What went wrong reading or saving the settings, for the About box.
     settings_error: RefCell<Option<String>>,
+    /// Saves the settings off this thread (`save_settings_soon`); started when first
+    /// needed, None inside when no thread could be had.
+    saver: std::cell::OnceCell<Option<sc_core::settings::Saver>>,
+    /// What a save on that thread failed with, until `WM_APP_SETTINGS_FAILED` shows it.
+    save_failure: Arc<std::sync::Mutex<Option<String>>>,
     dark: DarkMode,
     theme: RefCell<Theme>,
     dpi_awareness_v2: bool,
@@ -935,6 +944,8 @@ pub fn run() -> Result<()> {
         settings: RefCell::new(settings),
         settings_location,
         settings_error: RefCell::new(settings_error),
+        saver: std::cell::OnceCell::new(),
+        save_failure: Arc::new(std::sync::Mutex::new(None)),
         dark,
         theme: RefCell::new(Theme::new(is_dark, system_dpi)),
         dpi_awareness_v2: is_per_monitor_v2(),
@@ -1750,6 +1761,30 @@ impl MainWindow {
             }
             WM_APP_DIRCHANGED => {
                 self.on_dir_changed(wparam.0, lparam.0 as u64);
+                LRESULT(0)
+            }
+            WM_APP_SETTINGS_FAILED => {
+                let failure = self
+                    .save_failure
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(text) = failure {
+                    self.show_save_failure(text);
+                }
+                LRESULT(0)
+            }
+            WM_APP_FOLDER_ICONS => {
+                // A special folder's own icon is known now: the rows are asked again.
+                let changed = self
+                    .icons
+                    .try_borrow_mut()
+                    .is_ok_and(|mut icons| icons.as_mut().is_some_and(Icons::take_answers));
+                if changed {
+                    for panel in &self.panels {
+                        listview::invalidate(panel.list());
+                    }
+                }
                 LRESULT(0)
             }
             WM_APP_DRIVEINFO => {
@@ -4381,9 +4416,62 @@ impl MainWindow {
         })
     }
 
-    /// Saves the settings with the current panels and window. A failure is shown in the
-    /// active panel and kept for the About box; the caller gets it too.
+    /// Saves the settings with the current panels and window, now and on this thread: for
+    /// the end of the program and where the caller needs to know. Anything still waiting
+    /// to be saved by `save_settings_soon` is written first, so that nothing older lands
+    /// on top of this. A failure is shown in the active panel and kept for the About box;
+    /// the caller gets it too.
     fn save_settings(&self) -> std::io::Result<()> {
+        if let Some(Some(saver)) = self.saver.get() {
+            saver.flush();
+        }
+        let Some((settings, file)) = self.settings_to_save() else {
+            return Ok(());
+        };
+        let saved = settings.save(&file);
+        if let Err(e) = &saved {
+            self.show_save_failure(format!("Settings not saved: {e}"));
+        }
+        saved
+    }
+
+    /// Saves the settings like `save_settings`, but on another thread: a write with its
+    /// flush to the disk is a pause one can feel on a slow drive, and this follows every
+    /// copy and every command. A failure is shown when it is known.
+    fn save_settings_soon(&self) {
+        let Some((settings, file)) = self.settings_to_save() else {
+            return;
+        };
+        let saver = self.saver.get_or_init(|| {
+            let hwnd_raw = self.hwnd().0 as isize;
+            let failure = self.save_failure.clone();
+            sc_core::settings::Saver::new(move |e| {
+                *failure
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(format!("Settings not saved: {e}"));
+                post(hwnd_raw, WM_APP_SETTINGS_FAILED, 0, 0);
+            })
+        });
+        match saver {
+            Some(saver) => saver.save_later(settings, &file),
+            // No thread to be had: saved here, as before there was one.
+            None => {
+                if let Err(e) = settings.save(&file) {
+                    self.show_save_failure(format!("Settings not saved: {e}"));
+                }
+            }
+        }
+    }
+
+    fn show_save_failure(&self, text: String) {
+        self.set_error(self.active.get(), text.clone());
+        *self.settings_error.borrow_mut() = Some(text);
+    }
+
+    /// Brings the settings up to date with the panels and the window, and gives a copy to
+    /// save with the file it goes to; None when the settings have no file.
+    fn settings_to_save(&self) -> Option<(Settings, std::path::PathBuf)> {
         let sessions = [self.panel_session(0), self.panel_session(1)];
         let placement = self.window_placement();
         let mut s = self.settings.borrow_mut();
@@ -4405,18 +4493,8 @@ impl MainWindow {
         if let Some(p) = viewer::placement() {
             s.viewer = Some(p);
         }
-        // One small write at exit; the only disk access on the UI thread besides start-up.
-        let Some(loc) = &self.settings_location else {
-            return Ok(());
-        };
-        let saved = s.save(&loc.file);
-        drop(s);
-        if let Err(e) = &saved {
-            let text = format!("Settings not saved: {e}");
-            self.set_error(self.active.get(), text.clone());
-            *self.settings_error.borrow_mut() = Some(text);
-        }
-        saved
+        let loc = self.settings_location.as_ref()?;
+        Some((s.clone(), loc.file.clone()))
     }
 
     // ----- keyboard ------------------------------------------------------------------
@@ -4951,7 +5029,7 @@ impl MainWindow {
                 listview::invalidate(panel.list());
             }
         }
-        let _ = self.save_settings(); // a failure is shown by save_settings
+        self.save_settings_soon(); // a failure is shown when it is known
     }
 
     fn show_about(&self) {
@@ -6219,7 +6297,7 @@ impl MainWindow {
     /// line history), so it survives a crash.
     fn remember_copy_target(&self, target: &str) {
         push_copy_history(&mut self.settings.borrow_mut().copy_history, target);
-        let _ = self.save_settings(); // a failure is shown by save_settings
+        self.save_settings_soon(); // a failure is shown when it is known
     }
 
     /// Shift+F6, or a slow second click on the cursor row: rename the item under the
@@ -7229,7 +7307,7 @@ impl MainWindow {
             }
         }
         // Persist at once so the history survives a crash or a killed process.
-        let _ = self.save_settings(); // a failure is shown by save_settings
+        self.save_settings_soon(); // a failure is shown when it is known
     }
 
     /// A printable character typed in a panel: appended to the command line.
@@ -7400,7 +7478,7 @@ impl MainWindow {
             Cmd::Options => self.show_settings(),
             Cmd::DarkMode => self.toggle_dark(),
             Cmd::SaveSettings => {
-                let _ = self.save_settings(); // a failure is shown by save_settings
+                self.save_settings_soon(); // a failure is shown when it is known
             }
             Cmd::About => self.show_about(),
             Cmd::CheckUpdates => self.check_for_updates(true),
@@ -7601,7 +7679,7 @@ impl MainWindow {
             *flag = !*flag;
         }
         self.apply_hide_attrs();
-        let _ = self.save_settings(); // a failure is shown by save_settings
+        self.save_settings_soon(); // a failure is shown when it is known
     }
 
     /// Re-filters every tab of both panels by the hidden/system files settings, keeping
@@ -7639,7 +7717,7 @@ impl MainWindow {
         self.refresh_theme(true);
         self.invalidate_chrome(0);
         self.invalidate_chrome(1);
-        let _ = self.save_settings(); // a failure is shown by save_settings
+        self.save_settings_soon(); // a failure is shown when it is known
     }
 
     fn drag_splitter(&self, x: i32) {
@@ -7779,7 +7857,12 @@ impl MainWindow {
             item.iImage = match row {
                 Row::Parent => icons.folder,
                 Row::Entry(_, e) if crate::icons::may_be_special(e) => match special_dir() {
-                    Some(dir) => icons.for_special_folder(dir, &e.name),
+                    Some(dir) => {
+                        let hwnd_raw = self.hwnd().0 as isize;
+                        icons.for_special_folder(dir, &e.name, || {
+                            Box::new(move || post(hwnd_raw, WM_APP_FOLDER_ICONS, 0, 0))
+                        })
+                    }
                     None => icons.folder,
                 },
                 Row::Entry(_, e) if e.is_dir() => icons.folder,

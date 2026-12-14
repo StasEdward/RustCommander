@@ -397,7 +397,7 @@ impl MainWindow {
             && edited != own
         {
             self.settings.borrow_mut().servers = edited;
-            let _ = self.save_settings(); // a failure is shown by save_settings
+            self.save_settings_soon(); // a failure is shown when it is known
         }
     }
 }

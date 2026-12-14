@@ -610,6 +610,108 @@ impl Settings {
     }
 }
 
+/// Saves settings on a thread of its own, so that the flush to the disk (a pause one can
+/// feel on a slow drive or a stick) is not on the thread of the window. Each save is of
+/// the whole settings, so only the latest one asked for is written; a failure goes to the
+/// function given to `new`, on the saving thread. `flush` waits until nothing is left to
+/// write: before a save made directly (at exit), which an older one must not follow.
+pub struct Saver {
+    shared: std::sync::Arc<SaverShared>,
+}
+
+struct SaverShared {
+    state: std::sync::Mutex<SaverState>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct SaverState {
+    /// The latest settings asked to be saved, and where.
+    waiting: Option<(Settings, std::path::PathBuf)>,
+    /// A write is under way.
+    writing: bool,
+    /// The saver was dropped: the thread ends once nothing waits.
+    closed: bool,
+}
+
+impl SaverShared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, SaverState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl Saver {
+    /// Starts the saving thread; `failed` is told of each save that did not succeed.
+    /// None when no thread can be had (the caller then saves directly).
+    pub fn new(failed: impl Fn(io::Error) + Send + 'static) -> Option<Saver> {
+        let shared = std::sync::Arc::new(SaverShared {
+            state: std::sync::Mutex::new(SaverState::default()),
+            changed: std::sync::Condvar::new(),
+        });
+        let worker = shared.clone();
+        std::thread::Builder::new()
+            .name("sc-settings".into())
+            .spawn(move || {
+                loop {
+                    let (settings, path) = {
+                        let mut s = worker.lock();
+                        loop {
+                            if let Some(job) = s.waiting.take() {
+                                s.writing = true;
+                                break job;
+                            }
+                            if s.closed {
+                                return;
+                            }
+                            s = worker
+                                .changed
+                                .wait(s)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                    };
+                    let saved = settings.save(&path);
+                    worker.lock().writing = false;
+                    worker.changed.notify_all();
+                    if let Err(e) = saved {
+                        failed(e);
+                    }
+                }
+            })
+            .ok()?;
+        Some(Saver { shared })
+    }
+
+    /// Saves `settings` to `path` soon, in place of any save still waiting.
+    pub fn save_later(&self, settings: Settings, path: &Path) {
+        self.shared.lock().waiting = Some((settings, path.to_path_buf()));
+        self.shared.changed.notify_all();
+    }
+
+    /// Returns once every save asked for has been written (or has failed).
+    pub fn flush(&self) {
+        let mut s = self.shared.lock();
+        while s.waiting.is_some() || s.writing {
+            s = self
+                .shared
+                .changed
+                .wait(s)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+impl Drop for Saver {
+    /// Waits for what is still to be written: a program that ends right after must not
+    /// lose its last settings with the thread.
+    fn drop(&mut self) {
+        self.flush();
+        self.shared.lock().closed = true;
+        self.shared.changed.notify_all();
+    }
+}
+
 /// The text of a settings file: UTF-8 with or without a BOM, or UTF-16 LE with a BOM (as
 /// Notepad may save it). Anything else is `InvalidData`: guessing a code page could
 /// garble paths.
@@ -1140,6 +1242,60 @@ Bottom=620
         assert_eq!(d.names(), ["s.ini"]);
         let again = Settings::load_or_create(&path).unwrap();
         assert_eq!(again.left_path, r"D:\Work");
+    }
+
+    #[test]
+    fn the_saver_writes_the_latest_settings_and_reports_failures() {
+        let d = Dir::new("saver");
+        let path = d.0.join("s.ini");
+        let (failed_tx, failed_rx) = std::sync::mpsc::channel();
+        let saver = Saver::new(move |e| {
+            let _ = failed_tx.send(e.kind());
+        })
+        .expect("a thread");
+        for i in 0..50 {
+            let s = Settings {
+                left_path: format!(r"D:\Work{i}"),
+                ..Settings::default()
+            };
+            saver.save_later(s, &path);
+        }
+        saver.flush();
+        let again = Settings::load_or_create(&path).unwrap();
+        assert_eq!(again.left_path, r"D:\Work49", "the last one asked for");
+        assert_eq!(d.names(), ["s.ini"], "no temporary file left");
+        assert!(failed_rx.try_recv().is_err(), "nothing failed");
+        // A save that cannot be written is reported, and the saver goes on.
+        let nowhere = d.0.join("no-such-folder").join("s.ini");
+        saver.save_later(Settings::default(), &nowhere);
+        saver.flush();
+        assert!(
+            failed_rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .is_ok(),
+            "the failure is told"
+        );
+        let last = Settings {
+            left_path: r"D:\Last".into(),
+            ..Settings::default()
+        };
+        saver.save_later(last, &path);
+        saver.flush();
+        assert_eq!(
+            Settings::load_or_create(&path).unwrap().left_path,
+            r"D:\Last"
+        );
+        // Dropped with a save waiting: that one is written before the drop returns.
+        let s = Settings {
+            left_path: r"D:\AtDrop".into(),
+            ..Settings::default()
+        };
+        saver.save_later(s, &path);
+        drop(saver);
+        assert_eq!(
+            Settings::load_or_create(&path).unwrap().left_path,
+            r"D:\AtDrop"
+        );
     }
 
     #[test]

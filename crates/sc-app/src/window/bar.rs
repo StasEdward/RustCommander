@@ -391,7 +391,7 @@ impl MainWindow {
         self.load_bar_icons();
         self.update_bar_tips();
         invalidate(self.bar.hwnd.get());
-        let _ = self.save_settings(); // a failure is shown by save_settings
+        self.save_settings_soon(); // a failure is shown when it is known
     }
 
     /// Reads the icons of all buttons (again: the buttons or the DPI changed).
@@ -871,7 +871,7 @@ impl MainWindow {
             s.show_button_bar = !s.show_button_bar;
         }
         self.layout();
-        let _ = self.save_settings(); // a failure is shown by save_settings
+        self.save_settings_soon(); // a failure is shown when it is known
     }
 
     /// The button editor.
