@@ -21,12 +21,11 @@ use super::{
 };
 use crate::copy::file::Control;
 use crate::copy::names::{Decision, auto_rename};
-use crate::copy::plan::{Plan, PlanDir, PlanFile, scan};
+use crate::copy::plan::{Plan, PlanDir, PlanFile, SourceFacts, scan_looked};
 use crate::copy::{Kind, Target};
 use crate::mask::MaskSet;
 use crate::path::WPath;
 use crate::sort::starts_with_ignore_case;
-use std::os::windows::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{CloseHandle, MAX_PATH};
 use windows::Win32::Storage::FileSystem::{
@@ -469,18 +468,18 @@ pub(super) fn remove_moved_dir(path: &WPath, attrs: u32) -> Result<(), i32> {
     })
 }
 
-/// A selected folder link: a junction or folder symlink (a name-surrogate reparse point,
-/// as `std` reports it), not a cloud or dedup folder.
-pub(super) fn is_folder_link(path: &WPath) -> bool {
-    std::fs::symlink_metadata(path.to_string_lossy())
-        .is_ok_and(|m| m.file_attributes() & ATTR_DIRECTORY != 0 && m.file_type().is_symlink())
-}
-
 /// The scan for a move: like a copy's, except that the mask does not apply inside a
 /// selected folder link, which moves as one item with everything in it.
-pub(super) fn scan_move(spec: &JobSpec, links: &[bool], cancel: &AtomicBool) -> Plan {
+pub(super) fn scan_move(
+    spec: &JobSpec,
+    links: &[bool],
+    facts: &SourceFacts,
+    cancel: &AtomicBool,
+) -> Plan {
+    let scan =
+        |sources: &[WPath], mask: &MaskSet| scan_looked(sources, &spec.target, mask, cancel, facts);
     if spec.mask.is_match_all() || !links.contains(&true) {
-        return scan(&spec.sources, &spec.target, &spec.mask, cancel);
+        return scan(&spec.sources, &spec.mask);
     }
     let pick = |want: bool| -> Vec<WPath> {
         spec.sources
@@ -490,8 +489,8 @@ pub(super) fn scan_move(spec: &JobSpec, links: &[bool], cancel: &AtomicBool) -> 
             .map(|(s, _)| s.clone())
             .collect()
     };
-    let mut plan = scan(&pick(false), &spec.target, &spec.mask, cancel);
-    let linked = scan(&pick(true), &spec.target, &MaskSet::parse("*.*"), cancel);
+    let mut plan = scan(&pick(false), &spec.mask);
+    let linked = scan(&pick(true), &MaskSet::parse("*.*"));
     // Each item's folders stay together and start with its root, as `Job::new` expects.
     let offset = plan.dirs.len();
     plan.dirs.extend(linked.dirs);
@@ -512,11 +511,11 @@ pub(super) fn scan_move(spec: &JobSpec, links: &[bool], cancel: &AtomicBool) -> 
 /// for the job proper like any other. So is everything once the job is cancelled.
 ///
 /// Gives the number of folders moved, and the sources left with their `links` flags.
-/// `files` are sources known to be files (from a listing of their folder): not looked at.
+/// Which sources are folders is taken from `facts`.
 pub(super) fn rename_first(
     spec: &JobSpec,
     links: &[bool],
-    files: &std::collections::HashSet<usize>,
+    facts: &SourceFacts,
     ctl: &Control,
 ) -> (u64, Vec<WPath>, Vec<bool>) {
     // Into a folder that is not there yet nothing can be renamed: the job makes it first,
@@ -528,9 +527,12 @@ pub(super) fn rename_first(
         };
     let mut moved = 0;
     let (mut rest, mut rest_links) = (Vec::new(), Vec::new());
-    for (k, (source, &link)) in spec.sources.iter().zip(links).enumerate() {
-        let whole =
-            ready && !link && !files.contains(&k) && ctl.wait_if_paused() && is_dir(source) && {
+    for (source, &link) in spec.sources.iter().zip(links) {
+        let whole = ready
+            && !link
+            && ctl.wait_if_paused()
+            && facts.of(source).is_ok_and(|f| f.is_dir())
+            && {
                 let target = spec.target.dest_of(source);
                 stat(&target).is_none() && rename(source, &target, false).is_ok()
             };

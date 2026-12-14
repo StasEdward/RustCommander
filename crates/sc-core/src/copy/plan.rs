@@ -77,66 +77,146 @@ pub(crate) fn listed_files(sources: &[WPath], from: usize) -> HashMap<usize, cra
     found
 }
 
-/// Never fails as a whole: what cannot be read goes to [`Plan::unreadable`].
-pub fn scan(sources: &[WPath], target: &Target, mask: &MaskSet, cancel: &AtomicBool) -> Plan {
-    scan_listing_from(sources, target, mask, cancel, LIST_FROM)
+/// What a look at a selected item found, as the listing of its folder or
+/// `symlink_metadata` tells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Facts {
+    pub attrs: u32,
+    pub size: u64,
+    /// FILETIME ticks.
+    pub mtime: u64,
+    /// A link (a name-surrogate reparse point: symbolic link, junction), not followed.
+    pub link: bool,
 }
 
-/// `scan`, listing a folder for its selected files from `from` of them on.
-fn scan_listing_from(
+impl Facts {
+    pub(crate) fn is_dir(&self) -> bool {
+        self.attrs & ATTR_DIRECTORY != 0
+    }
+
+    fn of_entry(e: &crate::entry::Entry) -> Facts {
+        Facts {
+            attrs: e.attrs,
+            size: e.size,
+            mtime: e.mtime,
+            link: e.is_link(),
+        }
+    }
+}
+
+/// The selected items of a job, each looked at once, for every step before its files are
+/// done (which items are outermost, which are folder links, which can be renamed whole,
+/// the plan). Each step looked at every item for itself before: two to four opens of
+/// each, tens of microseconds apiece, for every one of thousands of marked files.
+#[derive(Default)]
+pub(crate) struct SourceFacts(HashMap<WPath, Result<Facts, i32>>);
+
+#[cfg(test)]
+thread_local! {
+    /// Paths looked at one by one (`look_one`), for tests that count looks. The tests
+    /// that run a job read it from the job's thread through `LOOKED_ALL`.
+    static LOOKED: std::cell::RefCell<Vec<WPath>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Every path looked at one by one, by any thread (tests only).
+#[cfg(test)]
+pub(crate) static LOOKED_ALL: std::sync::Mutex<Vec<WPath>> = std::sync::Mutex::new(Vec::new());
+
+/// One item looked at by itself. `\\?\` like the rest of the engine: the plain form would
+/// lose a trailing dot.
+fn look_one(path: &WPath) -> Result<Facts, i32> {
+    #[cfg(test)]
+    {
+        LOOKED.with(|l| l.borrow_mut().push(path.clone()));
+        LOOKED_ALL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(path.clone());
+    }
+    let md = std::fs::symlink_metadata(path.to_extended_os()).map_err(|e| hresult(&e))?;
+    let attrs = md.file_attributes();
+    Ok(Facts {
+        attrs,
+        size: md.len(),
+        mtime: md.last_write_time(),
+        link: attrs & ATTR_REPARSE_POINT != 0 && md.file_type().is_symlink(),
+    })
+}
+
+impl SourceFacts {
+    /// Looks at `sources`: the files of a folder `from` or more of them are in, from one
+    /// listing of it; every other item by itself.
+    pub(crate) fn look(sources: &[WPath], from: usize) -> SourceFacts {
+        let listed = listed_files(sources, from);
+        let facts = sources
+            .iter()
+            .enumerate()
+            .map(|(k, s)| {
+                let found = match listed.get(&k) {
+                    Some(e) => Ok(Facts::of_entry(e)),
+                    None => look_one(s),
+                };
+                (s.clone(), found)
+            })
+            .collect();
+        SourceFacts(facts)
+    }
+
+    /// What `path` is: as it was looked at, or looked at now if it was not.
+    pub(crate) fn of(&self, path: &WPath) -> Result<Facts, i32> {
+        match self.0.get(path) {
+            Some(found) => *found,
+            None => look_one(path),
+        }
+    }
+}
+
+/// Never fails as a whole: what cannot be read goes to [`Plan::unreadable`].
+pub fn scan(sources: &[WPath], target: &Target, mask: &MaskSet, cancel: &AtomicBool) -> Plan {
+    scan_looked(
+        sources,
+        target,
+        mask,
+        cancel,
+        &SourceFacts::look(sources, LIST_FROM),
+    )
+}
+
+/// `scan` of items already looked at.
+pub(crate) fn scan_looked(
     sources: &[WPath],
     target: &Target,
     mask: &MaskSet,
     cancel: &AtomicBool,
-    from: usize,
+    facts: &SourceFacts,
 ) -> Plan {
     let mut plan = Plan::default();
-    let listed = listed_files(sources, from);
     // Parent index of each planned dir, for the bottom-up `has_files` pass.
     let mut parents: Vec<Option<usize>> = Vec::new();
 
-    for (k, source) in sources.iter().enumerate() {
+    for source in sources {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        // A file its folder's listing already told about: no look of its own.
-        if let Some(e) = listed.get(&k) {
-            if mask.matches(&leaf_name(source)) {
-                plan.bytes += e.size;
-                plan.files.push(PlanFile {
-                    source: source.clone(),
-                    target: target.dest_of(source),
-                    size: e.size,
-                    mtime: e.mtime,
-                    attrs: e.attrs,
-                    is_link: e.is_link(),
-                    dir_index: None,
-                });
-            }
-            continue;
-        }
-        // `\\?\` like the rest of the engine: the plain form would lose a trailing dot.
-        let md = match std::fs::symlink_metadata(source.to_extended_os()) {
-            Ok(md) => md,
-            Err(e) => {
-                plan.unreadable.push((source.clone(), hresult(&e)));
+        let f = match facts.of(source) {
+            Ok(f) => f,
+            Err(hr) => {
+                plan.unreadable.push((source.clone(), hr));
                 continue;
             }
         };
-        let attrs = md.file_attributes();
-        let mtime = md.last_write_time();
+        let (attrs, mtime) = (f.attrs, f.mtime);
         let dest = target.dest_of(source);
-        if attrs & ATTR_DIRECTORY == 0 {
+        if !f.is_dir() {
             if mask.matches(&leaf_name(source)) {
-                let is_link = attrs & ATTR_REPARSE_POINT != 0 && md.file_type().is_symlink();
-                plan.bytes += md.len();
+                plan.bytes += f.size;
                 plan.files.push(PlanFile {
                     source: source.clone(),
                     target: dest,
-                    size: md.len(),
+                    size: f.size,
                     mtime,
                     attrs,
-                    is_link,
+                    is_link: f.link,
                     dir_index: None,
                 });
             }
@@ -361,8 +441,9 @@ mod tests {
         let never = AtomicBool::new(false);
         for mask in ["*.*", "f1*.txt"] {
             let mask = MaskSet::parse(mask);
-            let one_by_one = scan_listing_from(&sources, &target, &mask, &never, usize::MAX);
-            let listed = scan_listing_from(&sources, &target, &mask, &never, 2);
+            let looked = |from| SourceFacts::look(&sources, from);
+            let one_by_one = scan_looked(&sources, &target, &mask, &never, &looked(usize::MAX));
+            let listed = scan_looked(&sources, &target, &mask, &never, &looked(2));
             assert_eq!(listed, one_by_one);
         }
         // From the folder with many, not the one with one; never a folder or a missing name.
