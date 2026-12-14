@@ -11,6 +11,12 @@
 //! mapped: it is read the same way, as a snapshot. The status line says when the view
 //! does not hold the whole file.
 //!
+//! The file is opened and read on a worker thread (`start_load`), since a share or a stick
+//! may take seconds and the viewer lives on the thread of the panels. Opening waits for it
+//! only a moment (`QUICK_LOAD`); a file that is not there by then gets its window at once,
+//! empty and saying "Loading...", and is shown when the read ends. Closing that window
+//! stops the read.
+//!
 //! Text mode finds rows from byte offsets as it draws and scrolls (`Rows`), and its scroll
 //! bar is by bytes, so it needs no line index and stays quick on files of many GB.
 //!
@@ -31,8 +37,10 @@ use sc_core::format::group_thousands;
 use sc_core::path::WPath;
 use sc_core::settings::WindowPlacement;
 use select::{RowCells, Selection, Step, char_col, hex_col};
-use std::cell::{Cell, Ref, RefCell};
-use std::sync::Once;
+use std::cell::{Cell, OnceCell, Ref, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, PoisonError};
+use std::time::Duration;
 use windows::Win32::Foundation::{
     COLORREF, CloseHandle, GENERIC_READ, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
@@ -54,6 +62,12 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
 const CLASS: PCWSTR = w!("RustCommander.Viewer");
+/// Posted to a viewer that opened before its file was read: the read has ended.
+const WM_APP_LOADED: u32 = WM_APP + 1;
+/// How long opening waits for the file before it shows the window without it. A file on
+/// an internal disk is there long before; a share or a stick may take seconds, and the
+/// panels must not stand still for them.
+const QUICK_LOAD: Duration = Duration::from_millis(150);
 /// Largest in-memory copy of a file that cannot be mapped (open for writing elsewhere).
 pub(crate) const SNAPSHOT_LIMIT: u64 = 64 << 20;
 /// Files above this open in hex mode (most such files are not text). H switches any file
@@ -166,7 +180,11 @@ pub struct ViewerColors {
     pub code_bg: COLORREF,
 }
 
-struct Viewer {
+/// What reading a file gives: its bytes, its size on disk, and how much of it they are.
+pub(crate) type Loaded = (Data, u64, Part);
+
+/// The file a viewer shows, and what its first bytes say about it.
+struct Doc {
     data: Data,
     /// File size on disk (data may hold less, see `part`).
     file_size: u64,
@@ -174,6 +192,181 @@ struct Viewer {
     encoding: Encoding,
     /// Byte offset where text starts (after a BOM).
     text_start: usize,
+    /// The file's Markdown, for a Markdown file.
+    md: Option<Markdown>,
+    /// The view it opens in: hex for a binary or a very large file.
+    mode: Mode,
+}
+
+impl Doc {
+    /// What a viewer shows while its file is being read: an empty file.
+    fn blank() -> Doc {
+        Doc {
+            data: Data::Empty,
+            file_size: 0,
+            part: Part::Whole,
+            encoding: Encoding::Utf8,
+            text_start: 0,
+            md: None,
+            mode: Mode::Text,
+        }
+    }
+
+    /// The file `path` as read.
+    fn new(path: &WPath, (data, file_size, part): Loaded) -> Doc {
+        let (encoding, text_start) = detect_encoding(data.bytes());
+        let binary = encoding == Encoding::Ansi && data.bytes().iter().take(8192).any(|&b| b == 0);
+        let mode = if file_size > TEXT_DEFAULT_LIMIT || binary {
+            Mode::Hex
+        } else {
+            Mode::Text
+        };
+        // Laid out for the window's width when it gets one (WM_SIZE).
+        let md = (mode == Mode::Text && markdown_for(path, file_size, part, binary))
+            .then(|| Markdown::new(data.bytes(), encoding, text_start, 80));
+        Doc {
+            data,
+            file_size,
+            part,
+            encoding,
+            text_start,
+            md,
+            mode,
+        }
+    }
+
+    /// The top it opens at.
+    fn top(&self) -> usize {
+        match self.mode {
+            Mode::Text if self.md.is_none() => self.text_start,
+            _ => 0,
+        }
+    }
+}
+
+/// A file being read on a worker thread, and where its result goes.
+#[derive(Default)]
+struct Slot {
+    state: Mutex<SlotState>,
+    ready: Condvar,
+    /// The viewer is gone: the read may stop.
+    stop: AtomicBool,
+}
+
+#[derive(Default)]
+struct SlotState {
+    result: Option<Result<Loaded, String>>,
+    /// The window to tell (`WM_APP_LOADED`) once there is a result.
+    window: Option<isize>,
+}
+
+impl Slot {
+    fn lock(&self) -> MutexGuard<'_, SlotState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn post(window: isize) {
+        // SAFETY: posting to a window handle; one that is gone makes the call fail, which
+        // is all that happens. `abandon` takes the handle away before the window goes.
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(window as *mut core::ffi::c_void)),
+                WM_APP_LOADED,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+
+    /// The worker's: the result of the read, and word of it to a window that waits.
+    fn finish(&self, result: Result<Loaded, String>) {
+        let mut s = self.lock();
+        s.result = Some(result);
+        if let Some(window) = s.window {
+            Slot::post(window);
+        }
+        drop(s);
+        self.ready.notify_all();
+    }
+
+    /// The result, if it comes within `patience`.
+    fn wait(&self, patience: Duration) -> Option<Result<Loaded, String>> {
+        let (mut s, _) = self
+            .ready
+            .wait_timeout_while(self.lock(), patience, |s| s.result.is_none())
+            .unwrap_or_else(PoisonError::into_inner);
+        s.result.take()
+    }
+
+    /// `hwnd` is told when the result is there, at once if it already is.
+    fn tell(&self, hwnd: HWND) {
+        let mut s = self.lock();
+        s.window = Some(hwnd.0 as isize);
+        if s.result.is_some() {
+            Slot::post(hwnd.0 as isize);
+        }
+    }
+
+    fn take(&self) -> Option<Result<Loaded, String>> {
+        self.lock().result.take()
+    }
+
+    /// Nobody wants the result any more: the read stops at its next chunk, and nothing is
+    /// posted to the window that closed.
+    fn abandon(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let mut s = self.lock();
+        s.window = None;
+        s.result = None;
+    }
+}
+
+/// Reads `path` on a worker thread. Without a thread to be had it is read here, as it
+/// always was.
+fn start_load(path: &WPath) -> Arc<Slot> {
+    let slot = Arc::new(Slot::default());
+    let (worker, p) = (slot.clone(), path.clone());
+    let spawned = std::thread::Builder::new()
+        .name("viewer-load".into())
+        .spawn(move || {
+            let read = std::panic::AssertUnwindSafe(|| {
+                load_stoppable(&p, &safe_to_map, SNAPSHOT_LIMIT, &worker.stop)
+            });
+            let result = std::panic::catch_unwind(read)
+                .unwrap_or_else(|_| Err("The file could not be read.".to_string()));
+            worker.finish(result);
+        });
+    if spawned.is_err() {
+        slot.finish(load(path));
+    }
+    slot
+}
+
+/// A read that has not given the viewer its file.
+enum Pending {
+    No,
+    Loading(Arc<Slot>),
+    Failed(String),
+}
+
+impl Pending {
+    /// What the window says in place of the file.
+    fn message(&self) -> Option<String> {
+        match self {
+            Pending::No => None,
+            Pending::Loading(_) => Some("Loading...".to_string()),
+            Pending::Failed(e) => Some(format!("The file could not be read: {e}")),
+        }
+    }
+}
+
+struct Viewer {
+    path: WPath,
+    /// The file, once it is read: at once when that is quick, later from a slow disk.
+    doc: OnceCell<Doc>,
+    /// What is shown until then.
+    blank: Doc,
+    pending: RefCell<Pending>,
     mode: Cell<Mode>,
     /// The first visible row: its byte offset in text mode (a row start, see `Rows`), its
     /// number in hex mode.
@@ -191,8 +384,6 @@ struct Viewer {
     selecting: Cell<bool>,
     /// What copying did, for the status line, until the selection changes.
     note: RefCell<String>,
-    /// The file's Markdown, for a Markdown file.
-    md: Option<Markdown>,
     /// Text mode shows the Markdown rendered (M switches).
     md_on: Cell<bool>,
     /// H to hex left this place of the file at this hex top: H back while the top is the
@@ -270,9 +461,53 @@ fn markdown_for(path: &WPath, file_size: u64, part: Part, binary: bool) -> bool 
 }
 
 impl Viewer {
+    /// A viewer of the file `path`, not read yet.
+    fn new(path: &WPath, colors: ViewerColors, pending: Pending) -> Viewer {
+        Viewer {
+            path: path.clone(),
+            doc: OnceCell::new(),
+            blank: Doc::blank(),
+            pending: RefCell::new(pending),
+            mode: Cell::new(Mode::Text),
+            top: Cell::new(0),
+            left: Cell::new(0),
+            font: Cell::new(HFONT::default()),
+            styled: Default::default(),
+            char_w: Cell::new(8),
+            char_h: Cell::new(16),
+            colors,
+            sel: Cell::new(None),
+            selecting: Cell::new(false),
+            note: RefCell::new(String::new()),
+            md_on: Cell::new(false),
+            left_place: Cell::new(None),
+        }
+    }
+
+    /// The file shown: an empty one until it is read.
+    fn doc(&self) -> &Doc {
+        self.doc.get().unwrap_or(&self.blank)
+    }
+
+    /// Starts showing the file now read, from its top and in its own view. Once: a file
+    /// that is shown stays.
+    fn show(&self, doc: Doc) {
+        if self.doc.get().is_some() {
+            return;
+        }
+        self.mode.set(doc.mode);
+        self.top.set(doc.top());
+        self.left.set(0);
+        self.md_on.set(doc.md.is_some());
+        self.sel.set(None);
+        self.left_place.set(None);
+        self.note.borrow_mut().clear();
+        let _ = self.doc.set(doc);
+    }
+
     /// What text mode shows, and hex mode (which always shows the file).
     pub(super) fn shown(&self) -> Shown<'_> {
-        if let Some(md) = self.md.as_ref().filter(|_| self.md_shown()) {
+        if let Some(md) = self.doc().md.as_ref().filter(|_| self.md_shown()) {
             return Shown {
                 buf: Buf::Markdown(md.layout.borrow()),
                 encoding: Encoding::Utf8,
@@ -280,14 +515,14 @@ impl Viewer {
             };
         }
         Shown {
-            buf: Buf::File(self.data.bytes()),
-            encoding: self.encoding,
-            start: self.text_start,
+            buf: Buf::File(self.doc().data.bytes()),
+            encoding: self.doc().encoding,
+            start: self.doc().text_start,
         }
     }
 
     fn hex_rows(&self) -> usize {
-        self.data.bytes().len().div_ceil(HEX_BYTES)
+        self.doc().data.bytes().len().div_ceil(HEX_BYTES)
     }
 
     /// The last top that still fills a page of `page` rows.
@@ -367,13 +602,13 @@ impl Viewer {
 
     /// Text mode shows the Markdown rendered.
     fn md_shown(&self) -> bool {
-        self.md.is_some() && self.md_on.get() && self.mode.get() == Mode::Text
+        self.doc().md.is_some() && self.md_on.get() && self.mode.get() == Mode::Text
     }
 
     /// Where in the file the top is.
     fn place(&self) -> usize {
         let top = self.top.get();
-        match (self.mode.get(), &self.md) {
+        match (self.mode.get(), &self.doc().md) {
             (Mode::Hex, _) => top * HEX_BYTES,
             (Mode::Text, Some(md)) if self.md_shown() => {
                 md.file_off(md.layout.borrow().source_of(top))
@@ -384,7 +619,7 @@ impl Viewer {
 
     /// The top that shows file offset `off` in the view now chosen.
     fn top_at_place(&self, off: usize) -> usize {
-        match (self.mode.get(), &self.md) {
+        match (self.mode.get(), &self.doc().md) {
             (Mode::Hex, _) => off / HEX_BYTES,
             (Mode::Text, Some(md)) if self.md_shown() => {
                 md.layout.borrow().at_source(md.src_off(off))
@@ -400,7 +635,7 @@ impl Viewer {
             (Mode::Hex, Some((top, off))) if top == self.top.get() => off,
             _ => self.place(),
         };
-        if self.md.is_some() && self.md_on.get() {
+        if self.doc().md.is_some() && self.md_on.get() {
             self.sel.set(None);
             self.note.borrow_mut().clear();
         }
@@ -408,7 +643,7 @@ impl Viewer {
             Mode::Text => Mode::Hex,
             Mode::Hex => Mode::Text,
         });
-        if let Some(md) = &self.md {
+        if let Some(md) = &self.doc().md {
             md.cols.set(cols.max(markdown::MIN_WIDTH));
         }
         self.fit_layout();
@@ -421,7 +656,7 @@ impl Viewer {
 
     /// Lays the Markdown shown out again if the window's width changed while it was not.
     fn fit_layout(&self) {
-        if let Some(md) = self.md.as_ref().filter(|_| self.md_shown())
+        if let Some(md) = self.doc().md.as_ref().filter(|_| self.md_shown())
             && md.layout.borrow().width != md.cols.get()
         {
             *md.layout.borrow_mut() = markdown::render(&md.src, md.cols.get());
@@ -431,7 +666,7 @@ impl Viewer {
     /// M: the Markdown rendered or its text, at about the same place. Nothing for a file
     /// without Markdown (false). The selection is taken away: its bytes are of the other.
     fn toggle_markdown(&self) -> bool {
-        if self.md.is_none() {
+        if self.doc().md.is_none() {
             return false;
         }
         let off = self.place();
@@ -447,7 +682,7 @@ impl Viewer {
     /// The window is now `cols` columns wide: the Markdown shown is laid out again (the place
     /// kept, the selection taken away); one not shown is when it is shown next.
     fn relayout(&self, cols: usize) {
-        let Some(md) = &self.md else {
+        let Some(md) = &self.doc().md else {
             return;
         };
         let cols = cols.max(markdown::MIN_WIDTH);
@@ -462,7 +697,7 @@ impl Viewer {
     }
 
     fn hex_row(&self, row: usize) -> Vec<u16> {
-        let bytes = self.data.bytes();
+        let bytes = self.doc().data.bytes();
         let start = row * HEX_BYTES;
         let chunk = &bytes[start.min(bytes.len())..(start + HEX_BYTES).min(bytes.len())];
         let mut s = format!("{start:010X}  ");
@@ -825,7 +1060,18 @@ pub(crate) fn load_with(
     path: &WPath,
     may_map: &dyn Fn(HANDLE) -> bool,
     limit: u64,
-) -> Result<(Data, u64, Part), String> {
+) -> Result<Loaded, String> {
+    load_stoppable(path, may_map, limit, &AtomicBool::new(false))
+}
+
+/// `load_with` that gives up between two chunks of a read into memory once `stop` is set
+/// (the viewer that asked for the file was closed).
+fn load_stoppable(
+    path: &WPath,
+    may_map: &dyn Fn(HANDLE) -> bool,
+    limit: u64,
+    stop: &AtomicBool,
+) -> Result<Loaded, String> {
     let ext = path.to_extended();
     let open = |share| {
         // SAFETY: NUL-terminated path; the handle is closed by the caller.
@@ -871,8 +1117,11 @@ pub(crate) fn load_with(
         let mut buf = vec![0u8; want];
         let mut got = 0usize;
         while got < want {
+            if stop.load(Ordering::Relaxed) {
+                return Err("The viewer was closed.".to_string());
+            }
             let mut n = 0u32;
-            let chunk = (want - got).min(1 << 24);
+            let chunk = (want - got).min(1 << 20);
             // SAFETY: valid handle; the buffer slice is valid for `chunk` bytes.
             unsafe { ReadFile(file.0, Some(&mut buf[got..got + chunk]), Some(&mut n), None) }
                 .map_err(err)?;
@@ -983,53 +1232,32 @@ fn remember_placement(hwnd: HWND) {
 /// Opens a viewer window for `path`. Returns a message if the file cannot be read.
 pub fn open(owner: HWND, path: &WPath, theme: &Theme, dark: &DarkMode) -> Result<(), String> {
     register();
-    let (data, file_size, part) = load(path)?;
-    let (encoding, text_start) = detect_encoding(data.bytes());
-    let binary = encoding == Encoding::Ansi && data.bytes().iter().take(8192).any(|&b| b == 0);
-    let mode = if file_size > TEXT_DEFAULT_LIMIT || binary {
-        Mode::Hex
-    } else {
-        Mode::Text
+    // Read on a worker: the file may be on a share or a stick that takes seconds, and this
+    // is the thread the panels live on. What is there at once opens as it always did; the
+    // rest opens empty, says so, and is filled in when the read ends (`WM_APP_LOADED`).
+    let slot = start_load(path);
+    let (doc, pending) = match slot.wait(QUICK_LOAD) {
+        Some(Ok(loaded)) => (Some(Doc::new(path, loaded)), Pending::No),
+        Some(Err(e)) => return Err(e),
+        None => (None, Pending::Loading(slot.clone())),
     };
-    // Laid out for the window's width when it gets one (WM_SIZE).
-    let md = (mode == Mode::Text && markdown_for(path, file_size, part, binary))
-        .then(|| Markdown::new(data.bytes(), encoding, text_start, 80));
-    let top = match mode {
-        Mode::Text if md.is_none() => text_start,
-        _ => 0,
-    };
+    let loading = doc.is_none();
     let p = &theme.palette;
-    let viewer = Box::new(Viewer {
-        data,
-        file_size,
-        part,
-        encoding,
-        text_start,
-        mode: Cell::new(mode),
-        top: Cell::new(top),
-        left: Cell::new(0),
-        font: Cell::new(HFONT::default()),
-        styled: Default::default(),
-        char_w: Cell::new(8),
-        char_h: Cell::new(16),
-        colors: ViewerColors {
-            bg: p.list_bg,
-            text: p.list_text,
-            dim: p.text_dim,
-            status_bg: p.status_bg,
-            sel_bg: p.active_bg,
-            sel_text: p.active_text,
-            heading: p.cmp_only,
-            link: p.cmp_only,
-            code_bg: p.status_bg,
-        },
-        sel: Cell::new(None),
-        selecting: Cell::new(false),
-        note: RefCell::new(String::new()),
-        md_on: Cell::new(md.is_some()),
-        md,
-        left_place: Cell::new(None),
-    });
+    let colors = ViewerColors {
+        bg: p.list_bg,
+        text: p.list_text,
+        dim: p.text_dim,
+        status_bg: p.status_bg,
+        sel_bg: p.active_bg,
+        sel_text: p.active_text,
+        heading: p.cmp_only,
+        link: p.cmp_only,
+        code_bg: p.status_bg,
+    };
+    let viewer = Box::new(Viewer::new(path, colors, pending));
+    if let Some(doc) = doc {
+        viewer.show(doc);
+    }
     // SAFETY: valid HWND.
     let dpi = unsafe { GetDpiForWindow(owner) };
     let place = PLACEMENT
@@ -1072,9 +1300,13 @@ pub fn open(owner: HWND, path: &WPath, theme: &Theme, dark: &DarkMode) -> Result
             // cleared the pointer, which we cannot see here. CreateWindowEx fails before
             // WM_NCCREATE only for class/parameter errors, so freeing here would risk a
             // double free; leak instead (a few KB, only on a broken system).
+            slot.abandon();
             return Err(e.message().trim_end().to_string());
         }
     };
+    if loading {
+        slot.tell(hwnd);
+    }
     dark.apply_to_window(hwnd, theme.is_dark);
     dark.allow_dark_for_window(hwnd, theme.is_dark && dark.undoc_active());
     if theme.is_dark && dark.undoc_active() {
@@ -1289,6 +1521,13 @@ fn paint(v: &Viewer, hwnd: HWND) {
                 }
             }
         }
+        // No file yet, or none to come: the window says which.
+        let pending = v.pending.borrow().message();
+        if let Some(text) = &pending {
+            SetTextColor(mem, c.dim);
+            let text: Vec<u16> = text.encode_utf16().collect();
+            let _ = TextOutW(mem, ORIGIN.x, ORIGIN.y, &text);
+        }
         // Status line.
         let srect = RECT {
             left: 0,
@@ -1302,17 +1541,19 @@ fn paint(v: &Viewer, hwnd: HWND) {
         SetTextColor(mem, c.dim);
         let pct = percent(v.page_end(rows), v.scroll_extent(rows).2);
         let mode = match v.mode.get() {
-            Mode::Text if shown.markdown().is_some() => format!("Markdown {}", v.encoding.name()),
+            Mode::Text if shown.markdown().is_some() => {
+                format!("Markdown {}", v.doc().encoding.name())
+            }
             Mode::Text => format!("Text {}", shown.encoding.name()),
             Mode::Hex => "Hex".to_string(),
         };
-        let keys = if v.md.is_some() {
+        let keys = if v.doc().md.is_some() {
             "M: md/text   H: text/hex"
         } else {
             "H: text/hex"
         };
         let mut notes = String::new();
-        if let Some(note) = part_note(v.part) {
+        if let Some(note) = part_note(v.doc().part) {
             notes.push_str(&format!("{note}   "));
         }
         if let Some((a, b)) = v.selected() {
@@ -1325,14 +1566,18 @@ fn paint(v: &Viewer, hwnd: HWND) {
         if !copied.is_empty() {
             notes.push_str(&format!("{copied}   "));
         }
-        let status = format!(
-            "{} bytes   {}   {}%   {}{}   Esc: close",
-            group_thousands(v.file_size),
-            mode,
-            pct,
-            notes,
-            keys
-        );
+        let status = if pending.is_some() {
+            "Esc: close".to_string()
+        } else {
+            format!(
+                "{} bytes   {}   {}%   {}{}   Esc: close",
+                group_thousands(v.doc().file_size),
+                mode,
+                pct,
+                notes,
+                keys
+            )
+        };
         drop(copied);
         let s: Vec<u16> = status.encode_utf16().collect();
         let _ = TextOutW(mem, 4, h - ch - 2, &s);
@@ -1882,6 +2127,27 @@ fn on_plain_key(v: &Viewer, hwnd: HWND, vk: VIRTUAL_KEY, page: usize, top: usize
     true
 }
 
+/// The read of the file has ended: the window shows the file, or why there is none.
+fn on_loaded(v: &Viewer, hwnd: HWND) {
+    let slot = match &*v.pending.borrow() {
+        Pending::Loading(slot) => slot.clone(),
+        _ => return,
+    };
+    let Some(result) = slot.take() else {
+        return;
+    };
+    match result {
+        Ok(loaded) => {
+            v.show(Doc::new(&v.path, loaded));
+            *v.pending.borrow_mut() = Pending::No;
+            v.relayout(text_cols(v, hwnd));
+        }
+        Err(e) => *v.pending.borrow_mut() = Pending::Failed(e),
+    }
+    update_scrollbar(v, hwnd);
+    redraw(hwnd);
+}
+
 fn toggle_mode(v: &Viewer, hwnd: HWND) {
     v.switch_mode(text_cols(v, hwnd));
     scroll_to(v, hwnd, v.top.get());
@@ -1946,6 +2212,9 @@ unsafe fn wnd_proc_unguarded(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             let p = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut Viewer;
             if !p.is_null() {
                 let v = Box::from_raw(p);
+                if let Pending::Loading(slot) = &*v.pending.borrow() {
+                    slot.abandon();
+                }
                 for f in std::iter::once(&v.font).chain(&v.styled) {
                     let f = f.get();
                     if !f.is_invalid() {
@@ -1975,6 +2244,10 @@ unsafe fn wnd_proc_unguarded(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 }
                 update_scrollbar(v, hwnd);
                 let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
+            }
+            WM_APP_LOADED => {
+                on_loaded(v, hwnd);
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
@@ -2163,39 +2436,112 @@ mod tests {
         assert!(matches!(detect_encoding(&u16), (Encoding::Utf16, 0)));
     }
 
+    /// A viewer of the file named `name` whose read has not ended.
+    fn unread(name: &str) -> Viewer {
+        let colors = ViewerColors {
+            bg: COLORREF(0),
+            text: COLORREF(0),
+            dim: COLORREF(0),
+            status_bg: COLORREF(0),
+            sel_bg: COLORREF(0),
+            sel_text: COLORREF(0),
+            heading: COLORREF(0),
+            link: COLORREF(0),
+            code_bg: COLORREF(0),
+        };
+        let path = WPath::parse(&format!(r"C:\{name}")).unwrap();
+        Viewer::new(&path, colors, Pending::Loading(Arc::new(Slot::default())))
+    }
+
+    /// What reading a file of these bytes gives.
+    fn read(bytes: &[u8]) -> Loaded {
+        (Data::Owned(bytes.to_vec()), bytes.len() as u64, Part::Whole)
+    }
+
+    /// A viewer of these bytes as text (never Markdown, and text whatever they are).
     pub(super) fn viewer(bytes: &[u8]) -> Viewer {
-        let (encoding, text_start) = detect_encoding(bytes);
-        Viewer {
-            data: Data::Owned(bytes.to_vec()),
-            file_size: bytes.len() as u64,
-            part: Part::Whole,
-            encoding,
-            text_start,
-            mode: Cell::new(Mode::Text),
-            top: Cell::new(text_start),
-            left: Cell::new(0),
-            font: Cell::new(HFONT::default()),
-            styled: Default::default(),
-            char_w: Cell::new(8),
-            char_h: Cell::new(16),
-            colors: ViewerColors {
-                bg: COLORREF(0),
-                text: COLORREF(0),
-                dim: COLORREF(0),
-                status_bg: COLORREF(0),
-                sel_bg: COLORREF(0),
-                sel_text: COLORREF(0),
-                heading: COLORREF(0),
-                link: COLORREF(0),
-                code_bg: COLORREF(0),
-            },
-            sel: Cell::new(None),
-            selecting: Cell::new(false),
-            note: RefCell::new(String::new()),
-            md: None,
-            md_on: Cell::new(false),
-            left_place: Cell::new(None),
-        }
+        let v = unread("file.txt");
+        v.show(Doc::new(&v.path, read(bytes)));
+        *v.pending.borrow_mut() = Pending::No;
+        v.mode.set(Mode::Text);
+        v.top.set(v.doc().text_start);
+        v
+    }
+
+    #[test]
+    fn a_viewer_is_empty_until_its_file_is_read() {
+        let v = unread("notes.txt");
+        assert_eq!(texts(&v), [""]);
+        assert_eq!(v.pending.borrow().message().as_deref(), Some("Loading..."));
+        v.show(Doc::new(&v.path, read(b"one\ntwo\n")));
+        assert_eq!(texts(&v), ["one", "two"]);
+        // Once: what is shown stays.
+        v.show(Doc::new(&v.path, read(b"other\n")));
+        assert_eq!(texts(&v), ["one", "two"]);
+    }
+
+    #[test]
+    fn a_file_read_late_opens_in_its_own_view() {
+        let v = unread("blob.bin");
+        v.show(Doc::new(&v.path, read(&[0, 1, 2, 0xFF, 0, 7])));
+        assert_eq!(v.mode.get(), Mode::Hex, "binary: hex");
+        let v = unread("readme.md");
+        // Whatever was done to the empty window is not carried over.
+        v.mode.set(Mode::Hex);
+        v.top.set(3);
+        v.show(Doc::new(&v.path, read(b"# Title\n\ntext\n")));
+        assert!(v.md_shown());
+        assert_eq!(v.top.get(), 0);
+        let v = unread("bom.txt");
+        v.show(Doc::new(&v.path, read(b"\xEF\xBB\xBFtext\n")));
+        assert_eq!(v.top.get(), 3, "after the BOM");
+        assert_eq!(texts(&v), ["text"]);
+    }
+
+    #[test]
+    fn a_read_that_takes_long_is_not_waited_for() {
+        let slot = Slot::default();
+        assert!(slot.wait(Duration::from_millis(5)).is_none());
+        slot.finish(Ok(read(b"late")));
+        let got = slot.take().expect("the result").expect("read");
+        assert_eq!(got.0.bytes(), b"late");
+        assert!(slot.take().is_none(), "taken once");
+    }
+
+    #[test]
+    fn a_quick_read_is_there_within_the_wait() {
+        let slot = Arc::new(Slot::default());
+        let worker = slot.clone();
+        let t = std::thread::spawn(move || worker.finish(Err("gone".to_string())));
+        let got = slot.wait(Duration::from_secs(60)).expect("in time");
+        t.join().unwrap();
+        assert_eq!(got.err().as_deref(), Some("gone"));
+    }
+
+    #[test]
+    fn a_read_nobody_waits_for_stops() {
+        let f = TempFile::new("stop", &vec![b'x'; 3 << 20]);
+        let slot = Slot::default();
+        slot.finish(Ok(read(b"old")));
+        slot.abandon();
+        assert!(slot.take().is_none(), "its result is dropped");
+        assert!(load_stoppable(&f.w(), &|_| false, 1 << 30, &slot.stop).is_err());
+        // The same read, wanted, goes through.
+        let (data, ..) =
+            load_stoppable(&f.w(), &|_| false, 1 << 30, &AtomicBool::new(false)).expect("read");
+        assert_eq!(data.bytes().len(), 3 << 20);
+    }
+
+    #[test]
+    fn starting_a_load_reads_the_file() {
+        let f = TempFile::new("start", b"0123456789");
+        let slot = start_load(&f.w());
+        let (data, size, part) = slot
+            .wait(Duration::from_secs(60))
+            .expect("in time")
+            .expect("read");
+        assert_eq!(data.bytes(), b"0123456789");
+        assert_eq!((size, part), (10, Part::Whole));
     }
 
     /// The text of every row, as drawn.
@@ -2407,14 +2753,18 @@ mod tests {
 
     /// A viewer of the Markdown file `bytes`, rendered for `cols` columns.
     fn md_viewer_bytes(bytes: &[u8], cols: usize) -> Viewer {
-        let v = viewer(bytes);
-        let md = Markdown::new(v.data.bytes(), v.encoding, v.text_start, cols);
-        Viewer {
-            md: Some(md),
-            md_on: Cell::new(true),
-            top: Cell::new(0),
-            ..v
-        }
+        let v = unread("file.md");
+        let mut doc = Doc::new(&v.path, read(bytes));
+        doc.md = Some(Markdown::new(
+            doc.data.bytes(),
+            doc.encoding,
+            doc.text_start,
+            cols,
+        ));
+        doc.mode = Mode::Text;
+        v.show(doc);
+        *v.pending.borrow_mut() = Pending::No;
+        v
     }
 
     fn md_viewer(src: &str, cols: usize) -> Viewer {
@@ -2543,7 +2893,7 @@ mod tests {
         use markdown::Style;
         let v = md_viewer("a **bb** c\n", 40);
         let cells = v.row_cells(0);
-        let layout = v.md.as_ref().unwrap().layout.borrow();
+        let layout = v.doc().md.as_ref().unwrap().layout.borrow();
         let bold = Style {
             bold: true,
             ..Style::default()
