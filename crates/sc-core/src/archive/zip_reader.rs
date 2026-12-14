@@ -24,7 +24,9 @@ pub(crate) fn read_zip(
             return Err(E_ABORTED);
         }
         let (name, is_dir, is_link, size, mtime, attrs, encrypted) = {
-            let f = za.by_index_raw(i).map_err(|_| E_DAMAGED)?;
+            // The central directory's record: `by_index_raw` would seek to the entry's local
+            // header and read it, once per entry, all over the archive.
+            let f = za.by_index_data(i).map_err(|_| E_DAMAGED)?;
             let mtime = f.last_modified().map_or(0, |t| {
                 super::local_to_filetime(
                     t.year(),
@@ -41,7 +43,7 @@ pub(crate) fn read_zip(
                 f.is_symlink(),
                 f.size(),
                 mtime,
-                windows_attrs(&f),
+                windows_attrs(f.unix_mode(), f.external_attributes()),
                 f.encrypted(),
             )
         };
@@ -67,15 +69,12 @@ pub(crate) fn read_zip(
 
 /// Read-only, hidden, system and archive bits: from the DOS attributes when the entry was
 /// made on Windows/DOS, otherwise read-only when the Unix mode has no owner write bit.
-fn windows_attrs<R: Read>(f: &zip::read::ZipFile<'_, R>) -> u32 {
+fn windows_attrs(unix_mode: Option<u32>, external_attributes: u32) -> u32 {
     use crate::entry::{ATTR_ARCHIVE, ATTR_HIDDEN, ATTR_READONLY, ATTR_SYSTEM};
-    if f.unix_mode().is_none() {
-        return f.external_attributes()
-            & (ATTR_READONLY | ATTR_HIDDEN | ATTR_SYSTEM | ATTR_ARCHIVE);
-    }
-    match f.unix_mode() {
+    match unix_mode {
+        None => external_attributes & (ATTR_READONLY | ATTR_HIDDEN | ATTR_SYSTEM | ATTR_ARCHIVE),
         Some(mode) if mode & 0o200 == 0 => ATTR_READONLY,
-        _ => 0,
+        Some(_) => 0,
     }
 }
 
@@ -89,4 +88,28 @@ fn link_text<R: Read + std::io::Seek>(za: &mut zip::ZipArchive<R>, i: usize) -> 
         return String::new();
     }
     String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::index::tests::{TempDir, make_zip, wpath};
+
+    /// The catalogue comes from the central directory alone: listing must not visit the
+    /// local header of every entry (a seek and a read each, all over the archive).
+    #[test]
+    fn listing_does_not_read_local_headers() {
+        let t = TempDir::new("zip-list-central");
+        let p = t.file("a.zip");
+        make_zip(&p);
+        let mut bytes = std::fs::read(&p).unwrap();
+        assert_eq!(&bytes[..4], b"PK\x03\x04");
+        bytes[..4].copy_from_slice(b"XXXX"); // the first local header is now unreadable
+        std::fs::write(&p, &bytes).unwrap();
+        let never = AtomicBool::new(false);
+        let listed = read_zip(&wpath(&p), Format::Zip, &never).unwrap();
+        let names: Vec<&str> = listed.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["a/b/c.txt", "d.txt", "e/"]);
+        assert_eq!(listed[0].size, 7);
+    }
 }

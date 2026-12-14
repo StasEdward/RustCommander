@@ -18,6 +18,45 @@ pub const E_LINK_NOT_COPIED: i32 = 0xA000_0014_u32 as i32;
 /// Bytes moved per read/write; pause and cancel are checked between chunks.
 pub const CHUNK: usize = 256 << 10;
 
+thread_local! {
+    /// The chunk buffer of this thread between two entries: a fresh zeroed one for every
+    /// entry costs more than writing a small file.
+    static SPARE_CHUNK: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// A `CHUNK` of scratch bytes on loan from the thread, given back when dropped. It holds
+/// whatever the last entry left there: only what a read has just filled may be used.
+struct ChunkBuf(Vec<u8>);
+
+impl ChunkBuf {
+    fn take() -> Self {
+        let mut buf = SPARE_CHUNK.take();
+        if buf.len() != CHUNK {
+            buf.resize(CHUNK, 0);
+        }
+        ChunkBuf(buf)
+    }
+}
+
+impl Drop for ChunkBuf {
+    fn drop(&mut self) {
+        SPARE_CHUNK.set(std::mem::take(&mut self.0));
+    }
+}
+
+impl std::ops::Deref for ChunkBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ChunkBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
 type ZipReader = zip::ZipArchive<BufReader<std::fs::File>>;
 
 /// Parsed archives kept for one job (or one open) and dropped with it: zip central
@@ -330,7 +369,7 @@ fn for_each_7z(
 
 /// Reads `r` to its end in chunks, giving up when `stop` says so; true when it got there.
 fn drain(r: &mut dyn Read, stop: &dyn Fn() -> bool) -> bool {
-    let mut buf = vec![0u8; CHUNK];
+    let mut buf = ChunkBuf::take();
     loop {
         if stop() {
             return false;
@@ -407,7 +446,7 @@ fn stream(
     ctl: &Control,
     counters: &Counters,
 ) -> Result<std::fs::File, i32> {
-    let mut buf = vec![0u8; CHUNK];
+    let mut buf = ChunkBuf::take();
     let mut written = 0u64;
     loop {
         if !ctl.wait_if_paused() || ctl.is_cancelled() {

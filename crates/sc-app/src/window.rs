@@ -2330,6 +2330,16 @@ impl MainWindow {
         }
     }
 
+    /// The footer alone, for a change of marks or cursor that leaves the path, the drive
+    /// and the tabs as they are.
+    fn invalidate_footer(&self, idx: usize) {
+        let r = self.panels[idx].rects.get();
+        // SAFETY: valid HWND; the rect is in client coordinates.
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd()), Some(&r.footer), false);
+        }
+    }
+
     fn invalidate_chrome(&self, idx: usize) {
         let r = self.panels[idx].rects.get();
         // SAFETY: valid HWND; rects are in client coordinates.
@@ -6379,9 +6389,12 @@ impl MainWindow {
         let Some(row) = listview::row_for_drag(list, pt.y) else {
             return;
         };
+        // Still on the row of the last move: it has its mark and the cursor already.
+        if row == last {
+            return;
+        }
         let value = match p.drag {
             Some(v) => v,
-            None if row == last => return,
             None => {
                 // SAFETY: valid HWND. No long press once a drag started.
                 unsafe {
@@ -6396,9 +6409,11 @@ impl MainWindow {
                 st.model.set_mark(r, value);
             }
         }
+        // Only the rows passed over and the footer's counts changed: not the whole list and
+        // the bars around it, on every mouse move.
         listview::set_cursor(list, row);
-        listview::invalidate(list);
-        self.invalidate_chrome(idx);
+        listview::redraw_rows(list, last.min(row), last.max(row));
+        self.invalidate_footer(idx);
         p.drag = Some(value);
         p.last = Some(row);
         self.right_press.set(Some(p));

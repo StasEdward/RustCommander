@@ -67,8 +67,12 @@ impl ContentMatcher {
         cancel: &AtomicBool,
     ) -> std::io::Result<bool> {
         let Scratch { buf, fold8, fold16 } = scratch;
-        buf.clear();
-        buf.resize(CHUNK + self.overlap, 0);
+        // Not cleared: zeroing a megabyte for every file costs more than reading a small
+        // one. What an earlier file left behind lies past `filled` and is never looked at.
+        let want = CHUNK + self.overlap;
+        if buf.len() != want {
+            buf.resize(want, 0);
+        }
         let mut filled = 0usize; // bytes valid in buf
         let mut buf_offset = 0u64; // file offset of buf[0]
         loop {
@@ -204,6 +208,19 @@ mod tests {
         let mut v = vec![0xFF, 0xFE];
         v.extend(s.encode_utf16().flat_map(u16::to_le_bytes));
         v
+    }
+
+    #[test]
+    fn a_reused_scratch_does_not_match_what_the_last_file_left() {
+        let never = AtomicBool::new(false);
+        let mut scratch = Scratch::default();
+        for case_sensitive in [true, false] {
+            let m = ContentMatcher::new("needle", case_sensitive).unwrap();
+            let long = b"a long text with the needle somewhere near its end";
+            assert!(m.find_in(&mut &long[..], &mut scratch, &never).unwrap());
+            assert!(!m.find_in(&mut &b"short"[..], &mut scratch, &never).unwrap());
+            assert!(!m.find_in(&mut &b""[..], &mut scratch, &never).unwrap());
+        }
     }
 
     #[test]

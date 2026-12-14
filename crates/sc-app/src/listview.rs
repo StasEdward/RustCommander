@@ -197,6 +197,11 @@ pub fn redraw_row(hwnd: HWND, row: usize) {
     send(hwnd, LVM_REDRAWITEMS, row, row as isize);
 }
 
+/// Marks rows `first..=last` for repainting.
+pub fn redraw_rows(hwnd: HWND, first: usize, last: usize) {
+    send(hwnd, LVM_REDRAWITEMS, first, last as isize);
+}
+
 pub fn cursor(hwnd: HWND) -> Option<usize> {
     let r = send(hwnd, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize);
     (r >= 0).then_some(r as usize)

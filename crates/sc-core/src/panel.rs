@@ -29,6 +29,9 @@ pub struct Stats {
 #[derive(Debug, Default)]
 pub struct PanelModel {
     path: Option<WPath>,
+    /// Whether `path` has somewhere to go up to, so the view starts with a ".." row. Kept
+    /// here because `row` asks for every painted cell and `WPath::up` allocates.
+    has_parent: bool,
     entries: Vec<Entry>,
     view: Vec<u32>,
     marked: Vec<bool>,
@@ -72,7 +75,7 @@ impl PanelModel {
     /// A ".." row wherever "up" leads somewhere: also on a share root (to its computer) and
     /// on a computer (to the network).
     fn has_parent_row(&self) -> bool {
-        self.path.as_ref().is_some_and(|p| p.up().is_some())
+        self.has_parent
     }
 
     fn row_offset(&self) -> usize {
@@ -81,6 +84,7 @@ impl PanelModel {
 
     /// Starts showing a new directory with its first batch of entries.
     pub fn reset(&mut self, path: WPath, entries: Vec<Entry>) {
+        self.has_parent = path.up().is_some();
         self.path = Some(path);
         self.entries.clear();
         self.view.clear();
