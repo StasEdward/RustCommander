@@ -132,6 +132,17 @@ impl Icons {
         if ext.is_empty() {
             return self.file;
         }
+        // Folded on the stack: this is asked for every painted row, and nearly always
+        // finds the extension.
+        let mut stack = [0u16; 32];
+        if let Some(folded) = stack.get_mut(..ext.len()) {
+            for (to, &c) in folded.iter_mut().zip(ext) {
+                *to = sc_core::sort::fold(c) as u16;
+            }
+            if let Some(i) = self.by_ext.get(folded) {
+                return i;
+            }
+        }
         let key: Vec<u16> = ext.iter().map(|&c| sc_core::sort::fold(c) as u16).collect();
         if let Some(i) = self.by_ext.get(&key) {
             return i;

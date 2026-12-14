@@ -39,8 +39,7 @@ use crate::tabs;
 use crate::terminal::{self, Terminal};
 use crate::theme::Theme;
 use crate::util::{
-    app_icons, copy_str, copy_text, format_filetime, hiword, loword, scale, shell_path_problem,
-    wide,
+    CellText, app_icons, copy_str, copy_text, hiword, loword, scale, shell_path_problem, wide,
 };
 use crate::viewer;
 use sc_core::command::{self, Command};
@@ -51,7 +50,7 @@ use sc_core::copy::{
 };
 use sc_core::dirsize::{SizeEvent, SizeRequest, spawn_sizes};
 use sc_core::entry::Entry;
-use sc_core::format::{attr_string, group_thousands, short_size};
+use sc_core::format::{group_thousands, short_size};
 use sc_core::listing::{ListEvent, ListRequest, spawn_listing};
 use sc_core::mask::MaskSet;
 use sc_core::panel::{PanelModel, Row};
@@ -61,7 +60,7 @@ use sc_core::settings::{
     PanelSession, Settings, TabSession, ThemeMode, WindowPlacement, push_copy_history,
 };
 use sc_core::sort::{self, SortKey, SortSpec, starts_with_ignore_case};
-use sc_core::watcher::{self, Watcher};
+use sc_core::watcher::{self, Pace, Watcher};
 use sc_shell::contextmenu::{self, MenuHandler};
 use sc_shell::fileop::{self, FileOp, OpOutcome};
 use sc_shell::{ComApartment, OleApartment};
@@ -1797,6 +1796,24 @@ impl MainWindow {
                 LRESULT(0)
             }
             WM_NOTIFY => self.on_notify(wparam, lparam),
+            WM_ACTIVATEAPP => {
+                // Another program is in front, or this one is again: the folders shown on
+                // disks that are polled are looked at less often meanwhile.
+                let pace = if wparam.0 != 0 {
+                    Pace::Live
+                } else {
+                    Pace::Background
+                };
+                for panel in &self.panels {
+                    if let Some(st) = panel.try_st()
+                        && let Some(w) = &st.watcher
+                    {
+                        w.set_pace(pace);
+                    }
+                }
+                // SAFETY: the message goes on as it came.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
             WM_SETFOCUS => {
                 let list = self.focus_hwnd(self.active.get());
                 // SAFETY: valid child HWND.
@@ -2275,6 +2292,26 @@ impl MainWindow {
             .unwrap_or_else(|| ">".to_string())
     }
 
+    /// The width of the prompt's text. Measured again only when the text or the font is
+    /// another: the command line is laid out with every step of a resize or a splitter
+    /// drag and with every change around the panels, nearly always for the same folder.
+    fn prompt_width(&self, theme: &Theme) -> i32 {
+        thread_local! {
+            /// The text and font (handle and DPI) last measured, and what they gave.
+            static LAST: RefCell<(String, isize, u32, i32)> =
+                const { RefCell::new((String::new(), 0, 0, 0)) };
+        }
+        let text = self.prompt_text();
+        let font = theme.font.0 as isize;
+        LAST.with_borrow_mut(|last| {
+            if last.0 != text || last.1 != font || last.2 != theme.dpi {
+                let width = measure_text(self.hwnd(), theme, &text);
+                *last = (text, font, theme.dpi, width);
+            }
+            last.3
+        })
+    }
+
     /// Places the prompt and the combo box in the command row. The prompt is as wide as
     /// its text, but at most half of the row.
     fn layout_cmd_line(&self) {
@@ -2287,7 +2324,7 @@ impl MainWindow {
             return;
         };
         let pad = scale(TEXT_PADDING, theme.dpi);
-        let text_w = measure_text(self.hwnd(), &theme, &self.prompt_text());
+        let text_w = self.prompt_width(&theme);
         drop(theme);
         let max_w = (row.right - row.left) / 2;
         let prompt = RECT {
@@ -3956,6 +3993,17 @@ impl MainWindow {
         self.prune_passwords();
     }
 
+    /// How closely the folder of a tab on screen is watched now: less while another
+    /// program is in front.
+    fn watch_pace(&self) -> Pace {
+        // SAFETY: plain query of this thread's active window.
+        if unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() }.is_invalid() {
+            Pace::Background
+        } else {
+            Pace::Live
+        }
+    }
+
     fn start_watcher(&self, idx: usize) {
         let id = self.next_watch_id.get() + 1;
         self.next_watch_id.set(id);
@@ -3976,6 +4024,9 @@ impl MainWindow {
         let watcher = watcher::watch(path, move || {
             post(hwnd_raw, WM_APP_DIRCHANGED, idx, id as isize);
         });
+        if let Some(w) = &watcher {
+            w.set_pace(self.watch_pace());
+        }
         let mut st = self.panels[idx].st_mut();
         st.watch_id = id;
         // Dropping the old watcher stops its thread.
@@ -5124,6 +5175,11 @@ impl MainWindow {
             st.loading = false;
             st.needs_refresh = true;
         }
+        // Behind another tab nobody sees it: a folder that is polled is not, until the
+        // tab is shown again (what changed meanwhile is then reported at once).
+        if let Some(w) = &st.watcher {
+            w.set_pace(Pace::Parked);
+        }
     }
 
     /// Shows the active tab's state in the list (no disk access unless the tab was never
@@ -5136,6 +5192,9 @@ impl MainWindow {
         tabs::set_current(strip, tab);
         invalidate(strip);
         self.show_tab_window(idx);
+        if let Some(w) = &panel.st().watcher {
+            w.set_pace(self.watch_pace());
+        }
         if self.console_hwnd(idx).is_some() {
             listview::set_count(list, 0, false);
             self.invalidate_chrome(idx);
@@ -7738,16 +7797,16 @@ impl MainWindow {
             (Row::Entry(_, e), COL_NAME) => copy_text(item, e.stem()),
             (Row::Entry(_, e), COL_EXT) => copy_text(item, e.ext()),
             (Row::Entry(_, e), COL_SIZE) if e.is_dir() => match st.model.dir_size(&e.name) {
-                Some(size) => copy_str(item, &group_thousands(size)),
+                Some(size) => copy_text(item, CellText::grouped(size).units()),
                 None => copy_str(item, "<DIR>"),
             },
-            (Row::Entry(_, e), COL_SIZE) => copy_str(item, &group_thousands(e.size)),
-            (Row::Entry(_, e), COL_DATE) => copy_str(item, &format_filetime(e.mtime)),
+            (Row::Entry(_, e), COL_SIZE) => copy_text(item, CellText::grouped(e.size).units()),
+            (Row::Entry(_, e), COL_DATE) => copy_text(item, CellText::filetime(e.mtime).units()),
             // Permissions, as `chmod` takes them.
             (Row::Entry(_, e), COL_ATTR) if st.model.path().is_some_and(WPath::is_remote) => {
                 copy_str(item, &format!("{:03o}", e.reparse_tag & 0o7777))
             }
-            (Row::Entry(_, e), COL_ATTR) => copy_str(item, &attr_string(e.attrs)),
+            (Row::Entry(_, e), COL_ATTR) => copy_text(item, CellText::attrs(e.attrs).units()),
             _ => copy_text(item, &[]),
         }
     }

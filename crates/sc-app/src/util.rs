@@ -87,12 +87,147 @@ pub fn copy_text(item: &mut LVITEMW, text: &[u16]) {
 }
 
 pub fn copy_str(item: &mut LVITEMW, text: &str) {
-    let buf: Vec<u16> = text.encode_utf16().collect();
-    copy_text(item, &buf);
+    // On the stack when it is short, as a cell's text is: no heap for every painted cell.
+    let mut stack = [0u16; 64];
+    if text.len() <= stack.len() {
+        let mut n = 0;
+        for unit in text.encode_utf16() {
+            stack[n] = unit;
+            n += 1;
+        }
+        copy_text(item, &stack[..n]);
+    } else {
+        let buf: Vec<u16> = text.encode_utf16().collect();
+        copy_text(item, &buf);
+    }
+}
+
+/// The text of a list cell, made on the stack. The list asks for every cell of a row each
+/// time it paints it; a size, a date and attributes made as strings were ten allocations
+/// a row.
+pub struct CellText {
+    units: [u16; 32],
+    len: usize,
+}
+
+impl CellText {
+    fn new() -> CellText {
+        CellText {
+            units: [0; 32],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, c: u8) {
+        if self.len < self.units.len() {
+            self.units[self.len] = u16::from(c);
+            self.len += 1;
+        }
+    }
+
+    /// `value` in decimal, with zeros in front up to `width` digits.
+    fn number(&mut self, value: u32, width: usize) {
+        let mut digits = [0u8; 10];
+        let (mut v, mut n) = (value, 0);
+        loop {
+            digits[n] = b'0' + (v % 10) as u8;
+            n += 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        for _ in n..width {
+            self.push(b'0');
+        }
+        for i in (0..n).rev() {
+            self.push(digits[i]);
+        }
+    }
+
+    pub fn units(&self) -> &[u16] {
+        &self.units[..self.len]
+    }
+
+    /// `1234567` as `1,234,567`: what `sc_core::format::group_thousands` gives.
+    pub fn grouped(n: u64) -> CellText {
+        let mut digits = [0u8; 20];
+        let (mut v, mut count) = (n, 0);
+        loop {
+            digits[count] = b'0' + (v % 10) as u8;
+            count += 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        let mut text = CellText::new();
+        for i in (0..count).rev() {
+            text.push(digits[i]);
+            if i > 0 && i % 3 == 0 {
+                text.push(b',');
+            }
+        }
+        text
+    }
+
+    /// The attributes as `ra--` or `-ahs`: what `sc_core::format::attr_string` gives.
+    pub fn attrs(attrs: u32) -> CellText {
+        use sc_core::entry::{ATTR_ARCHIVE, ATTR_HIDDEN, ATTR_READONLY, ATTR_SYSTEM};
+        let mut text = CellText::new();
+        for (bit, c) in [
+            (ATTR_READONLY, b'r'),
+            (ATTR_ARCHIVE, b'a'),
+            (ATTR_HIDDEN, b'h'),
+            (ATTR_SYSTEM, b's'),
+        ] {
+            text.push(if attrs & bit != 0 { c } else { b'-' });
+        }
+        text
+    }
+
+    /// FILETIME (UTC ticks) as local "YYYY-MM-DD HH:MM", using the DST rules of that date;
+    /// empty for no date or one that cannot be converted.
+    pub fn filetime(ticks: u64) -> CellText {
+        let mut text = CellText::new();
+        if ticks == 0 {
+            return text;
+        }
+        let ft = FILETIME {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        let mut utc = SYSTEMTIME::default();
+        let mut local = SYSTEMTIME::default();
+        // SAFETY: valid in/out pointers; None means the current time zone.
+        let ok = unsafe {
+            FileTimeToSystemTime(&ft, &mut utc).is_ok()
+                && SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_ok()
+        };
+        if !ok {
+            return text;
+        }
+        text.number(u32::from(local.wYear), 4);
+        text.push(b'-');
+        text.number(u32::from(local.wMonth), 2);
+        text.push(b'-');
+        text.number(u32::from(local.wDay), 2);
+        text.push(b' ');
+        text.number(u32::from(local.wHour), 2);
+        text.push(b':');
+        text.number(u32::from(local.wMinute), 2);
+        text
+    }
 }
 
 /// FILETIME (UTC ticks) -> local "YYYY-MM-DD HH:MM", using the DST rules of that date.
 pub fn format_filetime(ticks: u64) -> String {
+    String::from_utf16_lossy(CellText::filetime(ticks).units())
+}
+
+/// `format_filetime` as it was first written, for the test that holds `CellText` to it.
+#[cfg(test)]
+fn format_filetime_reference(ticks: u64) -> String {
     if ticks == 0 {
         return String::new();
     }
@@ -206,6 +341,38 @@ mod tests {
 
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn cell_texts_are_the_strings_they_replace() {
+        let text = |c: CellText| String::from_utf16_lossy(c.units());
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut numbers = vec![0, 1, 9, 10, 999, 1000, 1001, 999_999, 1_000_000, u64::MAX];
+        for _ in 0..2000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            numbers.push(x >> (x % 64));
+        }
+        for n in numbers {
+            assert_eq!(
+                text(CellText::grouped(n)),
+                sc_core::format::group_thousands(n)
+            );
+        }
+        for attrs in 0..0x80u32 {
+            assert_eq!(
+                text(CellText::attrs(attrs)),
+                sc_core::format::attr_string(attrs)
+            );
+        }
+        // Dates from 1601 to past 9999, and none.
+        let mut ticks = vec![0u64, 1, 116_444_736_000_000_000, 133_000_000_000_000_000];
+        ticks.extend((0..400u64).map(|i| i * 7_000_000_000_000_000 + i * 600_000_000));
+        for t in ticks {
+            assert_eq!(format_filetime(t), format_filetime_reference(t), "{t}");
+        }
+        assert_eq!(format_filetime(0), "");
     }
 
     #[test]
