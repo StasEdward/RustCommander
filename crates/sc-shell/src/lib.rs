@@ -1,6 +1,8 @@
 //! Windows shell integration. All COM code lives in this crate.
 
 #[cfg(windows)]
+pub mod clipboard;
+#[cfg(windows)]
 mod com;
 #[cfg(windows)]
 pub mod contextmenu;

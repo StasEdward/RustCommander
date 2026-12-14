@@ -40,6 +40,14 @@ RAR archives, the files of SSH servers, and consoles.
   *Left: three marked files dragged onto a folder of the other panel. Right: the drop opens the
   F5 dialog with that folder filled in.*
 
+- **Files through the clipboard**, both ways with Explorer and any other program. Ctrl+C /
+  Ctrl+X in a panel put the marked files (or the one under the cursor) on the clipboard the
+  way Explorer does, so Ctrl+V in Explorer copies or moves them. Ctrl+V in a panel takes
+  files copied or cut anywhere and, like a drop, opens the F5 dialog (F6 for cut files) with
+  the panel's folder filled in. Cut files are moved by our own job, and the clipboard is
+  emptied once it has started, as Explorer does. Items inside an archive or on a server
+  cannot go to the clipboard.
+
 - **Archives as folders.** Enter on a `.zip`, `.7z`, `.tar`, `.tar.gz`/`.tgz`,
   `.tar.bz2`/`.tbz2`/`.tbz` or `.tar.xz`/`.txz` opens it in the same tab like a folder;
   Ctrl+PgDn opens any file whose content is one of these formats. Inside, Enter runs a file,
@@ -246,6 +254,7 @@ Pull requests get the same checks and build, with the exe attached to the run as
 | F6 / Shift+F6 | Move / rename |
 | F7 | New folder |
 | F8, Del / Shift+Del | Delete to Recycle Bin / delete permanently (on a server: always permanently) |
+| Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut files to the clipboard / paste files from it (F5 or F6 dialog) |
 | F11 / F12 | Open cmd / PowerShell in the current folder (on a server: a console there) |
 | Alt+F7 | Search |
 | Shift+F10, Menu key | Explorer context menu |
@@ -309,7 +318,7 @@ crates/
               command line parsing, directory watcher, copy engine, archives, SFTP client,
               button bar
   sc-shell/   Windows shell COM wrappers: IFileOperation, context menu, drag and drop,
-              shortcuts, COM apartment
+              files on the clipboard, shortcuts, COM apartment
   sc-app/     The executable: main window, panels, tabs, menus, dialogs, viewer, search
               window, drive bar, button bar, consoles, SSH connections, command line,
               dark mode

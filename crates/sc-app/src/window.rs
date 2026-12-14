@@ -13,6 +13,7 @@
 //! `try_borrow` and fall back to harmless defaults instead of panicking.
 
 mod bar;
+mod clipboard;
 mod console;
 mod drag;
 mod server;
@@ -827,6 +828,26 @@ impl CopyItems {
             listed: true,
             hold: None,
         }
+    }
+
+    /// Files from another program (a drop, the clipboard), by full path. They count as
+    /// coming from the deepest folder holding them all, whichever came first; None when
+    /// they share none (two drives).
+    fn files(panel: usize, sources: Vec<WPath>) -> Option<Self> {
+        let base = crate::dnd::drop_base(&sources)?;
+        let names = sources
+            .iter()
+            .filter_map(|p| p.parent().map(|(_, leaf)| leaf))
+            .collect();
+        Some(Self {
+            panel,
+            base,
+            names,
+            sources,
+            archive: None,
+            listed: false,
+            hold: None,
+        })
     }
 }
 
@@ -4639,6 +4660,17 @@ impl MainWindow {
                 self.change_marks(idx, |m| m.mark_all(true))
             }
             _ if ctrl && !alt && vk.0 == u16::from(b'R') => self.reread(idx),
+            // Files through the system clipboard (the command line, the viewer and the
+            // terminal keep their own text Ctrl+C / Ctrl+V: these keys reach only a list).
+            _ if ctrl && !alt && !shift && vk.0 == u16::from(b'C') => {
+                self.copy_to_clipboard(idx, false)
+            }
+            _ if ctrl && !alt && !shift && vk.0 == u16::from(b'X') => {
+                self.copy_to_clipboard(idx, true)
+            }
+            _ if ctrl && !alt && !shift && vk.0 == u16::from(b'V') => {
+                self.paste_from_clipboard(idx)
+            }
             _ => return false,
         }
         true
@@ -5825,10 +5857,16 @@ impl MainWindow {
     }
 
     /// The F5/F6 dialog for `items` with `default_target` filled in, then the job: shared by
-    /// the keys and by drops into a panel.
-    fn copy_or_move_items(&self, items: CopyItems, is_move: bool, default_target: Option<&WPath>) {
+    /// the keys, drops into a panel and pastes. Returns whether the work was started (or
+    /// queued): false when the dialog was cancelled or the input refused.
+    fn copy_or_move_items(
+        &self,
+        items: CopyItems,
+        is_move: bool,
+        default_target: Option<&WPath>,
+    ) -> bool {
         if self.exiting.get() {
-            return; // exit is waiting for the running jobs to stop
+            return false; // exit is waiting for the running jobs to stop
         }
         let CopyItems {
             panel: idx,
@@ -5841,7 +5879,7 @@ impl MainWindow {
         } = items;
         if is_move && in_archive.is_some() && self.zip_panel(idx).is_none() {
             self.set_error(idx, only_zip_text());
-            return;
+            return false;
         }
         let other = default_target
             .map(|p| folder_text(&p.to_string()))
@@ -5874,10 +5912,10 @@ impl MainWindow {
                 mode: OverwriteMode::default(),
             },
         ) else {
-            return;
+            return false;
         };
         if choice.target.is_empty() {
-            return;
+            return false;
         }
         // F6 to the same name in another case renames in place (TC); for F5 the copy would
         // be the file itself, so resolve_target refuses it below.
@@ -5893,14 +5931,14 @@ impl MainWindow {
                 let is_dir = ix.get(&old_inner).is_some_and(|e| e.entry.is_dir());
                 let new = String::from_utf16_lossy(&new_name);
                 self.start_archive_edit(idx, &loc, vec![rename_change(&loc, old, &new, is_dir)]);
-                return;
+                return true;
             }
             let op = FileOp::Rename {
                 source: base.join(&names[0]).as_wide().to_vec(),
                 new_name: new_name.clone(),
             };
             self.run_op(idx, op, Some(new_name), false);
-            return;
+            return true;
         }
         let typed = names::expand_vars(&choice.target, &|v| std::env::var(v).ok());
         let input = copy_dialog::absolutize(&typed, &base);
@@ -5912,7 +5950,7 @@ impl MainWindow {
             Ok(t) => t,
             Err(e) => {
                 self.set_error(idx, format!("{verb}: {e}"));
-                return;
+                return false;
             }
         };
         // Into an archive: zip only (the job refuses others), never from another archive.
@@ -5922,7 +5960,7 @@ impl MainWindow {
             Ok(c) => c,
             Err(e) => {
                 self.set_error(idx, format!("{verb}: {e}"));
-                return;
+                return false;
             }
         };
         if connection.is_some() && (in_archive.is_some() || target_archive.is_some()) {
@@ -5930,13 +5968,13 @@ impl MainWindow {
                 idx,
                 "Between an archive and a server: copy to a folder on disk first".into(),
             );
-            return;
+            return false;
         }
         if let (Some(t), Some(s)) = (&target_archive, &in_archive)
             && sc_core::archive::set_key(t) != sc_core::archive::set_key(&s.archive)
         {
             self.set_error(idx, "Copying between archives is not supported yet".into());
-            return;
+            return false;
         }
         // The resolved absolute target goes to the history, not the text as typed.
         self.remember_copy_target(&match &target {
@@ -5964,7 +6002,7 @@ impl MainWindow {
                 && self.password_for(&loc.archive).is_none()
                 && !self.ask_password(&loc.archive, false)
             {
-                return;
+                return false;
             }
         }
         let password = in_archive
@@ -5990,6 +6028,7 @@ impl MainWindow {
         {
             j.hold = Some(hold);
         }
+        job.is_some()
     }
 
     /// Starts a copy/move job (or queues it with `queue`) and opens its progress window.
@@ -7440,6 +7479,9 @@ impl MainWindow {
             Cmd::UnselectAll => self.change_marks(idx, |m| m.unmark_all()),
             Cmd::InvertSelection => self.change_marks(idx, |m| m.invert_marks()),
             Cmd::SelectSameExt => self.select_same_ext(idx),
+            Cmd::CutToClipboard => self.copy_to_clipboard(idx, true),
+            Cmd::CopyToClipboard => self.copy_to_clipboard(idx, false),
+            Cmd::PasteFromClipboard => self.paste_from_clipboard(idx),
             Cmd::CopyNames => self.copy_names(idx, false),
             Cmd::CopyPaths => self.copy_names(idx, true),
             Cmd::Search => self.open_search(idx),
