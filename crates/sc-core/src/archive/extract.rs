@@ -59,13 +59,20 @@ impl std::ops::DerefMut for ChunkBuf {
 
 type ZipReader = zip::ZipArchive<BufReader<std::fs::File>>;
 
-/// Parsed archives kept for one job (or one open) and dropped with it: zip central
-/// directories (a job's lanes take one, extract, and give it back, so a large zip is not
-/// re-parsed for every file) and the opened RAR set (its volumes stay open only while the
-/// pool lives).
+/// Parsed archives kept for one job (or one open) and dropped with it: a zip's readers (a
+/// job's lanes take one, extract, and give it back, so a large zip is not re-parsed for
+/// every file) and the opened RAR set (its volumes stay open only while the pool lives).
+/// One pool serves one archive.
 #[derive(Default)]
 pub struct ZipPool {
     free: std::sync::Mutex<Vec<ZipReader>>,
+    /// The zip's central directory, parsed by the first reader and shared by the rest:
+    /// each lane needs a file handle of its own, not its own copy of every entry (some
+    /// 300 bytes each, times eight lanes).
+    catalogue: std::sync::Mutex<Option<std::sync::Arc<zip::read::ZipArchiveMetadata>>>,
+    /// Central directories parsed for this pool.
+    #[cfg(test)]
+    parses: std::sync::atomic::AtomicUsize,
     rar: std::sync::Mutex<Option<std::sync::Arc<super::rar_reader::RarSet>>>,
 }
 
@@ -95,6 +102,35 @@ impl ZipPool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pop()
+    }
+
+    /// A reader of the zip `archive`: one given back, or a new one on the catalogue the
+    /// pool already has, or (the first) one that parses it. Lanes that start together wait
+    /// here for the one that parses.
+    fn reader(&self, archive: &WPath) -> Result<ZipReader, i32> {
+        if let Some(za) = self.take() {
+            return Ok(za);
+        }
+        let file = BufReader::new(open_read(archive).map_err(|e| io_hr(&e))?);
+        let mut catalogue = self
+            .catalogue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(parsed) = catalogue.as_ref() {
+            // SAFETY: the function is unsafe only to say that the reader and the metadata
+            // must be of one archive, or reads fail or give other data (no memory is at
+            // stake). They are: the pool serves one archive, and every extraction first
+            // checks that its file is still the one the index was read from.
+            return Ok(unsafe { zip::ZipArchive::unsafe_new_with_metadata(file, parsed.clone()) });
+        }
+        #[cfg(test)]
+        {
+            ZIP_PARSES.with(|n| n.set(n.get() + 1));
+            self.parses.fetch_add(1, Ordering::Relaxed);
+        }
+        let za = zip::ZipArchive::new(file).map_err(|_| E_DAMAGED)?;
+        *catalogue = Some(za.metadata());
+        Ok(za)
     }
 
     fn give(&self, za: ZipReader) {
@@ -187,15 +223,7 @@ fn extract_unguarded(
     check_unchanged(index)?;
     match entry.locator {
         Locator::Zip(i) => {
-            let mut za = match zips.take() {
-                Some(za) => za,
-                None => {
-                    let file = open_read(archive).map_err(|e| io_hr(&e))?;
-                    #[cfg(test)]
-                    ZIP_PARSES.with(|n| n.set(n.get() + 1));
-                    zip::ZipArchive::new(BufReader::new(file)).map_err(|_| E_DAMAGED)?
-                }
-            };
+            let mut za = zips.reader(archive)?;
             let result = match za.by_index(i) {
                 Ok(mut f) => write_entry(&mut f, entry, archive, dst, ctl, counters),
                 Err(e) => Err(map_zip_err(&e)),
@@ -1429,6 +1457,58 @@ mod tests {
         );
         assert_eq!(r, Err(crate::archive::E_CHANGED));
         assert!(!dst.exists());
+    }
+
+    #[test]
+    fn lanes_that_start_together_share_one_parsed_catalogue() {
+        let t = TempDir::new("x-pool-lanes");
+        let zp = t.file("many.zip");
+        {
+            let mut z = zip::ZipWriter::new(std::fs::File::create(&zp).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            for i in 0..64 {
+                z.start_file(format!("f{i}.txt"), o).unwrap();
+                z.write_all(format!("data of {i}").as_bytes()).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        let ix = index_of(&zp);
+        let pool = ZipPool::default();
+        const LANES: usize = 8;
+        // Every lane asks for a reader before any has given one back.
+        let start = std::sync::Barrier::new(LANES);
+        std::thread::scope(|s| {
+            for lane in 0..LANES {
+                let (pool, ix, zp, t, start) = (&pool, &ix, &zp, &t, &start);
+                s.spawn(move || {
+                    start.wait();
+                    for i in (lane..64).step_by(LANES) {
+                        extract_entry_with(
+                            &wpath(zp),
+                            ix,
+                            &w(&format!("f{i}.txt")),
+                            &wpath(&t.file(&format!("o{i}.txt"))),
+                            &Control::default(),
+                            &Counters::default(),
+                            pool,
+                            None,
+                        )
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            pool.parses.load(Ordering::Relaxed),
+            1,
+            "one catalogue for all"
+        );
+        for i in 0..64 {
+            assert_eq!(
+                std::fs::read(t.file(&format!("o{i}.txt"))).unwrap(),
+                format!("data of {i}").as_bytes()
+            );
+        }
     }
 
     #[test]
