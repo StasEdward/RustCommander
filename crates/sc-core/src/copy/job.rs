@@ -3420,7 +3420,17 @@ mod tests {
         assert_eq!(moves::rename_first(&nowhere, &links, &ctl).0, 0);
         assert!(t.path("src\\A").exists() && !t.path("none").exists());
 
-        let (moved, rest, rest_links) = moves::rename_first(&spec, &links, &ctl);
+        // A scanner may still hold a file made a moment ago, and its folder cannot be
+        // renamed meanwhile (the job then moves the files one by one): try until it can.
+        let mut tries = 0;
+        let (moved, rest, rest_links) = loop {
+            let got = moves::rename_first(&spec, &links, &ctl);
+            tries += 1;
+            if got.0 == 1 || tries == 100 {
+                break got;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
         assert_eq!(
             moved, 1,
             "A; B has a folder in its way, f.txt is a file, L a link"
@@ -3458,9 +3468,10 @@ mod tests {
             no_questions,
         );
         assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
-        assert_eq!(out.summary.folders_moved, 1, "A, in one rename");
+        // A in one rename, or its two files one by one (see `moved_or_files`).
         assert_eq!(
-            out.summary.files_copied, 2,
+            moved_or_files(&out.summary, 1, 2),
+            2,
             "B's file, merged in, and f.txt"
         );
         assert!(out.summary.failed.is_empty() && out.summary.skipped.is_empty());
@@ -3491,12 +3502,34 @@ mod tests {
             no_questions,
         );
         assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
-        assert_eq!(
-            (out.summary.folders_moved, out.summary.files_copied),
-            (2, 0)
+        // Two folders in one rename each; A's file one by one where its rename failed.
+        assert!(out.summary.folders_moved <= 2 && out.summary.files_copied <= 1);
+        assert!(
+            out.summary.folders_moved == 2 || out.summary.files_copied == 1 || {
+                // Only the empty folder's rename failed: it was made anew.
+                out.summary.folders_moved == 1
+            },
+            "{:?}",
+            out.summary
         );
         assert_eq!(std::fs::read(t.path("dst\\A\\one.txt")).unwrap(), b"1");
         assert!(t.path("dst\\E").is_dir() && all_names(&t.path("src")).is_empty());
+    }
+
+    /// Checks the summary of a move in which `folders` folders, holding `files` files in
+    /// all, could each go in one rename, and gives the number of other files moved. A
+    /// folder's rename fails while a scanner still holds a file made a moment ago; its
+    /// files then move one by one, and that is right too. So either all those folders
+    /// are counted as folders, or all their files as files (the tests have one such
+    /// folder with files).
+    fn moved_or_files(s: &Summary, folders: u64, files: u64) -> u64 {
+        if s.folders_moved == folders {
+            s.files_copied
+        } else {
+            assert_eq!(s.folders_moved, 0, "{s:?}");
+            assert!(s.files_copied >= files, "{s:?}");
+            s.files_copied - files
+        }
     }
 
     fn move_spec(sources: Vec<WPath>, into: WPath, mode: OverwriteMode, mask: &str) -> JobSpec {
@@ -4056,10 +4089,14 @@ mod tests {
         let out = drive(&h, &rx, no_questions);
 
         assert_eq!(out.summary.state, JobState::Done);
+        // One folder, whose files were never counted; or its thousand files one by one
+        // (renames as well, so the ids below hold either way).
+        let whole = out.summary.folders_moved == 1;
         assert_eq!(
-            (out.summary.folders_moved, out.summary.files_copied),
-            (1, 0),
-            "one folder, whose files were never counted"
+            moved_or_files(&out.summary, 1, 1000),
+            0,
+            "{:?}",
+            out.summary
         );
         assert_eq!(ids_in("dst"), before, "every file renamed, none copied");
         assert!(!t.path("src\\big").exists());
@@ -4074,10 +4111,13 @@ mod tests {
             Some(id),
             "renamed, not copied"
         );
-        // Nothing was scanned, so there are no files to count in the progress either.
+        // What was not scanned has no files to count in the progress either. A folder
+        // renamed only after a scan (the first try failed) shows its files as done.
         let p = h.progress();
-        assert_eq!((p.files_done, p.files_total), (0, 0));
-        assert_eq!((p.bytes_done, p.bytes_total), (0, 0));
+        let scanned = (1000, 999 * 4 + 4);
+        let seen = (p.files_total, p.bytes_total);
+        assert!(seen == scanned || (whole && seen == (0, 0)), "{seen:?}");
+        assert_eq!((p.files_done, p.bytes_done), seen);
     }
 
     #[test]
@@ -4108,8 +4148,12 @@ mod tests {
         assert_eq!(out.conflicts[0].source, t.w("src\\a\\x.txt"));
         assert_eq!(out.summary.state, JobState::Done);
         assert_eq!(out.summary.skipped, vec![t.w("src\\a\\x.txt")]);
-        assert_eq!(out.summary.files_copied, 2, "y and z, merged into dst\\a");
-        assert_eq!(out.summary.folders_moved, 1, "b, in one rename");
+        // b in one rename, or its one file by itself (see `moved_or_files`).
+        assert_eq!(
+            moved_or_files(&out.summary, 1, 1),
+            2,
+            "y and z, merged into dst\\a"
+        );
         assert_eq!(std::fs::read(t.path("dst\\a\\x.txt")).unwrap(), b"old x");
         assert_eq!(std::fs::read(t.path("dst\\a\\y.txt")).unwrap(), b"y");
         assert_eq!(std::fs::read(t.path("dst\\a\\sub\\z.txt")).unwrap(), b"z");
