@@ -169,3 +169,44 @@ Same dev PC, `lto = "fat"`, `codegen-units = 1`, `panic = "unwind"`, static CRT.
 - `s` everywhere loses the vectorized folding of the content search and some LZMA and gzip speed.
 - Where the exe's bytes are (linker map of the profile before): about 1.7 MB is unwinding (cleanup code, `.xdata`, `.pdata`), the price of `panic = "unwind"`; `rars` 0.94 MB; the program itself 0.79 MB; `sc-core` 0.47 MB; `core`, `std` and `alloc` 1.08 MB. `panic = "abort"` would give 5.4 MB at opt-level 3 and is not taken, for the reason given at the profile.
 - Not measured: the speed of the window code itself (painting, the terminal, Markdown), which is now built for size.
+
+## Optimizations, before and after (2026-12-14)
+Same dev PC (NVMe), warm cache, release builds; mostly the median of 3 runs. Each "before" was measured on the code just before the change, each "after" right after it, by a scratch benchmark of that one path (not kept in the repo). The rows are separate scenarios: they do not add up to one figure for the whole program.
+
+Speed:
+
+| what | before | after | change |
+|---|---|---|---|
+| F6 of 10,000 files to a folder on the same volume | 72 s | 4.1 s | 17.6x faster |
+| console tab under `dir /s`: UI time spent on output, per second | 566-876 ms | 4-23 ms | 25-200x less |
+| console tab under `dir /s`: repaints per second | 168-863 | 64-66 | 2.6-13x fewer |
+| content search without case, ASCII text in ASCII text | 196 MB/s | 3,590 MB/s | 18x faster |
+| the same, ASCII text in Cyrillic text | 105 MB/s | 3,460 MB/s | 33x faster |
+| the same, ASCII text in binary data | 103 MB/s | 3,020 MB/s | 29x faster |
+| the same, Cyrillic text in Cyrillic text | 108 MB/s | 1,540 MB/s | 14x faster |
+| the same, Cyrillic text in ASCII text | 192 MB/s | 1,420 MB/s | 7.4x faster |
+| the same, Cyrillic text in binary data | 105 MB/s | 221 MB/s | 2.1x faster |
+| reading a zip's catalogue, 100,000 entries | 170 ms | 15 ms | 11x faster |
+| extracting 5,000 files of 2 KB | 10.2-11.0 s | 2.2-2.6 s | 4.5x faster |
+| file compare of two 33 MB logs | 216 ms | 84 ms | 2.6x faster |
+| 8 lanes copying out of a 200,000-entry zip (ready, and 32 files out) | 76-80 ms | 44-47 ms | 1.7x faster |
+| F6 of a folder of 60,000 files on the same volume | 51-60 ms (its scan alone) | 17-33 ms (the whole job) | about 2x faster |
+| building the index of a 500,000-entry archive | 1.22 s | 0.89 s | 1.4x faster |
+| F5 of 10,000 marked files of one folder | 2.8-2.9 s | 2.0-2.4 s | 1.3x faster |
+| looking up a name in an archive index | 0.84 us | 2.36 us | 2.8x slower (the price of the smaller index) |
+| F3 of a file on a slow source (a read slowed to 6 s on purpose) | window after the read | window in 194 ms, the file when read | the program no longer stands still |
+
+Memory:
+
+| what | before | after | change |
+|---|---|---|---|
+| 8 lanes copying out of a 200,000-entry zip | 298.8 MB | 37.4 MB | 8x less |
+| file compare window, two 33 MB logs | 222.3 MB | 22.9 MB | 9.7x less |
+| peak while comparing them | 254 MB | 69 MB | 3.7x less |
+| index of a 500,000-entry archive | 123.4 MB | 55.5 MB | 2.2x less |
+| peak while building it | 539 MB | 280 MB | 1.9x less |
+
+Exe: 7,221,248 bytes before, 6,215,168 after (-13.9%), with no speed change beyond noise (see "Build profile" above).
+
+- Not measured: changes that take work away without a benchmark of their own: allocations per list cell and per panel row, footer and main window repaints, refreshes that find nothing new, layout during a splitter drag, settings saved on a worker, special folder icons on a worker, polling of removable volumes while not seen, the search and extraction buffers, temp copies kept within 1 GB.
+- The lanes of a same-volume move: renames into one folder from eight threads at once took 27 s for 4,000 files here, one thread 1-1.4 s. That, not the scan, was most of the 72 s above.
