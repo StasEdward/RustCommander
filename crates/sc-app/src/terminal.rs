@@ -30,7 +30,7 @@ use keys::{Mods, Mouse};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Once;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -83,6 +83,20 @@ const SYNC_MS: u32 = 150;
 /// Scrolls while the mouse is held outside, selecting on.
 const TIMER_SCROLL: usize = 2;
 const SCROLL_MS: u32 = 50;
+/// What a program writes is put on the screen at most once in this time. A build log or a
+/// `dir /s` wakes the window thousands of times a second; a scroll bar update and a repaint
+/// for each kept the thread of the panels busy with frames nobody could see.
+const TIMER_FRAME: usize = 3;
+const FRAME: Duration = Duration::from_millis(16);
+
+/// How long output waits to be shown when the screen was last brought up to date
+/// `since_last` ago: not at all (None) after a frame's time, or when nothing was shown yet.
+fn frame_wait(since_last: Option<Duration>) -> Option<Duration> {
+    match since_last {
+        Some(d) if d < FRAME => Some(FRAME - d),
+        _ => None,
+    }
+}
 
 const HISTORY: usize = 10_000;
 /// Space left of the text, in 96-DPI pixels.
@@ -299,6 +313,10 @@ struct View {
     /// The character of a key already handled is dropped.
     swallow: Cell<bool>,
     high: Cell<Option<u16>>,
+    /// When output was last put on the screen (see `FRAME`).
+    shown_at: Cell<Option<Instant>>,
+    /// Output waits for `TIMER_FRAME` to be shown.
+    frame_due: Cell<bool>,
 }
 
 /// A console in a tab. Dropping it closes its window and ends its program.
@@ -342,6 +360,8 @@ impl Terminal {
             wheel: Cell::new(0),
             swallow: Cell::new(false),
             high: Cell::new(None),
+            shown_at: Cell::new(None),
+            frame_due: Cell::new(false),
         });
         view.make_fonts();
         let param = Rc::into_raw(view.clone());
@@ -657,6 +677,38 @@ impl View {
                 _ => {}
             }
         }
+        self.present_soon();
+    }
+
+    /// Shows what the output changed: now, or together with what else comes before the
+    /// frame is over. While output pours this is called for every piece of it, so the
+    /// screen is brought up to date from here each time a frame's time has passed; the
+    /// timer only shows the last pieces, after which nothing more comes.
+    fn present_soon(&self) {
+        let hwnd = self.hwnd.get();
+        match frame_wait(self.shown_at.get().map(|t| t.elapsed())) {
+            Some(wait) if !hwnd.is_invalid() => {
+                if !self.frame_due.replace(true) {
+                    let ms = (wait.as_millis() as u32).max(1);
+                    // SAFETY: valid HWND; our own timer, killed in `present`.
+                    unsafe {
+                        SetTimer(Some(hwnd), TIMER_FRAME, ms, None);
+                    }
+                }
+            }
+            _ => self.present(),
+        }
+    }
+
+    /// Brings the scroll bar and the screen up to date with the terminal.
+    fn present(&self) {
+        if self.frame_due.replace(false) {
+            // SAFETY: valid HWND (or null once the window is gone, which fails); our timer.
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd.get()), TIMER_FRAME);
+            }
+        }
+        self.shown_at.set(Some(Instant::now()));
         self.update_scrollbar();
         self.redraw();
     }
@@ -1206,6 +1258,7 @@ impl View {
             WM_SIZE => self.fit(),
             WM_OUTPUT => self.on_output(),
             WM_TIMER if wparam.0 == TIMER_SYNC => self.end_sync(),
+            WM_TIMER if wparam.0 == TIMER_FRAME => self.present(),
             WM_TIMER if wparam.0 == TIMER_SCROLL => {
                 if self.selecting.get() {
                     self.scroll_select();
@@ -1568,6 +1621,8 @@ mod tests {
             wheel: Cell::new(0),
             swallow: Cell::new(false),
             high: Cell::new(None),
+            shown_at: Cell::new(None),
+            frame_due: Cell::new(false),
         }
     }
 
@@ -1579,6 +1634,30 @@ mod tests {
 
     fn text(run: &Run) -> String {
         String::from_utf16(&run.text).unwrap()
+    }
+
+    #[test]
+    fn output_is_shown_once_a_frame() {
+        let ms = Duration::from_millis;
+        assert_eq!(frame_wait(None), None, "the first output shows at once");
+        assert_eq!(frame_wait(Some(ms(16))), None);
+        assert_eq!(
+            frame_wait(Some(ms(500))),
+            None,
+            "so does output after a pause"
+        );
+        assert_eq!(frame_wait(Some(ms(0))), Some(ms(16)));
+        assert_eq!(
+            frame_wait(Some(ms(10))),
+            Some(ms(6)),
+            "the rest of the frame"
+        );
+        // Without a window nothing can wait for a timer: output is shown as it comes.
+        let v = view(80, 25);
+        v.show(b"one");
+        v.show(b" two");
+        assert!(!v.frame_due.get());
+        assert!(v.shown_at.get().is_some());
     }
 
     #[test]
