@@ -266,7 +266,7 @@ const E_NOT_FOUND: i32 = 0x8007_0002_u32 as i32;
 /// Refuses entries that are never written: folders, links, encrypted data (except RAR,
 /// where the password decides).
 fn check_extractable(entry: &IndexEntry, format: Format) -> Result<(), i32> {
-    if matches!(entry.link, Some(LinkKind::Symlink(_))) {
+    if matches!(entry.link.as_deref(), Some(LinkKind::Symlink(_))) {
         return Err(E_LINK_NOT_COPIED);
     }
     if entry.encrypted && format != Format::Rar {

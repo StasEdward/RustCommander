@@ -202,7 +202,7 @@ pub fn plan_from_archive(
                     mtime: e.entry.mtime,
                     has_files: false,
                 });
-            } else if matches!(e.link, Some(LinkKind::Symlink(_))) {
+            } else if matches!(e.link.as_deref(), Some(LinkKind::Symlink(_))) {
                 plan.links_skipped.push(src);
             } else if mask.matches(&e.entry.name) {
                 plan.bytes += e.entry.size;
