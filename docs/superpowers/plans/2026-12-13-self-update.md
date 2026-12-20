@@ -1,5 +1,13 @@
 # Self-update from GitHub Releases Implementation Plan
 
+> **Superseded (2026-12-20).** The app no longer downloads or replaces its exe. It checks
+> GitHub for releases once, a few seconds after start (at most once a day; not again while
+> it runs) or from Help > Check for Updates, and shows the banner, whose button opens the
+> release page in the browser; installing is done by hand. The download, checksum,
+> unpacking, exe swap and restart tasks below describe code that was removed
+> (`sc_core::update::{package, swap}` are gone). At start the app only deletes the
+> `<stem>.old.exe` an earlier self-updating version left.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Rust Commander notices a newer GitHub Release, shows a banner, and on one click

@@ -2,13 +2,14 @@
 
 use super::Version;
 
-/// How often the app looks for a new release by itself.
+/// The least time between two checks the app makes by itself. It makes them at start
+/// only: a copy left running does not look again.
 pub const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 
 /// The `[Update]` settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateSettings {
-    /// Look for a new release a few seconds after start (and daily while running).
+    /// Look for a new release a few seconds after start (at most once a day).
     pub check_at_startup: bool,
     /// When the last successful check was, in Unix seconds.
     pub last_check: Option<u64>,

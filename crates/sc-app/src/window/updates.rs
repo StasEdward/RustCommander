@@ -7,14 +7,35 @@ use crate::update as upd;
 use crate::update::banner::{self, BANNER_HEIGHT, Part};
 use crate::update::worker::{self, Event};
 use sc_core::update::{
-    Release, Version, allowed_url, banner_for, check_at_start, check_due, notes_markdown,
-    release_page,
+    Release, Version, allowed_url, banner_for, check_at_start, notes_markdown, release_page,
+    remove_old_exe,
 };
 
-/// Fires a few seconds after start, then hourly; each time a check is made if one is due.
+/// Fires once, a few seconds after start: a check is made then if one is due. After that
+/// only Help > Check for Updates looks for releases.
 pub(super) const TIMER_UPDATE_CHECK: usize = 0x5C04;
 pub(super) const FIRST_CHECK_MS: u32 = 5_000;
-const RECHECK_MS: u32 = 60 * 60 * 1000;
+/// When the old exe is tried once more. The version that updated itself to this one waits
+/// until this window is up before it exits, so the try at start finds its exe in use.
+const OLD_EXE_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// At start, before the window: deletes the `<stem>.old.exe` that the self-update of an
+/// earlier version left next to the exe. This version never replaces its exe; it only
+/// cleans up after those that did. What stays is tried again at the next start.
+pub(super) fn remove_old_exe_at_start() {
+    // On a thread: the exe's folder may be slow, and the second try waits.
+    let _ = std::thread::Builder::new()
+        .name("sc-update-cleanup".into())
+        .spawn(|| {
+            let Ok(exe) = std::env::current_exe() else {
+                return;
+            };
+            if !remove_old_exe(&exe) {
+                std::thread::sleep(OLD_EXE_RETRY);
+                remove_old_exe(&exe);
+            }
+        });
+}
 
 /// The update's state in the window.
 pub(super) struct UpdateUi {
@@ -28,8 +49,6 @@ pub(super) struct UpdateUi {
     checking: Cell<bool>,
     /// Help > Check for Updates was asked while a check ran: its result is answered.
     manual_waiting: Cell<bool>,
-    /// The update timer has fired once (the first tick is the one at start).
-    ticked: Cell<bool>,
     /// The releases of the last check, newest first (for "What's new").
     releases: RefCell<Vec<Release>>,
 }
@@ -45,7 +64,6 @@ impl UpdateUi {
             hot: Cell::new(None),
             checking: Cell::new(false),
             manual_waiting: Cell::new(false),
-            ticked: Cell::new(false),
             releases: RefCell::new(Vec::new()),
         }
     }
@@ -213,28 +231,23 @@ impl MainWindow {
         let _ = viewer::open(self.hwnd(), &wpath, &theme, &self.dark);
     }
 
-    /// The update timer fired: check when the setting allows and a check is due; re-arm.
+    /// The update timer fired (once, at start): check when the setting allows and a check
+    /// is due.
     pub(super) fn on_update_timer(&self) {
-        // SAFETY: valid HWND; re-armed below with the hourly period.
+        // SAFETY: valid HWND; one-shot: the app does not look again while it runs.
         unsafe {
-            SetTimer(Some(self.hwnd()), TIMER_UPDATE_CHECK, RECHECK_MS, None);
+            let _ = KillTimer(Some(self.hwnd()), TIMER_UPDATE_CHECK);
         }
-        let at_start = !self.updates.ticked.replace(true);
         let (on, due) = {
             let u = &self.settings.borrow().update;
-            let now = now_secs();
-            let due = if at_start {
-                // A release found before the restart gets its banner back now.
-                check_at_start(
-                    u.last_check,
-                    now,
-                    u.found,
-                    self.current_version(),
-                    u.dismissed,
-                )
-            } else {
-                check_due(u.last_check, now)
-            };
+            // A release found before the restart gets its banner back now.
+            let due = check_at_start(
+                u.last_check,
+                now_secs(),
+                u.found,
+                self.current_version(),
+                u.dismissed,
+            );
             (u.check_at_startup, due)
         };
         if upd::is_release_build() && on && due {

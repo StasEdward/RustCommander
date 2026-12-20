@@ -168,8 +168,10 @@ RAR archives, the files of SSH servers, and consoles.
   asks GitHub for its releases; a newer one shows a banner above the command line with
   *What's new*, *Open on GitHub* and ×. The GitHub button opens the release in your
   default browser. Download and install it manually. The app never downloads or replaces
-  its executable. *Help > Check for Updates...* checks at once. *Configuration > Options*
-  turns the startup check off. Only official release builds check automatically.
+  its executable. While it runs the app does not look again: *Help > Check for Updates...*
+  checks at once. *Configuration > Options* turns the startup check off. Only official
+  release builds check automatically. (Earlier versions replaced their exe themselves; the
+  `RustCommander.old.exe` such an update left next to the app is deleted at start.)
 
 ## Requirements
 

@@ -797,7 +797,6 @@ dependencies = [
  "rars",
  "serde_json",
  "sevenz-rust2",
- "sha2",
  "similar",
  "tar",
  "windows",

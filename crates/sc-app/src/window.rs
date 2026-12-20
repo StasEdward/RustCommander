@@ -905,6 +905,8 @@ pub fn run() -> Result<()> {
     let _ = std::thread::Builder::new()
         .name("sc-temp-cleanup".into())
         .spawn(archive_temp::cleanup_stale_at_start);
+    // The exe an earlier version's self-update left next to this one.
+    updates::remove_old_exe_at_start();
     init_common_controls();
 
     let settings_location = portable::resolve_for_current_process();
