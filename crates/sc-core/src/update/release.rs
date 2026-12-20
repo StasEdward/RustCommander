@@ -1,8 +1,7 @@
 //! Releases as GitHub's REST API lists them, version numbers and release notes.
 //!
 //! The answer comes from the network and is not trusted: it is bounded in size, and a
-//! release is used only when its tag is `vX.Y.Z`, it is neither a draft nor a pre-release,
-//! and it has both assets CI publishes (the zip and its `.sha256`).
+//! release is used only when its tag is `vX.Y.Z`, it is neither a draft nor a pre-release.
 
 use serde_json::Value;
 use std::fmt;
@@ -64,13 +63,6 @@ pub struct Release {
     pub version: Version,
     /// Release notes (Markdown, as CI generates them).
     pub notes: String,
-    /// The release's page on GitHub.
-    pub html_url: String,
-    pub zip_name: String,
-    pub zip_url: String,
-    pub zip_size: u64,
-    /// The `.zip.sha256` asset.
-    pub sha_url: String,
 }
 
 /// Parses the API's release list. Unusable releases are left out; an answer that is not a
@@ -102,17 +94,9 @@ fn release_of(item: &Value) -> Option<Release> {
         return None;
     }
     let version = Version::parse(tag)?;
-    let zip_name = format!("RustCommander-{}-windows-x64.zip", version.tag());
-    let sha_name = format!("{zip_name}.sha256");
-    let assets = item.get("assets")?.as_array()?;
-    let asset = |name: &str| {
-        assets
-            .iter()
-            .find(|a| a.get("name").and_then(Value::as_str) == Some(name))
-    };
-    let zip = asset(&zip_name)?;
-    let sha = asset(&sha_name)?;
-    let url = |a: &Value| a.get("browser_download_url")?.as_str().map(str::to_string);
+    if tag != version.tag() {
+        return None;
+    }
     Some(Release {
         version,
         notes: item
@@ -120,15 +104,6 @@ fn release_of(item: &Value) -> Option<Release> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
-        html_url: item
-            .get("html_url")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        zip_url: url(zip)?,
-        zip_size: zip.get("size").and_then(Value::as_u64).unwrap_or(0),
-        sha_url: url(sha)?,
-        zip_name,
     })
 }
 
@@ -153,14 +128,9 @@ pub fn notes_markdown(newer: &[&Release], current: Version) -> String {
     md
 }
 
-/// The page to open for a release: its own page when GitHub gave a usable one, else the
-/// repository's release list.
-pub fn release_page(html_url: &str) -> String {
-    if allowed_url(html_url) {
-        html_url.to_string()
-    } else {
-        format!("https://github.com/{REPO}/releases")
-    }
+/// Construct the browser URL from the repository and parsed version only.
+pub fn release_page(version: Version) -> String {
+    format!("https://github.com/{REPO}/releases/tag/{}", version.tag())
 }
 
 /// Whether the app may connect to `url`: HTTPS to GitHub (the API, release pages and the
@@ -217,25 +187,17 @@ mod tests {
     fn releases_parse_newest_first_skipping_unusable() {
         let r = parse_releases(FIXTURE).unwrap();
         let tags: Vec<String> = r.iter().map(|r| r.version.tag()).collect();
-        assert_eq!(tags, ["v0.1.20", "v0.1.19"]);
-        assert_eq!(r[0].zip_name, "RustCommander-v0.1.20-windows-x64.zip");
-        assert!(
-            r[0].zip_url
-                .ends_with("/v0.1.20/RustCommander-v0.1.20-windows-x64.zip")
-        );
-        assert!(r[0].sha_url.ends_with(".zip.sha256"));
-        assert!(r[0].zip_size > 0);
-        assert!(r[0].html_url.ends_with("/releases/tag/v0.1.20"));
-        assert!(r[0].notes.contains("Separate hidden/system"));
+        assert_eq!(tags, ["v0.1.21", "v0.1.20", "v0.1.19"]);
+        assert!(r[1].notes.contains("Separate hidden/system"));
     }
 
     #[test]
-    fn a_release_without_its_hash_file_is_skipped() {
-        // In the fixture, v0.1.21 has its zip but no .zip.sha256 asset.
-        let r = parse_releases(FIXTURE).unwrap();
-        assert!(
-            r.iter()
-                .all(|r| r.version != Version::parse("0.1.21").unwrap())
+    fn release_without_assets_links_to_the_project() {
+        let r =
+            parse_releases(r#"[{"tag_name":"v1.2.3","html_url":"https://example.com"}]"#).unwrap();
+        assert_eq!(
+            release_page(r[0].version),
+            "https://github.com/StasEdward/RustCommander/releases/tag/v1.2.3"
         );
     }
 
@@ -278,12 +240,12 @@ mod tests {
         let r = parse_releases(FIXTURE).unwrap();
         let cur = Version::parse("0.1.18").unwrap();
         let newer = newer_than(&r, cur);
-        assert_eq!(newer.len(), 2);
+        assert_eq!(newer.len(), 3);
         let md = notes_markdown(&newer, cur);
         assert!(md.starts_with("# What's new since v0.1.18"));
         assert!(md.find("## v0.1.20").unwrap() < md.find("## v0.1.19").unwrap());
-        assert!(newer_than(&r, Version::parse("0.1.20").unwrap()).is_empty());
-        assert_eq!(newer_than(&r, Version::parse("0.1.19").unwrap()).len(), 1);
+        assert!(newer_than(&r, Version::parse("0.1.21").unwrap()).is_empty());
+        assert_eq!(newer_than(&r, Version::parse("0.1.19").unwrap()).len(), 2);
     }
 
     #[test]
@@ -308,15 +270,6 @@ mod tests {
         ] {
             assert!(!allowed_url(bad), "{bad}");
         }
-    }
-
-    #[test]
-    fn the_release_page_falls_back_to_the_list() {
-        let page = "https://github.com/StasEdward/RustCommander/releases/tag/v0.1.20";
-        assert_eq!(release_page(page), page);
-        let list = "https://github.com/StasEdward/RustCommander/releases";
-        assert_eq!(release_page(""), list);
-        assert_eq!(release_page("https://example.com/x"), list);
     }
 
     #[test]

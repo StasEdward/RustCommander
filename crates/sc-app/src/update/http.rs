@@ -2,16 +2,10 @@
 //! thread, never on the UI thread.
 //!
 //! Only addresses `sc_core::update::allowed_url` accepts are opened. Redirects are not
-//! followed by WinHTTP but by hand, so that each target is checked the same way (GitHub
-//! sends release downloads on to `*.githubusercontent.com`). Answers are bounded in size;
-//! the request sends nothing but a generic user agent.
+//! followed automatically. Each redirect is checked before connecting.
 
 use sc_core::update::allowed_url;
 use std::ffi::c_void;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE,
     WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
@@ -20,20 +14,6 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
 use windows::core::{PCWSTR, w};
-
-/// Asks a running request to stop; checked between chunks.
-#[derive(Clone, Default, Debug)]
-pub struct Cancel(Arc<AtomicBool>);
-
-impl Cancel {
-    pub fn cancel(&self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
-    }
-}
 
 const MAX_REDIRECTS: usize = 5;
 /// Milliseconds to resolve and connect, and without data once connected.
@@ -151,23 +131,10 @@ fn query_text(req: &Handle, what: u32) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len as usize / 2]))
 }
 
-/// Receives a chunk of the body, the bytes so far and the announced length.
-type Sink<'a> = dyn FnMut(&[u8], u64, Option<u64>) -> Result<(), String> + 'a;
-
-/// Requests `url` (following allowed redirects) and passes the body to `sink` in chunks,
-/// with the bytes so far and the announced length. More than `max` bytes is an error.
-fn fetch(url: &str, max: u64, cancel: &Cancel, sink: &mut Sink<'_>) -> Result<(), String> {
-    let cancelled = || -> Result<(), String> {
-        if cancel.is_cancelled() {
-            Err("Cancelled.".into())
-        } else {
-            Ok(())
-        }
-    };
+pub fn get(url: &str, max: u64) -> Result<Vec<u8>, String> {
     if !allowed_url(url) {
         return Err(format!("The address {url} is not allowed."));
     }
-    cancelled()?;
     let agent = wide(&format!("RustCommander/{}", super::current_version()));
     // SAFETY: NUL-terminated user agent; no proxy strings (automatic proxy).
     let session = Handle::new(unsafe {
@@ -187,7 +154,6 @@ fn fetch(url: &str, max: u64, cancel: &Cancel, sink: &mut Sink<'_>) -> Result<()
         if !allowed_url(&url) {
             return Err(format!("The address {url} is not allowed."));
         }
-        cancelled()?;
         let (host, path) = split(&url);
         let host_w = wide(&host);
         let path_w = wide(&path);
@@ -237,12 +203,12 @@ fn fetch(url: &str, max: u64, cancel: &Cancel, sink: &mut Sink<'_>) -> Result<()
         }
         let total = query_number(&req, WINHTTP_QUERY_CONTENT_LENGTH).map(u64::from);
         if total.is_some_and(|t| t > max) {
-            return Err("The download is too large.".into());
+            return Err("The response is too large.".into());
         }
         let mut buf = vec![0u8; CHUNK];
+        let mut body = Vec::new();
         let mut done: u64 = 0;
         loop {
-            cancelled()?;
             let mut n: u32 = 0;
             // SAFETY: valid request handle; the buffer holds CHUNK bytes.
             unsafe {
@@ -254,61 +220,16 @@ fn fetch(url: &str, max: u64, cancel: &Cancel, sink: &mut Sink<'_>) -> Result<()
             }
             done += u64::from(n);
             if done > max {
-                return Err("The download is too large.".into());
+                return Err("The response is too large.".into());
             }
-            sink(&buf[..n as usize], done, total)?;
+            body.extend_from_slice(&buf[..n as usize]);
         }
         if total.is_some_and(|t| t != done) {
-            return Err("The download was cut off.".into());
+            return Err("The response was cut off.".into());
         }
-        return Ok(());
+        return Ok(body);
     }
     Err("GitHub sent too many redirects.".into())
-}
-
-/// The body at `url`, at most `max` bytes.
-pub fn get(url: &str, max: u64, cancel: &Cancel) -> Result<Vec<u8>, String> {
-    let mut body = Vec::new();
-    fetch(url, max, cancel, &mut |chunk, _, _| {
-        body.extend_from_slice(chunk);
-        Ok(())
-    })?;
-    Ok(body)
-}
-
-/// Downloads `url` to the file `to` (at most `max` bytes), reporting (bytes so far, total
-/// if known). On any error or cancel `to` does not exist afterwards.
-pub fn download(
-    url: &str,
-    to: &Path,
-    max: u64,
-    cancel: &Cancel,
-    progress: &mut dyn FnMut(u64, Option<u64>),
-) -> Result<(), String> {
-    let mut part = to.as_os_str().to_owned();
-    part.push(".part");
-    let part = PathBuf::from(part);
-    let result = (|| -> Result<(), String> {
-        let mut out = std::io::BufWriter::new(
-            std::fs::File::create(&part).map_err(|e| format!("{}: {e}", part.display()))?,
-        );
-        fetch(url, max, cancel, &mut |chunk, done, total| {
-            out.write_all(chunk)
-                .map_err(|e| format!("{}: {e}", part.display()))?;
-            progress(done, total);
-            Ok(())
-        })?;
-        out.into_inner()
-            .map_err(|e| e.to_string())?
-            .sync_all()
-            .map_err(|e| format!("{}: {e}", part.display()))?;
-        std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&part);
-        let _ = std::fs::remove_file(to);
-    }
-    result
 }
 
 #[cfg(test)]
@@ -317,29 +238,10 @@ mod tests {
 
     #[test]
     fn urls_outside_github_are_refused_before_connecting() {
-        let e = get("https://example.com/", 10, &Cancel::default()).unwrap_err();
+        let e = get("https://example.com/", 10).unwrap_err();
         assert!(e.contains("not allowed"), "{e}");
-        let e = get("http://github.com/", 10, &Cancel::default()).unwrap_err();
+        let e = get("http://github.com/", 10).unwrap_err();
         assert!(e.contains("not allowed"), "{e}");
-    }
-
-    #[test]
-    fn a_cancelled_download_leaves_nothing() {
-        let dir = std::env::temp_dir().join(format!("sc-upd-http-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let to = dir.join("x.zip");
-        let cancel = Cancel::default();
-        cancel.cancel();
-        let r = download(
-            &sc_core::update::releases_url(),
-            &to,
-            1 << 20,
-            &cancel,
-            &mut |_, _| {},
-        );
-        assert!(r.is_err());
-        assert!(!to.exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -348,37 +250,9 @@ mod tests {
         let body = get(
             &sc_core::update::releases_url(),
             sc_core::update::MAX_ANSWER as u64,
-            &Cancel::default(),
         )
         .unwrap();
         let text = std::str::from_utf8(&body).unwrap();
         assert!(!sc_core::update::parse_releases(text).unwrap().is_empty());
-    }
-
-    #[test]
-    #[ignore = "network"]
-    fn a_release_asset_downloads_through_the_redirect() {
-        let text = String::from_utf8(
-            get(
-                &sc_core::update::releases_url(),
-                2 << 20,
-                &Cancel::default(),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        let r = sc_core::update::parse_releases(&text).unwrap();
-        let dir = std::env::temp_dir().join(format!("sc-upd-dl-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let to = dir.join("x.sha256");
-        let mut calls = 0;
-        download(&r[0].sha_url, &to, 4096, &Cancel::default(), &mut |_, _| {
-            calls += 1
-        })
-        .unwrap();
-        let hash = std::fs::read_to_string(&to).unwrap();
-        assert!(sc_core::update::parse_sha256_file(&hash, &r[0].zip_name).is_ok());
-        assert!(calls > 0);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
