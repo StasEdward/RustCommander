@@ -1,5 +1,13 @@
 # Updating the app from GitHub Releases — design
 
+> **Superseded (2026-12-20).** The app no longer downloads or replaces its exe. It checks
+> GitHub for releases once, a few seconds after start (at most once a day; not again while
+> it runs) or from Help > Check for Updates, and shows the banner, whose button opens the
+> release page in the browser; installing is done by hand. The download, checksum,
+> unpacking, exe swap and restart described below were removed
+> (`sc_core::update::{package, swap}` are gone). At start the app only deletes the
+> `<stem>.old.exe` an earlier self-updating version left.
+
 ## Intent
 
 Every merged PR becomes a GitHub Release (`.github/workflows/release.yml`), and Rust

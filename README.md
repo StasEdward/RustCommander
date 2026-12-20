@@ -166,13 +166,12 @@ RAR archives, the files of SSH servers, and consoles.
   (named StasevCommander) are copied over on the first start.
 - **Updates from GitHub Releases.** A few seconds after start (at most once a day) the app
   asks GitHub for its releases; a newer one shows a banner above the command line with
-  *What's new*, *Update* and ×. *Update* downloads the release zip, checks it against the
-  release's SHA-256 file and the exe's version, then closes the app the normal way (asking
-  about unsaved work), puts the new exe in place and starts it with the same tabs. If the
-  app is not restarted then, the update is installed when it exits. *Help > Check for
-  Updates...* checks at once; *Configuration > Options* turns the startup check off. Only
-  builds made by the release workflow check by themselves. A copy in a folder it cannot
-  write to (Program Files) offers the release page instead.
+  *What's new*, *Open on GitHub* and ×. The GitHub button opens the release in your
+  default browser. Download and install it manually. The app never downloads or replaces
+  its executable. While it runs the app does not look again: *Help > Check for Updates...*
+  checks at once. *Configuration > Options* turns the startup check off. Only official
+  release builds check automatically. (Earlier versions replaced their exe themselves; the
+  `RustCommander.old.exe` such an update left next to the app is deleted at start.)
 
 ## Requirements
 
