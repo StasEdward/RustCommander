@@ -7,10 +7,11 @@
 use crate::darkmode::DarkMode;
 use crate::theme::Theme;
 use crate::util::scale;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    COLOR_BTNTEXT, CreateSolidBrush, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject,
-    DrawTextW, FillRect, GetSysColor, HDC, HGDIOBJ, InvalidateRect, RestoreDC, SaveDC,
+    BitBlt, COLOR_BTNTEXT, CreateSolidBrush, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, ExcludeClipRect, FillRect, GetSysColor,
+    HBRUSH, HDC, HGDIOBJ, InvalidateRect, MapWindowPoints, RestoreDC, SRCCOPY, SaveDC,
     ScreenToClient, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::*;
@@ -369,6 +370,435 @@ pub fn draw_ext_zone(
     }
 }
 
+/// Answers the header's NM_CUSTOMDRAW by painting the whole header in the colors of
+/// `theme`: for the dark theme on a Windows that has no dark header (before Windows 10
+/// 1903, or with the undocumented dark mode off). With `ext_zone` the Name item also gets
+/// its "Ext" part, as `draw_ext_zone` draws it over a header Windows painted.
+pub fn header_own_draw(cd: &NMCUSTOMDRAW, theme: &Theme, ext_zone: bool) -> LRESULT {
+    let hdr = cd.hdr.hwndFrom;
+    if cd.dwDrawStage == CDDS_PREPAINT {
+        // Right of the last column the header paints its (light) background without
+        // asking. That part is painted here and taken out of what the header may paint
+        // on; should a header paint there all the same, CDDS_POSTPAINT covers it again.
+        fill_header_rest(hdr, cd.hdc, theme, true);
+        return LRESULT((CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as isize);
+    }
+    if cd.dwDrawStage == CDDS_ITEMPREPAINT {
+        draw_header_item(hdr, cd, theme, ext_zone);
+        return LRESULT(CDRF_SKIPDEFAULT as isize);
+    }
+    if cd.dwDrawStage == CDDS_POSTPAINT {
+        fill_header_rest(hdr, cd.hdc, theme, false);
+    }
+    LRESULT(0)
+}
+
+/// The part of the header right of its last item (client coordinates), if any.
+fn header_rest(hdr: HWND) -> Option<RECT> {
+    let mut client = RECT::default();
+    // SAFETY: valid HWND and out RECT.
+    unsafe { GetClientRect(hdr, &mut client) }.ok()?;
+    let count = send(hdr, HDM_GETITEMCOUNT, 0, 0).max(0) as usize;
+    let right = (0..count)
+        .filter_map(|i| {
+            let mut rc = RECT::default();
+            (send(hdr, HDM_GETITEMRECT, i, &mut rc as *mut _ as isize) != 0).then_some(rc.right)
+        })
+        .max()
+        .unwrap_or(0)
+        .max(client.left);
+    (right < client.right).then_some(RECT {
+        left: right,
+        ..client
+    })
+}
+
+fn fill_header_rest(hdr: HWND, hdc: HDC, theme: &Theme, exclude: bool) {
+    let Some(rest) = header_rest(hdr) else { return };
+    // SAFETY: `hdc` is the header's paint DC, given to its custom draw; the brush belongs
+    // to the theme, which outlives this call.
+    unsafe {
+        FillRect(hdc, &rest, theme.brushes.window_bg);
+        if exclude {
+            ExcludeClipRect(hdc, rest.left, rest.top, rest.right, rest.bottom);
+        }
+    }
+}
+
+/// Up (ascending) or down arrow of a header item with these format flags.
+fn sort_arrow(fmt: HEADER_CONTROL_FORMAT_FLAGS) -> Option<bool> {
+    if fmt.0 & HDF_SORTUP.0 != 0 {
+        Some(true)
+    } else if fmt.0 & HDF_SORTDOWN.0 != 0 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The pixel rows of a sort arrow at the top of `area`, in its middle: where the header
+/// of Windows 10 has its own.
+fn sort_arrow_rows(area: RECT, up: bool, dpi: u32) -> Vec<RECT> {
+    let height = scale(4, dpi).max(2);
+    let middle = (area.left + area.right) / 2;
+    let top = area.top + scale(2, dpi);
+    (0..height)
+        .map(|i| {
+            let half = if up { i } else { height - 1 - i };
+            RECT {
+                left: middle - half,
+                top: top + i,
+                right: middle + half + 1,
+                bottom: top + i + 1,
+            }
+        })
+        .collect()
+}
+
+/// One header item, painted in the theme's colors (see `header_own_draw`).
+fn draw_header_item(hdr: HWND, cd: &NMCUSTOMDRAW, theme: &Theme, ext_zone_on: bool) {
+    let hdc = cd.hdc;
+    let rc = cd.rc;
+    let dpi = theme.dpi;
+    let pal = &theme.palette;
+    let mut buf = [0u16; 64];
+    let mut item = HDITEMW {
+        mask: HDI_TEXT | HDI_FORMAT,
+        pszText: PWSTR(buf.as_mut_ptr()),
+        cchTextMax: buf.len() as i32,
+        ..Default::default()
+    };
+    send(
+        hdr,
+        HDM_GETITEMW,
+        cd.dwItemSpec,
+        &mut item as *mut _ as isize,
+    );
+    let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    let zone = (ext_zone_on && cd.dwItemSpec == COL_NAME)
+        .then(|| ext_zone(hdr, dpi))
+        .flatten();
+    let ext_arrow = zone.and_then(|_| {
+        let mut ext = HDITEMW {
+            mask: HDI_FORMAT,
+            ..Default::default()
+        };
+        send(hdr, HDM_GETITEMW, COL_EXT, &mut ext as *mut _ as isize);
+        sort_arrow(ext.fmt)
+    });
+    let background = if cd.uItemState.0 & CDIS_SELECTED.0 != 0 {
+        theme.brushes.splitter
+    } else if cd.uItemState.0 & CDIS_HOT.0 != 0 {
+        theme.brushes.status_bg
+    } else {
+        theme.brushes.window_bg
+    };
+    let margin = scale(HEADER_TEXT_MARGIN, dpi);
+    let format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+    // SAFETY: `hdc` is the header's paint DC for this item, given to its custom draw; its
+    // state is saved and restored around the drawing. The theme's brushes outlive this
+    // call, the arrow's brush is deleted before returning; rectangles and text buffers
+    // are locals.
+    unsafe {
+        let saved = SaveDC(hdc);
+        FillRect(hdc, &rc, background);
+        let divider = |x: i32| {
+            let line = RECT {
+                left: x - 1,
+                right: x,
+                ..rc
+            };
+            FillRect(hdc, &line, theme.brushes.splitter);
+        };
+        divider(rc.right);
+        let font = send(hdr, WM_GETFONT, 0, 0);
+        if font != 0 {
+            SelectObject(hdc, HGDIOBJ(font as _));
+        }
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, pal.text);
+        let mut title = RECT {
+            left: rc.left + margin,
+            right: zone.map_or(rc.right, |z| z.left) - margin,
+            ..rc
+        };
+        if title.right > title.left {
+            let align = if item.fmt.0 & HDF_RIGHT.0 != 0 {
+                DT_RIGHT
+            } else {
+                DT_LEFT
+            };
+            DrawTextW(hdc, &mut buf[..len], &mut title, format | align);
+        }
+        let arrow = CreateSolidBrush(pal.text_dim);
+        if let Some(up) = sort_arrow(item.fmt) {
+            for row in sort_arrow_rows(rc, up, dpi) {
+                FillRect(hdc, &row, arrow);
+            }
+        }
+        if let Some(zone) = zone {
+            divider(zone.left);
+            let mut ext: Vec<u16> = COLUMNS[COL_EXT].0.encode_utf16().collect();
+            let mut title = RECT {
+                left: zone.left + margin,
+                ..zone
+            };
+            DrawTextW(hdc, &mut ext, &mut title, format | DT_LEFT);
+            if let Some(up) = ext_arrow {
+                for row in sort_arrow_rows(zone, up, dpi) {
+                    FillRect(hdc, &row, arrow);
+                }
+            }
+        }
+        let _ = DeleteObject(HGDIOBJ(arrow.0));
+        let _ = RestoreDC(hdc, saved);
+    }
+}
+
+/// Whether `row` is selected: in a panel, the cursor row. Asked of the list, as the
+/// custom draw state of a list with LVS_SHOWSELALWAYS does not say it reliably.
+pub fn is_selected(hwnd: HWND, row: usize) -> bool {
+    let state = send(hwnd, LVM_GETITEMSTATE, row, LVIS_SELECTED.0 as isize);
+    state as u32 & LVIS_SELECTED.0 != 0
+}
+
+/// Space between the edge of a cell and its text, at any DPI: what the list itself
+/// leaves in a column after the first one, and after an icon.
+const CELL_TEXT_MARGIN: i32 = 6;
+const LABEL_TEXT_MARGIN: i32 = 2;
+
+/// Paints a selected row whole: its background in `color` (`background`: a brush of it),
+/// then its icon and its texts in `cd.clrText`, laid out as the list lays out a row that
+/// is not selected. For CDDS_ITEMPREPAINT of that row, to be answered with
+/// CDRF_SKIPDEFAULT.
+///
+/// The list's own painting of a selected row is in the system's selection colors, which
+/// are light. Where Windows has no dark list (`DarkMode::dark_list_rows`) it cannot be
+/// talked out of them in a way every version takes, so the row is not left to it at all.
+pub fn draw_selected_row(cd: &NMLVCUSTOMDRAW, background: HBRUSH, color: COLORREF) {
+    let list = cd.nmcd.hdr.hwndFrom;
+    let hdc = cd.nmcd.hdc;
+    let row = cd.nmcd.dwItemSpec;
+    // LVM_GETITEMRECT: left = portion code on input.
+    let mut bounds = RECT {
+        left: LVIR_BOUNDS as i32,
+        ..Default::default()
+    };
+    if send(list, LVM_GETITEMRECT, row, &mut bounds as *mut _ as isize) == 0 {
+        return;
+    }
+    let mut client = RECT::default();
+    // What the list would ask its owner for: the icon and whether it is dimmed.
+    let mut item = LVITEMW {
+        mask: LVIF_IMAGE | LVIF_STATE,
+        iItem: row as i32,
+        stateMask: LVIS_CUT,
+        ..Default::default()
+    };
+    send(list, LVM_GETITEMW, 0, &mut item as *mut _ as isize);
+    let images = HIMAGELIST(send(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0));
+    let columns = send(header(list), HDM_GETITEMCOUNT, 0, 0).max(0) as usize;
+    // SAFETY: `hdc` is the list's paint DC, given to its custom draw; its state is saved
+    // and restored around the drawing. The caller's brush outlives this call; rectangles
+    // and the text buffer are locals.
+    unsafe {
+        let saved = SaveDC(hdc);
+        let _ = GetClientRect(list, &mut client);
+        // Also right of the last column, should the list be wider than its columns.
+        bounds.right = bounds.right.max(client.right);
+        FillRect(hdc, &bounds, background);
+
+        let (mut cx, mut cy) = (0, 0);
+        if !images.is_invalid()
+            && item.iImage >= 0
+            && ImageList_GetIconSize(images, Some(&mut cx), Some(&mut cy)).as_bool()
+            && let Some(icon) = icon_rect(list, row)
+        {
+            // A dimmed icon is half the row's color.
+            let style = if item.state.0 & LVIS_CUT.0 != 0 {
+                ILD_TRANSPARENT | ILD_BLEND50
+            } else {
+                ILD_TRANSPARENT
+            };
+            let _ = ImageList_DrawEx(
+                images,
+                item.iImage,
+                hdc,
+                icon.left + (icon.right - icon.left - cx) / 2,
+                icon.top + (icon.bottom - icon.top - cy) / 2,
+                0,
+                0,
+                COLORREF(CLR_NONE as u32),
+                color,
+                style,
+            );
+        }
+
+        let font = send(list, WM_GETFONT, 0, 0);
+        if font != 0 {
+            SelectObject(hdc, HGDIOBJ(font as _));
+        }
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, cd.clrText);
+        let mut buf = [0u16; 520];
+        for column in 0..columns {
+            let Some(mut cell) = cell_rect(list, row, column, true) else {
+                continue;
+            };
+            let margin = if column == 0 {
+                LABEL_TEXT_MARGIN
+            } else {
+                CELL_TEXT_MARGIN
+            };
+            cell.left += margin;
+            cell.right -= margin;
+            if cell.right <= cell.left {
+                continue; // a column with no width, or with none left for text
+            }
+            let mut text = LVITEMW {
+                iSubItem: column as i32,
+                pszText: PWSTR(buf.as_mut_ptr()),
+                cchTextMax: buf.len() as i32,
+                ..Default::default()
+            };
+            let len = send(list, LVM_GETITEMTEXTW, row, &mut text as *mut _ as isize);
+            let len = (len.max(0) as usize).min(buf.len() - 1);
+            if len == 0 {
+                continue;
+            }
+            let mut col = LVCOLUMNW {
+                mask: LVCF_FMT,
+                ..Default::default()
+            };
+            send(list, LVM_GETCOLUMNW, column, &mut col as *mut _ as isize);
+            let align = if col.fmt.0 & LVCFMT_RIGHT.0 != 0 {
+                DT_RIGHT
+            } else {
+                DT_LEFT
+            };
+            // The owner may have handed out a buffer of its own for the text.
+            let units = std::slice::from_raw_parts_mut(text.pszText.0, len);
+            DrawTextW(
+                hdc,
+                units,
+                &mut cell,
+                align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
+        let _ = RestoreDC(hdc, saved);
+    }
+}
+
+/// The lines between the columns of a list: one pixel wide at the right end of every
+/// header item that has a width, where a header has its divider, from `top` to `bottom`.
+/// `items`: the header items, in the coordinates the lines are wanted in.
+fn column_lines(items: &[RECT], top: i32, bottom: i32) -> Vec<RECT> {
+    let wide = items.iter().filter(|rc| rc.right > rc.left);
+    wide.map(|rc| RECT {
+        left: rc.right - 1,
+        top,
+        right: rc.right,
+        bottom,
+    })
+    .collect()
+}
+
+/// Draws the lines between the columns of a list, from its header down to its bottom,
+/// leaving out its selected row. For CDDS_POSTPAINT of a dark list whose Windows draws no
+/// such lines (`DarkMode::dark_list_rows`); the dark list of Windows 11 has its own.
+pub fn draw_column_lines(list: HWND, hdc: HDC, brush: HBRUSH) {
+    let hdr = header(list);
+    let count = send(hdr, HDM_GETITEMCOUNT, 0, 0).max(0) as usize;
+    let mut client = RECT::default();
+    let mut place = RECT::default();
+    // SAFETY: valid HWNDs and out RECTs; a RECT is two POINTs. `hdc` is the list's paint
+    // DC, given to its custom draw; its state is saved and restored around the drawing.
+    // The caller's brush outlives this call.
+    unsafe {
+        if GetClientRect(list, &mut client).is_err() || GetWindowRect(hdr, &mut place).is_err() {
+            return;
+        }
+        // The header in the list's coordinates: it moves with the horizontal scrolling.
+        let corners = std::slice::from_raw_parts_mut(&mut place as *mut RECT as *mut POINT, 2);
+        MapWindowPoints(None, Some(list), corners);
+        let items: Vec<RECT> = (0..count)
+            .filter_map(|i| {
+                let mut rc = RECT::default();
+                (send(hdr, HDM_GETITEMRECT, i, &mut rc as *mut _ as isize) != 0).then_some(rc)
+            })
+            .map(|rc| RECT {
+                left: rc.left + place.left,
+                right: rc.right + place.left,
+                ..rc
+            })
+            .collect();
+        let saved = SaveDC(hdc);
+        let mut row = -1;
+        loop {
+            row = send(list, LVM_GETNEXTITEM, row as usize, LVNI_SELECTED as isize);
+            if row < 0 {
+                break;
+            }
+            let mut rc = RECT {
+                left: LVIR_BOUNDS as i32,
+                ..Default::default()
+            };
+            if send(
+                list,
+                LVM_GETITEMRECT,
+                row as usize,
+                &mut rc as *mut _ as isize,
+            ) != 0
+            {
+                ExcludeClipRect(hdc, client.left, rc.top, client.right, rc.bottom);
+            }
+        }
+        for line in column_lines(&items, place.bottom.max(client.top), client.bottom) {
+            FillRect(hdc, &line, brush);
+        }
+        let _ = RestoreDC(hdc, saved);
+    }
+}
+
+/// Moves the divider at the right end of a header item Windows has painted one pixel to
+/// the left, for CDDS_ITEMPOSTPAINT of that item. The dark list of Windows 11 draws the
+/// lines between its columns one pixel left of where its header has its dividers
+/// (`DarkMode::dark_list_rows`); this puts the two in one line.
+pub fn align_header_divider(cd: &NMCUSTOMDRAW) {
+    let rc = cd.rc;
+    if rc.right - rc.left < 4 {
+        return; // no room for a divider, its new place and background to take from
+    }
+    let height = rc.bottom - rc.top;
+    // SAFETY: `cd.hdc` is the header's paint DC for this item, given to its custom draw;
+    // source and destination are inside the item just painted.
+    unsafe {
+        let hdc = cd.hdc;
+        let _ = BitBlt(
+            hdc,
+            rc.right - 2,
+            rc.top,
+            1,
+            height,
+            Some(hdc),
+            rc.right - 1,
+            rc.top,
+            SRCCOPY,
+        );
+        let _ = BitBlt(
+            hdc,
+            rc.right - 1,
+            rc.top,
+            1,
+            height,
+            Some(hdc),
+            rc.right - 3,
+            rc.top,
+            SRCCOPY,
+        );
+    }
+}
+
 fn set_colors(hwnd: HWND, theme: &Theme) {
     let p = &theme.palette;
     send(hwnd, LVM_SETBKCOLOR, 0, p.list_bg.0 as isize);
@@ -389,6 +819,11 @@ pub fn apply_theme(hwnd: HWND, theme: &Theme, dark: &DarkMode) {
         if use_dark {
             let _ = SetWindowTheme(hwnd, w!("DarkMode_Explorer"), PCWSTR::null());
             let _ = SetWindowTheme(hdr, w!("DarkMode_ItemsView"), PCWSTR::null());
+        } else if theme.is_dark {
+            // No dark style to ask for, and the light highlight the "Explorer" style
+            // puts under the mouse has no place on a dark list.
+            let _ = SetWindowTheme(hwnd, PCWSTR::null(), PCWSTR::null());
+            let _ = SetWindowTheme(hdr, PCWSTR::null(), PCWSTR::null());
         } else {
             let _ = SetWindowTheme(hwnd, w!("Explorer"), PCWSTR::null());
             let _ = SetWindowTheme(hdr, PCWSTR::null(), PCWSTR::null());
@@ -630,6 +1065,245 @@ mod tests {
         }
     }
 
+    // ----- the selected row, as a real list paints it ---------------------------------
+
+    use std::cell::Cell;
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetDC, GetPixel, ReleaseDC,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+
+    const LIST_BG: u32 = 0x0019_1919;
+    const ROW_BG: u32 = 0x0040_3020;
+    const TEXT: u32 = 0x00E0_E0E0;
+    /// PRF_CLIENT | PRF_ERASEBKGND.
+    const PRINT_CLIENT: isize = 0x4 | 0x8;
+
+    thread_local! {
+        /// The color the test's window has `draw_selected_row` paint the selected row
+        /// on. None: the row is left to the list.
+        static OWN: Cell<Option<u32>> = const { Cell::new(None) };
+        /// The color the test's window has `draw_column_lines` draw the lines between
+        /// the columns in. None: no lines.
+        static LINES: Cell<Option<u32>> = const { Cell::new(None) };
+    }
+
+    fn cell_text(column: i32) -> &'static str {
+        ["A name", "ext", "1,234,567", "2026-12-21 10:00", "-a--"][column as usize]
+    }
+
+    /// Stands in for the main window: texts and an icon for every row, the colors of a
+    /// dark theme, and `draw_selected_row` for the selected row where the test asks.
+    unsafe extern "system" fn parent_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        // SAFETY: WM_NOTIFY carries an NMHDR; LVN_GETDISPINFOW an NMLVDISPINFOW, whose
+        // text buffer holds cchTextMax units; NM_CUSTOMDRAW of a list an NMLVCUSTOMDRAW.
+        unsafe {
+            if msg != WM_NOTIFY {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            let code = (*(lparam.0 as *const NMHDR)).code;
+            if code == LVN_GETDISPINFOW {
+                let item = &mut (*(lparam.0 as *mut NMLVDISPINFOW)).item;
+                if item.mask.contains(LVIF_TEXT) && item.cchTextMax > 0 {
+                    let text: Vec<u16> = cell_text(item.iSubItem).encode_utf16().collect();
+                    let len = text.len().min(item.cchTextMax as usize - 1);
+                    let out = std::slice::from_raw_parts_mut(item.pszText.0, len + 1);
+                    out[..len].copy_from_slice(&text[..len]);
+                    out[len] = 0;
+                }
+                if item.mask.contains(LVIF_IMAGE) {
+                    item.iImage = 0;
+                }
+            } else if code == NM_CUSTOMDRAW {
+                let cd = &mut *(lparam.0 as *mut NMLVCUSTOMDRAW);
+                if cd.nmcd.dwDrawStage == CDDS_PREPAINT {
+                    let after = LINES.get().map_or(0, |_| CDRF_NOTIFYPOSTPAINT);
+                    return LRESULT((CDRF_NOTIFYITEMDRAW | after) as isize);
+                }
+                if cd.nmcd.dwDrawStage == CDDS_POSTPAINT
+                    && let Some(color) = LINES.get()
+                {
+                    let brush = CreateSolidBrush(COLORREF(color));
+                    draw_column_lines(cd.nmcd.hdr.hwndFrom, cd.nmcd.hdc, brush);
+                    let _ = DeleteObject(HGDIOBJ(brush.0));
+                }
+                if cd.nmcd.dwDrawStage == CDDS_ITEMPREPAINT {
+                    cd.clrText = COLORREF(TEXT);
+                    cd.clrTextBk = COLORREF(LIST_BG);
+                    if let Some(color) = OWN.get()
+                        && is_selected(cd.nmcd.hdr.hwndFrom, cd.nmcd.dwItemSpec)
+                    {
+                        let brush = CreateSolidBrush(COLORREF(color));
+                        draw_selected_row(cd, brush, COLORREF(color));
+                        let _ = DeleteObject(HGDIOBJ(brush.0));
+                        return LRESULT(CDRF_SKIPDEFAULT as isize);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+    }
+
+    /// Every pixel of the third row of a list of six rows, as the list paints it, row
+    /// by row of pixels. The list is set up as the panels' lists are for the dark theme
+    /// where Windows has no dark list. `selected`: the third row is the selected one
+    /// (otherwise the last row is); `own`: see `OWN`.
+    fn painted_row(selected: bool, own: Option<u32>) -> (Vec<u32>, usize) {
+        static CLASS: std::sync::Once = std::sync::Once::new();
+        let class = w!("RustCommander.TestListParent");
+        let (width, height) = (500, 200);
+        OWN.set(own);
+        // SAFETY: plain window and GDI calls on the test's own thread; everything made
+        // here is destroyed or deleted before returning.
+        unsafe {
+            let hinstance: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            CLASS.call_once(|| {
+                let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+                    dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+                    dwICC: ICC_LISTVIEW_CLASSES,
+                });
+                RegisterClassExW(&WNDCLASSEXW {
+                    cbSize: size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(parent_proc),
+                    hInstance: hinstance,
+                    lpszClassName: class,
+                    ..Default::default()
+                });
+            });
+            let parent = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                class,
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                600,
+                300,
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )
+            .unwrap();
+            let theme = Theme::new(true, 96);
+            let list = create(parent, 1, hinstance, &theme).unwrap();
+            // The undocumented dark mode turned off: as on a Windows without it.
+            apply_theme(list, &theme, &DarkMode::new(false));
+            let images = ImageList_Create(16, 16, ILC_COLOR32 | ILC_MASK, 1, 0);
+            assert!(!images.is_invalid());
+            ImageList_ReplaceIcon(images, -1, LoadIconW(None, IDI_APPLICATION).unwrap());
+            set_image_list(list, images);
+            let _ = MoveWindow(list, 0, 0, width, height, false);
+            fit_columns(list, 96, false);
+            set_count(list, 6, false);
+            set_cursor(list, if selected { 2 } else { 5 });
+
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(Some(screen));
+            let bitmap = CreateCompatibleBitmap(screen, width, height);
+            ReleaseDC(None, screen);
+            let old = SelectObject(dc, HGDIOBJ(bitmap.0));
+            send(list, WM_PRINTCLIENT, dc.0 as usize, PRINT_CLIENT);
+            let mut rc = RECT {
+                left: LVIR_BOUNDS as i32,
+                ..Default::default()
+            };
+            assert_ne!(
+                send(list, LVM_GETITEMRECT, 2, &mut rc as *mut _ as isize),
+                0
+            );
+            let columns = rc.left.max(0)..rc.right.min(width);
+            let pixels = (rc.top..rc.bottom)
+                .flat_map(|y| columns.clone().map(move |x| (x, y)))
+                .map(|(x, y)| GetPixel(dc, x, y).0)
+                .collect();
+            SelectObject(dc, old);
+            let _ = DeleteObject(HGDIOBJ(bitmap.0));
+            let _ = DeleteDC(dc);
+            let _ = DestroyWindow(parent);
+            let _ = ImageList_Destroy(Some(images));
+            (pixels, columns.len())
+        }
+    }
+
+    /// Where two paintings of a row differ: (x, y, one, other) of the first few pixels.
+    fn differences(a: &[u32], b: &[u32], width: usize) -> Vec<(usize, usize, u32, u32)> {
+        let all = a.iter().zip(b).enumerate();
+        let differing = all.filter(|(_, (a, b))| a != b);
+        differing
+            .map(|(i, (a, b))| (i % width, i / width, *a, *b))
+            .take(12)
+            .collect()
+    }
+
+    #[test]
+    fn by_itself_a_list_paints_its_selected_row_in_light_system_colors() {
+        // What made the cursor row of a dark panel nearly white before Windows 10 1903.
+        let (system, _) = painted_row(true, None);
+        let dark = system.iter().filter(|c| **c == LIST_BG).count();
+        assert!(dark < system.len() / 4, "{dark} of {}", system.len());
+    }
+
+    #[test]
+    fn the_row_painted_here_is_the_row_the_list_paints() {
+        // On the list's own background `draw_selected_row` gives, to the pixel, the row
+        // the list paints while it is not selected: icon, texts, margins, alignment.
+        let (native, width) = painted_row(false, None);
+        let (own, _) = painted_row(true, Some(LIST_BG));
+        assert!(native.contains(&TEXT), "there is text to compare");
+        assert_eq!(
+            differences(&native, &own, width),
+            [],
+            "(x, y, the list's, ours)"
+        );
+    }
+
+    #[test]
+    fn a_selected_row_is_painted_on_the_color_asked_for() {
+        let (own, _) = painted_row(true, Some(ROW_BG));
+        // No pixel of the list's background or of a system selection color is left:
+        // what is not the row's color is text or icon, on it.
+        let on_color = own.iter().filter(|c| **c == ROW_BG).count();
+        assert!(on_color > own.len() / 2, "{on_color} of {}", own.len());
+        assert!(own.iter().all(|c| *c != LIST_BG && *c != 0x00F0_F0F0));
+        assert!(own.contains(&TEXT));
+    }
+
+    #[test]
+    fn a_line_stands_at_the_right_end_of_every_column_that_has_a_width() {
+        let item = |left, right| RECT {
+            left,
+            top: 0,
+            right,
+            bottom: 22,
+        };
+        // The second column has no width (Ext while extensions follow the name).
+        let items = [item(-30, 120), item(120, 120), item(120, 200)];
+        let lines = column_lines(&items, 22, 300);
+        let at: Vec<_> = lines.iter().map(|l| (l.left, l.right)).collect();
+        assert_eq!(at, [(119, 120), (199, 200)]);
+        assert!(lines.iter().all(|l| l.top == 22 && l.bottom == 300));
+    }
+
+    #[test]
+    fn the_lines_between_the_columns_cross_every_row_but_the_selected_one() {
+        const LINE: u32 = 0x0030_5070;
+        LINES.set(Some(LINE));
+        let (plain, width) = painted_row(false, None);
+        let (cursor, _) = painted_row(true, Some(ROW_BG));
+        LINES.set(None);
+        let height = plain.len() / width;
+        let lines = |row: &[u32]| row.iter().filter(|c| **c == LINE).count();
+        // One pixel wide, the whole height of the row, one for each of the columns.
+        assert_eq!(lines(&plain), COLUMNS.len() * height);
+        assert_eq!(lines(&cursor), 0);
+    }
+
     #[test]
     fn the_hidden_mark_is_in_the_middle_of_the_icon_and_follows_its_size() {
         for size in [16, 20, 24, 32, 48] {
@@ -649,6 +1323,37 @@ mod tests {
             assert_eq!((dot.right - dot.left, dot.bottom - dot.top), (2 * u, 2 * u));
             assert_eq!(bar.bottom - bar.top, 6 * u);
             assert_eq!(dot.top - bar.bottom, u);
+        }
+    }
+
+    #[test]
+    fn a_sort_arrow_is_a_triangle_in_the_middle_of_its_item() {
+        let item = RECT {
+            left: 100,
+            top: 0,
+            right: 201,
+            bottom: 22,
+        };
+        for dpi in [96, 120, 144, 192] {
+            let up = sort_arrow_rows(item, true, dpi);
+            let down = sort_arrow_rows(item, false, dpi);
+            assert_eq!(up.len(), down.len());
+            let width = |r: &RECT| r.right - r.left;
+            // Ascending: a point on top that widens by a pixel each side per row.
+            assert_eq!(width(&up[0]), 1, "dpi {dpi}");
+            for pair in up.windows(2) {
+                assert_eq!(width(&pair[1]), width(&pair[0]) + 2);
+                assert_eq!(pair[1].top, pair[0].bottom);
+            }
+            // Descending: the same rows, the other way up.
+            let widths = |rows: &[RECT]| rows.iter().map(width).collect::<Vec<_>>();
+            let mut flipped = widths(&down);
+            flipped.reverse();
+            assert_eq!(widths(&up), flipped);
+            for r in up.iter().chain(&down) {
+                assert_eq!(r.left + r.right, item.left + item.right, "centred");
+                assert!(r.top >= item.top && r.bottom <= item.bottom);
+            }
         }
     }
 }

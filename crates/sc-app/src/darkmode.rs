@@ -24,6 +24,8 @@ const BUILD_1809: u32 = 17763;
 const BUILD_1903: u32 = 18362;
 /// Insider build where DWMWA_USE_IMMERSIVE_DARK_MODE moved to 20 (shipped in 20H1).
 const BUILD_ATTR20: u32 = 18985;
+/// Windows 11: the "DarkMode_Explorer" style has a list of its own (`dark_list_rows`).
+const BUILD_WIN11: u32 = 22000;
 /// First build on which the undocumented uxtheme ordinals have not been checked. They are
 /// known to have the signatures declared below from 1903 up to Windows 11 25H2 (26200);
 /// 24H2 and 25H2 and their Insider flights share one code base, numbered 26xxx. Ordinals
@@ -36,6 +38,26 @@ const BUILD_UNVERIFIED: u32 = 27000;
 /// checked. Elsewhere the app stays light where uxtheme draws (menus, scrollbars).
 fn undoc_supported(build: u32) -> bool {
     (BUILD_1903..BUILD_UNVERIFIED).contains(&build)
+}
+
+/// True if the "DarkMode_Explorer" style of Windows build `build` paints the rows of a
+/// list dark (`DarkMode::dark_list_rows`).
+fn list_rows_dark(build: u32) -> bool {
+    build >= BUILD_WIN11
+}
+
+/// Environment variable with a Windows build to act as, for example `14393` (Windows
+/// Server 2016): what an older Windows gets of the dark theme can then be seen on a
+/// newer one. Only a lower build than the real one is taken, so that nothing is called
+/// that this Windows may not have.
+const ENV_AS_BUILD: &str = "RUSTCOMMANDER_AS_BUILD";
+
+/// The build to go by on Windows build `real`, given what `ENV_AS_BUILD` holds.
+fn acted_build(real: u32, wanted: Option<&str>) -> u32 {
+    match wanted.and_then(|w| w.trim().parse::<u32>().ok()) {
+        Some(b) if b < real => b,
+        _ => real,
+    }
 }
 
 const DWMWA_USE_IMMERSIVE_DARK_MODE: i32 = 20;
@@ -74,7 +96,10 @@ pub enum TitleBarStatus {
 }
 
 pub struct DarkMode {
+    /// The build the app goes by: the real one, or a lower one it was told to act as
+    /// (`ENV_AS_BUILD`).
     build: u32,
+    real_build: u32,
     uxtheme: Option<UxThemeApi>,
     undoc_status: UndocStatus,
     /// Cell: updated from apply_to_window, which must work through a shared reference
@@ -84,7 +109,9 @@ pub struct DarkMode {
 
 impl DarkMode {
     pub fn new(allow_undocumented: bool) -> Self {
-        let build = os_build().unwrap_or(0);
+        let real_build = os_build().unwrap_or(0);
+        let wanted = std::env::var(ENV_AS_BUILD).ok();
+        let build = acted_build(real_build, wanted.as_deref());
         let (uxtheme, undoc_status) = if !allow_undocumented {
             (None, UndocStatus::DisabledInSettings)
         } else if !undoc_supported(build) {
@@ -97,6 +124,7 @@ impl DarkMode {
         };
         Self {
             build,
+            real_build,
             uxtheme,
             undoc_status,
             title_bar: Cell::new(TitleBarStatus::NotTried),
@@ -107,6 +135,17 @@ impl DarkMode {
         self.build
     }
 
+    /// The build of this Windows, whatever the app was told to act as.
+    pub fn real_build(&self) -> u32 {
+        self.real_build
+    }
+
+    /// Whether Windows can make the title bar of a window dark (`apply_to_window`). Where
+    /// it cannot, the main window paints its own for the dark theme (`caption`).
+    pub fn dark_title_bar(&self) -> bool {
+        self.build >= BUILD_1809
+    }
+
     pub fn undoc_status(&self) -> UndocStatus {
         self.undoc_status
     }
@@ -114,6 +153,16 @@ impl DarkMode {
     /// True when the undocumented uxtheme exports are loaded and allowed.
     pub fn undoc_active(&self) -> bool {
         self.uxtheme.is_some()
+    }
+
+    /// Whether Windows paints the rows of a dark list in dark colors itself: its selected
+    /// row, and lines between its columns. The "DarkMode_Explorer" style does on Windows
+    /// 11 (seen on 25H2). On Windows 10 (seen on a build with the undocumented dark mode)
+    /// that style only makes the scroll bars dark: the selected row stays in the light
+    /// system colors, and there are no lines. Where this is false, the owner of a dark
+    /// list paints both (`listview::draw_selected_row`, `listview::draw_column_lines`).
+    pub fn dark_list_rows(&self) -> bool {
+        self.undoc_active() && list_rows_dark(self.build)
     }
 
     /// Per-window dark flag for child controls (scrollbars, header). No-op without uxtheme.
@@ -277,6 +326,25 @@ fn load_uxtheme() -> Option<UxThemeApi> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_app_acts_as_an_older_windows_only() {
+        assert_eq!(acted_build(26200, None), 26200);
+        assert_eq!(acted_build(26200, Some("14393")), 14393);
+        assert_eq!(acted_build(26200, Some(" 17763 ")), 17763);
+        // Never as a newer one: its functions may not be there.
+        assert_eq!(acted_build(14393, Some("26200")), 14393);
+        assert_eq!(acted_build(26200, Some("")), 26200);
+        assert_eq!(acted_build(26200, Some("old")), 26200);
+    }
+
+    #[test]
+    fn only_windows_11_paints_the_rows_of_a_dark_list_itself() {
+        assert!(!list_rows_dark(BUILD_1903));
+        assert!(!list_rows_dark(19045), "Windows 10 22H2");
+        assert!(list_rows_dark(22000), "Windows 11 21H2");
+        assert!(list_rows_dark(26200), "Windows 11 25H2");
+    }
 
     #[test]
     fn undocumented_exports_are_used_only_on_verified_builds() {

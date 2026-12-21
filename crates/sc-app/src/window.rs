@@ -21,6 +21,7 @@ mod updates;
 
 use crate::archive_temp;
 use crate::bar_dialog;
+use crate::caption;
 use crate::cmdbar::{self, BUTTONS, BarAction};
 use crate::copy_dialog::{self, folder_text};
 use crate::copy_window;
@@ -32,6 +33,7 @@ use crate::edit_session::{self, Exit, Session, State as EditState};
 use crate::filecompare;
 use crate::icons::Icons;
 use crate::inline_edit;
+use crate::listscroll;
 use crate::listview::{self, COL_ATTR, COL_DATE, COL_EXT, COL_NAME, COL_SIZE};
 use crate::menu::{self, Cmd};
 use crate::programs;
@@ -85,8 +87,8 @@ use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::UI::Controls::{
-    CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_NOTIFYITEMDRAW,
-    CDRF_NOTIFYPOSTPAINT, HDN_BEGINTRACKA, HDN_BEGINTRACKW, HDN_DIVIDERDBLCLICKA,
+    CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_POSTPAINT, CDDS_PREPAINT, CDRF_NOTIFYITEMDRAW,
+    CDRF_NOTIFYPOSTPAINT, CDRF_SKIPDEFAULT, HDN_BEGINTRACKA, HDN_BEGINTRACKW, HDN_DIVIDERDBLCLICKA,
     HDN_DIVIDERDBLCLICKW, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS,
     ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVIF_IMAGE,
     LVIF_STATE, LVIF_TEXT, LVIS_CUT, LVITEMW, LVN_BEGINDRAG, LVN_COLUMNCLICK, LVN_GETDISPINFOW,
@@ -570,6 +572,8 @@ struct Panel {
     last_dir: RefCell<HashMap<char, WPath>>,
     /// The list as a drop target, revoked when the list is destroyed.
     drop_reg: RefCell<Option<sc_shell::dnd::DropRegistration>>,
+    /// The list's own scroll bars, vertical and horizontal (`MainWindow::own_dark`).
+    bars: [Cell<HWND>; 2],
 }
 
 impl Panel {
@@ -587,6 +591,7 @@ impl Panel {
             info_again: Cell::new(false),
             last_dir: RefCell::new(HashMap::new()),
             drop_reg: RefCell::new(None),
+            bars: [Cell::new(HWND::default()), Cell::new(HWND::default())],
         }
     }
 
@@ -677,6 +682,9 @@ struct MainWindow {
     next_gen: Cell<u64>,
     /// IContextMenu2/3 of the open context menu, for menu message forwarding.
     menu_handler: RefCell<Option<MenuHandler>>,
+    /// The title bar the app paints itself, where Windows has no dark one
+    /// (`apply_caption`).
+    caption: caption::State,
     /// Left panel share of the width available to both panels.
     split_ratio: Cell<f64>,
     splitter: Cell<RECT>,
@@ -993,6 +1001,7 @@ pub fn run() -> Result<()> {
         next_watch_id: Cell::new(0),
         next_gen: Cell::new(0),
         menu_handler: RefCell::new(None),
+        caption: caption::State::default(),
         split_ratio: Cell::new(0.5),
         splitter: Cell::new(RECT::default()),
         dragging: Cell::new(false),
@@ -1120,6 +1129,7 @@ pub fn run() -> Result<()> {
         }
         // Theme the frame while still hidden: no light flash on first show.
         app.dark.apply_to_window(hwnd, is_dark);
+        app.apply_caption(is_dark);
         let first = app.panels[0].list();
         // SAFETY: valid HWNDs.
         unsafe {
@@ -1394,6 +1404,16 @@ unsafe fn list_subclass_unguarded(
                 return r;
             }
             WM_LBUTTONDBLCLK => app.forget_click(id),
+            // Own scroll bars (`listscroll`). The native ones are not painted: a list
+            // without a border has nothing else outside its client area.
+            WM_NCPAINT if app.own_dark() => return LRESULT(0),
+            // The own ones follow the native ones, which come, go and move with the
+            // list's size and rows, and show where the list stands once it has painted.
+            WM_WINDOWPOSCHANGED | WM_PAINT if app.own_dark() => {
+                let r = DefSubclassProc(hwnd, msg, wparam, lparam);
+                app.sync_list_bars(id);
+                return r;
+            }
             // Another control, window or program: a click that comes back selects first.
             WM_KILLFOCUS => app.forget_click(id),
             // The box does not follow the rows: finish the rename before they move.
@@ -1576,6 +1596,17 @@ unsafe fn tab_subclass_unguarded(
     }
 }
 
+/// The colors of the lists' own scroll bars in `theme`.
+fn scroll_colors(theme: &Theme) -> listscroll::Colors {
+    let p = &theme.palette;
+    listscroll::Colors {
+        track: p.scroll_track,
+        thumb: p.scroll_thumb,
+        thumb_hot: p.scroll_thumb_hot,
+        thumb_pressed: p.scroll_thumb_pressed,
+    }
+}
+
 fn send_font(hwnd: HWND, font: windows::Win32::Graphics::Gdi::HFONT) {
     // SAFETY: valid HWND; the font outlives the control's use of it (the theme keeps it
     // until the next theme is applied to every control).
@@ -1637,6 +1668,13 @@ impl MainWindow {
 
     fn handle(&self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         let hwnd = self.hwnd();
+        // The own title bar first: painting the frame, and the mouse on its buttons.
+        if self.caption.is_on()
+            && let Ok(theme) = self.theme.try_borrow()
+            && let Some(r) = caption::handle(&self.caption, hwnd, msg, wparam, lparam, &theme)
+        {
+            return r;
+        }
         if matches!(
             msg,
             WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR
@@ -1765,6 +1803,7 @@ impl MainWindow {
                 self.dark.set_app_dark(is_dark);
                 self.set_theme(Theme::new(is_dark, dpi));
                 self.dark.apply_to_window(hwnd, is_dark);
+                self.apply_caption(is_dark);
                 // SAFETY: valid HWND.
                 unsafe {
                     let _ = SendMessageW(hwnd, WM_APP_THEMECHANGED, None, None);
@@ -2105,6 +2144,13 @@ impl MainWindow {
             }
             panel.list.set(list);
             self.register_drop_target(i);
+            // Without them the list keeps the bars of Windows.
+            for (bar, vertical) in panel.bars.iter().zip([true, false]) {
+                if let Ok(h) = listscroll::create(self.hwnd(), hinstance, list, vertical) {
+                    listscroll::set_colors(h, scroll_colors(&self.theme.borrow()));
+                    bar.set(h);
+                }
+            }
 
             let strip = tabs::create(self.hwnd(), TAB_ID_BASE + i, hinstance)?;
             send_font(strip, self.theme.borrow().font);
@@ -2167,6 +2213,9 @@ impl MainWindow {
                 if !list.is_invalid() {
                     listview::apply_theme(list, &theme, &self.dark);
                 }
+                for bar in &p.bars {
+                    listscroll::set_colors(bar.get(), scroll_colors(&theme));
+                }
             }
             search::apply_theme(&theme, &self.dark);
             copy_window::apply_theme(&theme, &self.dark);
@@ -2196,6 +2245,7 @@ impl MainWindow {
         self.dark.set_app_dark(is_dark);
         self.set_theme(Theme::new(is_dark, dpi));
         self.dark.apply_to_window(hwnd, is_dark);
+        self.apply_caption(is_dark);
         // SAFETY: valid HWND.
         unsafe {
             let _ = SendMessageW(hwnd, WM_APP_THEMECHANGED, None, None);
@@ -2212,7 +2262,6 @@ impl MainWindow {
         self.layout_bar(width);
         let top = self.bar_height();
         let dpi = self.dpi();
-        let ext_after_name = self.ext_after_name();
         let split_w = scale(SPLITTER_WIDTH, dpi);
         let avail = (width - split_w).max(0);
         let min_w = scale(MIN_PANEL_WIDTH, dpi).min(avail / 2);
@@ -2316,23 +2365,9 @@ impl MainWindow {
                     );
                 }
             }
-            let list = p.list();
-            if list.is_invalid() {
-                continue;
-            }
-            let r = rects.list;
-            // SAFETY: valid child HWND. May re-enter (WM_NOTIFY); nothing is borrowed.
-            unsafe {
-                let _ = MoveWindow(
-                    list,
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
-                    true,
-                );
-            }
-            listview::fit_columns(list, dpi, ext_after_name);
+        }
+        for idx in 0..PANELS {
+            self.place_list(idx);
         }
         for idx in 0..PANELS {
             self.show_tab_window(idx);
@@ -2342,6 +2377,59 @@ impl MainWindow {
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd()), None, false);
         }
+    }
+
+    /// The main window gets a title bar painted by the app for the dark theme where
+    /// Windows cannot make its own dark (before Windows 10 1809), and its usual one
+    /// otherwise. To call once the theme is in place: the frame is painted in its colors.
+    fn apply_caption(&self, is_dark: bool) {
+        let own = is_dark && !self.dark.dark_title_bar();
+        caption::apply(&self.caption, self.hwnd(), own);
+    }
+
+    /// Whether the app paints the lists' column headers and scroll bars itself: with the
+    /// dark theme where Windows has no dark ones (before Windows 10 1903, or with the
+    /// undocumented dark mode turned off).
+    fn own_dark(&self) -> bool {
+        !self.dark.undoc_active() && self.theme.try_borrow().is_ok_and(|t| t.is_dark)
+    }
+
+    /// Whether the app paints the cursor row of the lists and the lines between their
+    /// columns itself: with the dark theme wherever Windows does not paint them dark
+    /// (before Windows 11, or with the undocumented dark mode turned off).
+    fn own_rows(&self) -> bool {
+        !self.dark.dark_list_rows() && self.theme.try_borrow().is_ok_and(|t| t.is_dark)
+    }
+
+    /// Places the list of panel `idx` in the panel's list area.
+    fn place_list(&self, idx: usize) {
+        let p = &self.panels[idx];
+        let list = p.list();
+        if list.is_invalid() {
+            return;
+        }
+        let r = p.rects.get().list;
+        // SAFETY: valid child HWND. May re-enter (WM_NOTIFY); nothing is borrowed.
+        unsafe {
+            let _ = MoveWindow(
+                list,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                true,
+            );
+        }
+        listview::fit_columns(list, self.dpi(), self.ext_after_name());
+        self.sync_list_bars(idx);
+    }
+
+    /// The own scroll bars of panel `idx` go over the native ones of its list, wherever
+    /// those show now, or away: with the list (a console tab has its own bar) and where
+    /// own bars are not in use (`own_dark`).
+    fn sync_list_bars(&self, idx: usize) {
+        let p = &self.panels[idx];
+        listscroll::cover(p.bars[0].get(), p.bars[1].get(), self.own_dark());
     }
 
     /// Text in front of the command line: the active panel's folder and ">".
@@ -7421,9 +7509,13 @@ impl MainWindow {
 
     // ----- menu ----------------------------------------------------------------------
 
-    /// The menu bar is painted dark only where the dark popups work too.
+    /// The menu bar is painted dark with the dark theme, also where Windows has no dark
+    /// popups to go with it (before Windows 10 1903): a white bar across a dark window
+    /// is the worse of the two. It is painted through undocumented messages, so not with
+    /// the undocumented dark mode turned off in the settings.
     fn dark_menu_bar(&self) -> bool {
-        self.dark.undoc_active() && self.theme.try_borrow().is_ok_and(|t| t.is_dark)
+        self.dark.undoc_status() != UndocStatus::DisabledInSettings
+            && self.theme.try_borrow().is_ok_and(|t| t.is_dark)
     }
 
     fn update_menu_checks(&self) {
@@ -7962,7 +8054,22 @@ impl MainWindow {
         let cd = unsafe { &mut *(lparam.0 as *mut NMLVCUSTOMDRAW) };
         let stage = cd.nmcd.dwDrawStage;
         if stage == CDDS_PREPAINT {
-            return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
+            let after = if self.own_rows() {
+                CDRF_NOTIFYPOSTPAINT
+            } else {
+                0
+            };
+            return LRESULT((CDRF_NOTIFYITEMDRAW | after) as isize);
+        }
+        // The lines between the columns, where Windows draws none on a dark list.
+        if stage == CDDS_POSTPAINT {
+            if self.own_rows()
+                && let Ok(theme) = self.theme.try_borrow()
+            {
+                let list = cd.nmcd.hdr.hwndFrom;
+                listview::draw_column_lines(list, cd.nmcd.hdc, theme.brushes.splitter);
+            }
+            return LRESULT(CDRF_DEFAULT);
         }
         // The "!" of a hidden or system entry, over its icon once the row is painted.
         if stage == CDDS_ITEMPOSTPAINT {
@@ -7974,27 +8081,61 @@ impl MainWindow {
             }
             return LRESULT(CDRF_DEFAULT);
         }
-        if stage == CDDS_ITEMPREPAINT
-            && let (Some(st), Ok(theme)) = (self.panels[idx].try_st(), self.theme.try_borrow())
-        {
+        if stage == CDDS_ITEMPREPAINT {
             let row = cd.nmcd.dwItemSpec;
-            let pal = &theme.palette;
-            let cmp = match (&st.cmp, st.model.row(row)) {
-                (Some(map), Some(Row::Entry(_, e))) => cmp_color(map.get(&e.name).copied(), pal),
-                _ => None,
-            };
-            cd.clrText = match st.model.row(row) {
-                _ if st.model.is_marked(row) => pal.marked,
-                _ if cmp.is_some() => cmp.unwrap_or(pal.list_text),
-                Some(Row::Entry(_, e)) if e.is_hidden() => pal.text_dim,
-                _ => pal.list_text,
-            };
-            cd.clrTextBk = if self.drop_hover.get() == Some((idx, row)) {
-                pal.active_bg
-            } else {
-                pal.list_bg
-            };
-            if matches!(st.model.row(row), Some(Row::Entry(_, e)) if e.is_hidden()) {
+            let list = cd.nmcd.hdr.hwndFrom;
+            // The cursor row the app paints itself: its brush and color, and the colors
+            // of the "!" if the entry is hidden.
+            let mut own_row = None;
+            let mut hidden = false;
+            if let (Some(st), Ok(theme)) = (self.panels[idx].try_st(), self.theme.try_borrow()) {
+                let pal = &theme.palette;
+                let cmp = match (&st.cmp, st.model.row(row)) {
+                    (Some(map), Some(Row::Entry(_, e))) => {
+                        cmp_color(map.get(&e.name).copied(), pal)
+                    }
+                    _ => None,
+                };
+                cd.clrText = match st.model.row(row) {
+                    _ if st.model.is_marked(row) => pal.marked,
+                    _ if cmp.is_some() => cmp.unwrap_or(pal.list_text),
+                    Some(Row::Entry(_, e)) if e.is_hidden() => pal.text_dim,
+                    _ => pal.list_text,
+                };
+                cd.clrTextBk = if self.drop_hover.get() == Some((idx, row)) {
+                    pal.active_bg
+                } else {
+                    pal.list_bg
+                };
+                hidden = matches!(st.model.row(row), Some(Row::Entry(_, e)) if e.is_hidden());
+                // Where Windows has no dark list (and the dark mode of Windows 10 has
+                // none), its cursor row would be bright blue, or nearly white in the
+                // panel without the keyboard: the row is painted here instead, in the
+                // colors of the theme.
+                if self.own_rows() && listview::is_selected(list, row) {
+                    // SAFETY: no preconditions.
+                    let focused = unsafe { GetFocus() } == list;
+                    let (brush, color) = if focused {
+                        (theme.brushes.active_bg, pal.active_bg)
+                    } else {
+                        (theme.brushes.splitter, pal.splitter)
+                    };
+                    if focused && cd.clrText == pal.list_text {
+                        cd.clrText = pal.active_text;
+                    }
+                    own_row = Some((brush, color, pal.hidden_mark));
+                }
+            }
+            // Nothing is borrowed any more: painting the row asks this window for the
+            // row's texts and icon.
+            if let Some((brush, color, mark)) = own_row {
+                listview::draw_selected_row(cd, brush, color);
+                if hidden && let Some(icon) = listview::icon_rect(list, row) {
+                    listview::draw_hidden_mark(cd.nmcd.hdc, icon, mark, color);
+                }
+                return LRESULT(CDRF_SKIPDEFAULT as isize);
+            }
+            if hidden {
                 return LRESULT(CDRF_NOTIFYPOSTPAINT as isize);
             }
         }
@@ -8010,12 +8151,18 @@ impl MainWindow {
         let theme = self.theme.try_borrow().ok()?;
         let dark = theme.is_dark && self.dark.undoc_active();
         let ext_zone = self.ext_after_name();
+        // SAFETY: NM_CUSTOMDRAW from a header carries an NMCUSTOMDRAW.
+        let cd = unsafe { &*(lparam.0 as *const NMCUSTOMDRAW) };
+        if theme.is_dark && !dark {
+            // No dark header theme to ask for: the whole header is painted here.
+            return Some(listview::header_own_draw(cd, &theme, ext_zone));
+        }
         if !dark && !ext_zone {
             return None;
         }
-        // SAFETY: NM_CUSTOMDRAW from a header carries an NMCUSTOMDRAW.
-        let cd = unsafe { &*(lparam.0 as *const NMCUSTOMDRAW) };
         let on_name = ext_zone && cd.dwItemSpec == COL_NAME;
+        // The dark list of Windows 11 has its column lines a pixel left of these dividers.
+        let align = dark && self.dark.dark_list_rows();
         if cd.dwDrawStage == CDDS_PREPAINT {
             return Some(LRESULT(CDRF_NOTIFYITEMDRAW as isize));
         }
@@ -8026,20 +8173,25 @@ impl MainWindow {
                     SetTextColor(cd.hdc, theme.palette.text);
                 }
             }
-            return Some(LRESULT(if on_name {
+            return Some(LRESULT(if on_name || align {
                 CDRF_NOTIFYPOSTPAINT as isize
             } else {
                 CDRF_DEFAULT
             }));
         }
-        if cd.dwDrawStage == CDDS_ITEMPOSTPAINT && on_name {
-            listview::draw_ext_zone(
-                cd.hdr.hwndFrom,
-                cd.hdc,
-                cd.uItemState,
-                theme.dpi,
-                dark.then_some(theme.palette.text),
-            );
+        if cd.dwDrawStage == CDDS_ITEMPOSTPAINT && (on_name || align) {
+            if on_name {
+                listview::draw_ext_zone(
+                    cd.hdr.hwndFrom,
+                    cd.hdc,
+                    cd.uItemState,
+                    theme.dpi,
+                    dark.then_some(theme.palette.text),
+                );
+            }
+            if align {
+                listview::align_header_divider(cd);
+            }
             return Some(LRESULT(CDRF_DEFAULT));
         }
         None
@@ -8191,6 +8343,9 @@ impl MainWindow {
         let title_bar = match self.dark.title_bar_status() {
             TitleBarStatus::NotTried => "not set".to_string(),
             TitleBarStatus::Attribute(a) => format!("DWM attribute {a}"),
+            TitleBarStatus::Unsupported if self.caption.is_on() => {
+                "painted by the app (Windows has no dark one here)".to_string()
+            }
             TitleBarStatus::Unsupported => "unsupported on this build (light)".to_string(),
         };
         let undoc = match self.dark.undoc_status() {
@@ -8215,7 +8370,10 @@ impl MainWindow {
              DPI: {dpi} ({pct}%), Per-Monitor V2: {pmv2}\r\n\
              Common Controls: {comctl}\r\n\
              Settings location: {location}",
-            build = self.dark.build(),
+            build = match (self.dark.real_build(), self.dark.build()) {
+                (real, acted) if real != acted => format!("{real} (acting as {acted})"),
+                (real, _) => real.to_string(),
+            },
             dpi = t.dpi,
             pct = t.dpi * 100 / 96,
             pmv2 = if self.dpi_awareness_v2 {

@@ -43,6 +43,12 @@ pub struct Palette {
     pub diff_added: COLORREF,
     pub diff_changed: COLORREF,
     pub diff_gap: COLORREF,
+    /// Scroll bars the app paints itself (`listscroll`): the track, and the thumb at
+    /// rest, under the mouse and while dragged.
+    pub scroll_track: COLORREF,
+    pub scroll_thumb: COLORREF,
+    pub scroll_thumb_hot: COLORREF,
+    pub scroll_thumb_pressed: COLORREF,
 }
 
 pub const LIGHT: Palette = Palette {
@@ -65,6 +71,10 @@ pub const LIGHT: Palette = Palette {
     diff_added: rgb(0xDD, 0xF5, 0xDD),
     diff_changed: rgb(0xFF, 0xF0, 0xC0),
     diff_gap: rgb(0xEE, 0xEE, 0xEE),
+    scroll_track: rgb(0xF0, 0xF0, 0xF0),
+    scroll_thumb: rgb(0xC1, 0xC1, 0xC1),
+    scroll_thumb_hot: rgb(0xA6, 0xA6, 0xA6),
+    scroll_thumb_pressed: rgb(0x78, 0x78, 0x78),
 };
 
 pub const DARK: Palette = Palette {
@@ -87,6 +97,10 @@ pub const DARK: Palette = Palette {
     diff_added: rgb(0x1E, 0x40, 0x1E),
     diff_changed: rgb(0x45, 0x3A, 0x10),
     diff_gap: rgb(0x26, 0x26, 0x26),
+    scroll_track: rgb(0x24, 0x24, 0x24),
+    scroll_thumb: rgb(0x4D, 0x4D, 0x4D),
+    scroll_thumb_hot: rgb(0x6A, 0x6A, 0x6A),
+    scroll_thumb_pressed: rgb(0x8A, 0x8A, 0x8A),
 };
 
 pub struct Brushes {
