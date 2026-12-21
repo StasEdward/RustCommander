@@ -38,6 +38,20 @@ fn undoc_supported(build: u32) -> bool {
     (BUILD_1903..BUILD_UNVERIFIED).contains(&build)
 }
 
+/// Environment variable with a Windows build to act as, for example `14393` (Windows
+/// Server 2016): what an older Windows gets of the dark theme can then be seen on a
+/// newer one. Only a lower build than the real one is taken, so that nothing is called
+/// that this Windows may not have.
+const ENV_AS_BUILD: &str = "RUSTCOMMANDER_AS_BUILD";
+
+/// The build to go by on Windows build `real`, given what `ENV_AS_BUILD` holds.
+fn acted_build(real: u32, wanted: Option<&str>) -> u32 {
+    match wanted.and_then(|w| w.trim().parse::<u32>().ok()) {
+        Some(b) if b < real => b,
+        _ => real,
+    }
+}
+
 const DWMWA_USE_IMMERSIVE_DARK_MODE: i32 = 20;
 const DWMWA_USE_IMMERSIVE_DARK_MODE_OLD: i32 = 19;
 
@@ -74,7 +88,10 @@ pub enum TitleBarStatus {
 }
 
 pub struct DarkMode {
+    /// The build the app goes by: the real one, or a lower one it was told to act as
+    /// (`ENV_AS_BUILD`).
     build: u32,
+    real_build: u32,
     uxtheme: Option<UxThemeApi>,
     undoc_status: UndocStatus,
     /// Cell: updated from apply_to_window, which must work through a shared reference
@@ -84,7 +101,9 @@ pub struct DarkMode {
 
 impl DarkMode {
     pub fn new(allow_undocumented: bool) -> Self {
-        let build = os_build().unwrap_or(0);
+        let real_build = os_build().unwrap_or(0);
+        let wanted = std::env::var(ENV_AS_BUILD).ok();
+        let build = acted_build(real_build, wanted.as_deref());
         let (uxtheme, undoc_status) = if !allow_undocumented {
             (None, UndocStatus::DisabledInSettings)
         } else if !undoc_supported(build) {
@@ -97,6 +116,7 @@ impl DarkMode {
         };
         Self {
             build,
+            real_build,
             uxtheme,
             undoc_status,
             title_bar: Cell::new(TitleBarStatus::NotTried),
@@ -105,6 +125,17 @@ impl DarkMode {
 
     pub fn build(&self) -> u32 {
         self.build
+    }
+
+    /// The build of this Windows, whatever the app was told to act as.
+    pub fn real_build(&self) -> u32 {
+        self.real_build
+    }
+
+    /// Whether Windows can make the title bar of a window dark (`apply_to_window`). Where
+    /// it cannot, the main window paints its own for the dark theme (`caption`).
+    pub fn dark_title_bar(&self) -> bool {
+        self.build >= BUILD_1809
     }
 
     pub fn undoc_status(&self) -> UndocStatus {
@@ -277,6 +308,17 @@ fn load_uxtheme() -> Option<UxThemeApi> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_app_acts_as_an_older_windows_only() {
+        assert_eq!(acted_build(26200, None), 26200);
+        assert_eq!(acted_build(26200, Some("14393")), 14393);
+        assert_eq!(acted_build(26200, Some(" 17763 ")), 17763);
+        // Never as a newer one: its functions may not be there.
+        assert_eq!(acted_build(14393, Some("26200")), 14393);
+        assert_eq!(acted_build(26200, Some("")), 26200);
+        assert_eq!(acted_build(26200, Some("old")), 26200);
+    }
 
     #[test]
     fn undocumented_exports_are_used_only_on_verified_builds() {

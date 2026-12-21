@@ -78,6 +78,8 @@ impl MainWindow {
                 let _ = ShowWindow(h, SW_HIDE);
             }
         }
+        // The list's own scroll bars come and go with it.
+        self.sync_list_bars(idx);
     }
 
     /// The keyboard goes to what panel `idx` shows now, if it is the active panel.

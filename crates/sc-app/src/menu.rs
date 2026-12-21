@@ -11,8 +11,8 @@ use crate::theme::Theme;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, DT_CENTER, DT_HIDEPREFIX, DT_SINGLELINE, DT_VCENTER, DrawTextW, FillRect,
-    GetWindowDC, HDC, HGDIOBJ, OffsetRect, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
-    TRANSPARENT,
+    GetWindowDC, HDC, HGDIOBJ, OffsetRect, ReleaseDC, RestoreDC, SaveDC, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, ODS_DISABLED, ODS_GRAYED, ODS_HOTLIGHT, ODS_INACTIVE, ODS_NOACCEL, ODS_SELECTED,
@@ -476,12 +476,15 @@ pub fn handle_uah(hwnd: HWND, msg: u32, lparam: LPARAM, theme: &Theme) -> Option
             }
             let mut rc = it.dis.rcItem;
             // SAFETY: um.hdc is the DC Windows paints the item with; the font selected by
-            // Windows (the menu font) is kept.
+            // Windows (the menu font) is kept. Windows goes on painting the frame with
+            // this DC: it gets it back as it was.
             unsafe {
+                let saved = SaveDC(it.um.hdc);
                 FillRect(it.um.hdc, &rc, bg.unwrap_or(theme.brushes.status_bg));
                 SetBkMode(it.um.hdc, TRANSPARENT);
                 SetTextColor(it.um.hdc, fg);
                 DrawTextW(it.um.hdc, &mut text, &mut rc, format);
+                let _ = RestoreDC(it.um.hdc, saved);
             }
             Some(1)
         }

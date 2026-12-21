@@ -167,7 +167,13 @@ RAR archives, the files of SSH servers, and consoles.
   and a red "!" on it. Ctrl+H hides them; system files have their own switch (Show > System
   Files).
 - **Dark and light theme.** Follows Windows or can be set by hand. Dark menus, scroll bars and
-  title bar use undocumented uxtheme functions where available, with a light fallback.
+  title bar use undocumented uxtheme functions where available. Where they are not (before
+  Windows 10 1903, such as Windows Server 2016), the panels paint their own dark column
+  headers, scroll bars and cursor row, and the menu bar is dark too. Where Windows cannot
+  make the title bar dark either (before Windows 10 1809), the main window paints its own
+  title bar and borders; the popup menus stay light there. To see on a newer Windows what
+  an older one gets, start the app with `RUSTCOMMANDER_AS_BUILD` set to that build
+  (`14393` for Windows Server 2016).
 - **Per-monitor DPI aware** (Per-Monitor V2), and long paths (`\\?\`) are supported.
 - **Portable:** settings are stored in `RustCommander.ini` next to the exe. If that folder is
   not writable, the app uses `%APPDATA%\RustCommander`. Settings saved by earlier versions

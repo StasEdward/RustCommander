@@ -10,6 +10,8 @@ mod bar_dialog;
 #[cfg(windows)]
 mod bar_icons;
 #[cfg(windows)]
+mod caption;
+#[cfg(windows)]
 mod cmdbar;
 #[cfg(windows)]
 mod connections;
@@ -35,6 +37,8 @@ mod filecompare;
 mod icons;
 #[cfg(windows)]
 mod inline_edit;
+#[cfg(windows)]
+mod listscroll;
 #[cfg(windows)]
 mod listview;
 #[cfg(windows)]
