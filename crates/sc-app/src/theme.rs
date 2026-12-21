@@ -28,6 +28,8 @@ pub struct Palette {
     pub list_text: COLORREF,
     /// Text of marked (selected with Insert/Space) entries.
     pub marked: COLORREF,
+    /// The "!" on the icon of a hidden or system entry.
+    pub hidden_mark: COLORREF,
     /// Path bar of the active panel.
     pub active_bg: COLORREF,
     pub active_text: COLORREF,
@@ -53,6 +55,7 @@ pub const LIGHT: Palette = Palette {
     list_bg: rgb(0xFF, 0xFF, 0xFF),
     list_text: rgb(0x1A, 0x1A, 0x1A),
     marked: rgb(0xD0, 0x10, 0x10),
+    hidden_mark: rgb(0xD0, 0x10, 0x10),
     active_bg: rgb(0x00, 0x5F, 0xB8),
     active_text: rgb(0xFF, 0xFF, 0xFF),
     cmp_only: rgb(0x00, 0x5A, 0xC8),
@@ -74,6 +77,7 @@ pub const DARK: Palette = Palette {
     list_bg: rgb(0x19, 0x19, 0x19),
     list_text: rgb(0xE0, 0xE0, 0xE0),
     marked: rgb(0xFF, 0x70, 0x70),
+    hidden_mark: rgb(0xFF, 0x4A, 0x4A),
     active_bg: rgb(0x1F, 0x4E, 0x79),
     active_text: rgb(0xFF, 0xFF, 0xFF),
     cmp_only: rgb(0x5C, 0xB8, 0xFF),

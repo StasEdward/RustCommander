@@ -158,6 +158,9 @@ RAR archives, the files of SSH servers, and consoles.
   - Copy names or paths to the clipboard.
   - Quick filter (Ctrl+S).
   - Folder sizes (Alt+Shift+Enter); sorted by Size, folders then follow their computed size.
+- **Hidden and system entries stand out**, as in Total Commander: gray text, a dimmed icon
+  and a red "!" on it. Ctrl+H hides them; system files have their own switch (Show > System
+  Files).
 - **Dark and light theme.** Follows Windows or can be set by hand. Dark menus, scroll bars and
   title bar use undocumented uxtheme functions where available, with a light fallback.
 - **Per-monitor DPI aware** (Per-Monitor V2), and long paths (`\\?\`) are supported.
