@@ -44,6 +44,25 @@ fn is_file(path: &WPath) -> bool {
     attrs != INVALID_FILE_ATTRIBUTES && attrs & FILE_ATTRIBUTE_DIRECTORY.0 == 0
 }
 
+/// Whether the file at the full path `path` carries the mark Windows puts on downloads: a
+/// `Zone.Identifier` stream naming the internet zone (3) or a more restricted one. Windows
+/// may refuse to start such a program, without a word.
+pub fn from_internet(path: &str) -> bool {
+    let Some(file) = WPath::parse(path) else {
+        return false;
+    };
+    let mut stream = file.to_extended_os();
+    stream.push(":Zone.Identifier");
+    let Ok(mark) = std::fs::read(stream) else {
+        return false;
+    };
+    String::from_utf8_lossy(&mark)
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("ZoneId="))
+        .and_then(|zone| zone.trim().parse::<u32>().ok())
+        .is_some_and(|zone| zone >= 3)
+}
+
 /// The App Paths entry of `name` (with its extension): where installers register programs
 /// that are not on `PATH` (the Store's PowerShell, many editors). Per user first.
 fn app_path(name: &str) -> Option<WPath> {
@@ -183,6 +202,23 @@ mod tests {
         assert_eq!(locate(r".\tool", Some(&base)), Some(tool));
         assert_eq!(locate(r".\sc_no_such_program_dir", Some(&base)), None);
         assert_eq!(locate("sc_no_such_program_dir", Some(&base)), None);
+    }
+
+    #[test]
+    fn a_downloaded_program_is_known_by_its_mark() {
+        let f = Folder::new("zone");
+        let exe = f.0.join("ed.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        let path = exe.to_string_lossy().to_string();
+        assert!(!from_internet(&path), "no mark");
+        for (zone, marked) in [("0", false), ("2", false), ("3", true), ("4", true)] {
+            let mark =
+                format!("[ZoneTransfer]\r\nZoneId={zone}\r\nHostUrl=https://x/?ZoneId=9\r\n");
+            std::fs::write(format!("{path}:Zone.Identifier"), mark).unwrap();
+            assert_eq!(from_internet(&path), marked, "zone {zone}");
+        }
+        assert!(!from_internet(r"C:\sc_no_such_dir\ed.exe"), "no such file");
+        assert!(!from_internet("ed.exe"), "not a full path");
     }
 
     #[test]
