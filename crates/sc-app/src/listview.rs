@@ -9,9 +9,9 @@ use crate::theme::Theme;
 use crate::util::scale;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    COLOR_BTNTEXT, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DrawTextW, GetSysColor, HDC,
-    HGDIOBJ, InvalidateRect, RestoreDC, SaveDC, ScreenToClient, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    COLOR_BTNTEXT, CreateSolidBrush, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject,
+    DrawTextW, FillRect, GetSysColor, HDC, HGDIOBJ, InvalidateRect, RestoreDC, SaveDC,
+    ScreenToClient, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -157,6 +157,71 @@ fn fit_columns_hiding(hwnd: HWND, dpi: u32, columns: &[Column], hidden: Option<u
     if let Some(i) = fill {
         let w = (rc.right - rc.left - fixed).max(scale(NAME_MIN_WIDTH, dpi));
         set(i, w);
+    }
+}
+
+/// Makes the list ask for the "cut" state of its rows (LVN_GETDISPINFOW with LVIF_STATE):
+/// a row with LVIS_CUT gets its icon dimmed, as Explorer shows hidden files.
+pub fn ask_for_cut_state(hwnd: HWND) {
+    send(hwnd, LVM_SETCALLBACKMASK, LVIS_CUT.0 as usize, 0);
+}
+
+/// Client rectangle of a row's icon.
+pub fn icon_rect(hwnd: HWND, row: usize) -> Option<RECT> {
+    // LVM_GETITEMRECT: left = portion code on input.
+    let mut rc = RECT {
+        left: LVIR_ICON as i32,
+        ..Default::default()
+    };
+    (send(hwnd, LVM_GETITEMRECT, row, &mut rc as *mut _ as isize) != 0).then_some(rc)
+}
+
+/// The bar and the dot of the "!" drawn in the middle of `icon`: Total Commander marks
+/// hidden and system entries with one. Sizes follow the icon: at 16 pixels the mark is
+/// 2 wide and 9 high.
+fn hidden_mark_rects(icon: RECT) -> [RECT; 2] {
+    let u = ((icon.bottom - icon.top) / 16).max(1);
+    let (width, height) = (2 * u, 9 * u);
+    let left = icon.left + (icon.right - icon.left - width) / 2;
+    let top = icon.top + (icon.bottom - icon.top - height) / 2;
+    let bar = RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + 6 * u,
+    };
+    let dot = RECT {
+        top: bar.bottom + u,
+        bottom: top + height,
+        ..bar
+    };
+    [bar, dot]
+}
+
+/// Draws the "!" of a hidden or system entry over its painted icon: `color` with an
+/// `outline` one unit wide around it, so that it also shows on an icon of its own color.
+pub fn draw_hidden_mark(hdc: HDC, icon: RECT, color: COLORREF, outline: COLORREF) {
+    let u = ((icon.bottom - icon.top) / 16).max(1);
+    let parts = hidden_mark_rects(icon);
+    // SAFETY: `hdc` is the list's paint DC, given to its custom draw; the brushes are
+    // deleted before returning and the rectangles are locals.
+    unsafe {
+        let outline = CreateSolidBrush(outline);
+        let fill = CreateSolidBrush(color);
+        for r in &parts {
+            let around = RECT {
+                left: r.left - u,
+                top: r.top - u,
+                right: r.right + u,
+                bottom: r.bottom + u,
+            };
+            FillRect(hdc, &around, outline);
+        }
+        for r in &parts {
+            FillRect(hdc, r, fill);
+        }
+        let _ = DeleteObject(HGDIOBJ(outline.0));
+        let _ = DeleteObject(HGDIOBJ(fill.0));
     }
 }
 
@@ -550,4 +615,40 @@ pub fn cell_rect(
         ..Default::default()
     };
     (send(hwnd, LVM_GETSUBITEMRECT, row, &mut rc as *mut _ as isize) != 0).then_some(rc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn icon(size: i32) -> RECT {
+        RECT {
+            left: 100,
+            top: 40,
+            right: 100 + size,
+            bottom: 40 + size,
+        }
+    }
+
+    #[test]
+    fn the_hidden_mark_is_in_the_middle_of_the_icon_and_follows_its_size() {
+        for size in [16, 20, 24, 32, 48] {
+            let icon = icon(size);
+            let u = (size / 16).max(1);
+            let [bar, dot] = hidden_mark_rects(icon);
+            // In the middle both ways, to the pixel a whole number of them allows.
+            assert_eq!(bar.left, dot.left);
+            let (left, right) = (bar.left - icon.left, icon.right - bar.right);
+            let (above, below) = (bar.top - icon.top, icon.bottom - dot.bottom);
+            assert!((left - right).abs() <= 1, "size {size}");
+            assert!((above - below).abs() <= 1, "size {size}");
+            // The outline stays inside the icon too.
+            assert!(above >= u && left >= u, "size {size}");
+            // A bar over a square dot, one unit apart.
+            assert_eq!(bar.right - bar.left, 2 * u);
+            assert_eq!((dot.right - dot.left, dot.bottom - dot.top), (2 * u, 2 * u));
+            assert_eq!(bar.bottom - bar.top, 6 * u);
+            assert_eq!(dot.top - bar.bottom, u);
+        }
+    }
 }

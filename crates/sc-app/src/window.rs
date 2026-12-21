@@ -89,9 +89,10 @@ use windows::Win32::UI::Controls::{
     CDRF_NOTIFYPOSTPAINT, HDN_BEGINTRACKA, HDN_BEGINTRACKW, HDN_DIVIDERDBLCLICKA,
     HDN_DIVIDERDBLCLICKW, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS,
     ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVIF_IMAGE,
-    LVIF_TEXT, LVITEMW, LVN_BEGINDRAG, LVN_COLUMNCLICK, LVN_GETDISPINFOW, LVN_ODFINDITEMW,
-    NM_CUSTOMDRAW, NM_DBLCLK, NM_SETFOCUS, NMCUSTOMDRAW, NMHDR, NMHEADERW, NMITEMACTIVATE,
-    NMLISTVIEW, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVFINDITEMW, TCN_SELCHANGE, WM_MOUSELEAVE,
+    LVIF_STATE, LVIF_TEXT, LVIS_CUT, LVITEMW, LVN_BEGINDRAG, LVN_COLUMNCLICK, LVN_GETDISPINFOW,
+    LVN_ODFINDITEMW, NM_CUSTOMDRAW, NM_DBLCLK, NM_SETFOCUS, NMCUSTOMDRAW, NMHDR, NMHEADERW,
+    NMITEMACTIVATE, NMLISTVIEW, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVFINDITEMW, TCN_SELCHANGE,
+    WM_MOUSELEAVE,
 };
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, AreDpiAwarenessContextsEqual,
@@ -2094,6 +2095,7 @@ impl MainWindow {
                 list
             };
             listview::set_image_list(list, image_list);
+            listview::ask_for_cut_state(list);
             let sort = panel.st().model.sort();
             listview::set_sort_arrow(list, sort.key.column(), sort.descending);
             // SAFETY: list is our child; the MainWindow pointer outlives it (see list_subclass).
@@ -7890,6 +7892,14 @@ impl MainWindow {
         let Some(row) = st.model.row(item.iItem.max(0) as usize) else {
             return;
         };
+        // Hidden and system entries get a dimmed icon, as in Total Commander (the "!" on
+        // it is drawn in `list_custom_draw`).
+        if item.mask.contains(LVIF_STATE)
+            && item.stateMask.0 & LVIS_CUT.0 != 0
+            && matches!(row, Row::Entry(_, e) if e.is_hidden())
+        {
+            item.state.0 |= LVIS_CUT.0;
+        }
         if item.mask.contains(LVIF_IMAGE)
             && let Ok(mut icons) = self.icons.try_borrow_mut()
             && let Some(icons) = icons.as_mut()
@@ -7954,6 +7964,16 @@ impl MainWindow {
         if stage == CDDS_PREPAINT {
             return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
         }
+        // The "!" of a hidden or system entry, over its icon once the row is painted.
+        if stage == CDDS_ITEMPOSTPAINT {
+            if let Ok(theme) = self.theme.try_borrow()
+                && let Some(icon) = listview::icon_rect(self.panels[idx].list(), cd.nmcd.dwItemSpec)
+            {
+                let pal = &theme.palette;
+                listview::draw_hidden_mark(cd.nmcd.hdc, icon, pal.hidden_mark, pal.list_bg);
+            }
+            return LRESULT(CDRF_DEFAULT);
+        }
         if stage == CDDS_ITEMPREPAINT
             && let (Some(st), Ok(theme)) = (self.panels[idx].try_st(), self.theme.try_borrow())
         {
@@ -7974,6 +7994,9 @@ impl MainWindow {
             } else {
                 pal.list_bg
             };
+            if matches!(st.model.row(row), Some(Row::Entry(_, e)) if e.is_hidden()) {
+                return LRESULT(CDRF_NOTIFYPOSTPAINT as isize);
+            }
         }
         LRESULT(CDRF_DEFAULT)
     }

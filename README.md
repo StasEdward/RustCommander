@@ -163,6 +163,9 @@ RAR archives, the files of SSH servers, and consoles.
   settings (Ctrl+,) shows whole names (`report.pdf`) in the Name column instead, as in Total
   Commander: the Ext column goes, and a narrow Ext title stays at the right end of the Name
   header for sorting by extension.
+- **Hidden and system entries stand out**, as in Total Commander: gray text, a dimmed icon
+  and a red "!" on it. Ctrl+H hides them; system files have their own switch (Show > System
+  Files).
 - **Dark and light theme.** Follows Windows or can be set by hand. Dark menus, scroll bars and
   title bar use undocumented uxtheme functions where available, with a light fallback.
 - **Per-monitor DPI aware** (Per-Monitor V2), and long paths (`\\?\`) are supported.
