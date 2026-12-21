@@ -938,7 +938,7 @@ pub fn run() -> Result<()> {
                 let text = wide(note);
                 // SAFETY: NUL-terminated strings that outlive the call; no window yet.
                 unsafe {
-                    MessageBoxW(
+                    crate::util::message_box(
                         None,
                         PCWSTR(text.as_ptr()),
                         APP_TITLE,
@@ -2101,7 +2101,7 @@ impl MainWindow {
                     let text = wide(&format!("The settings could not be saved:\n{e}"));
                     // SAFETY: valid owner and NUL-terminated strings.
                     unsafe {
-                        MessageBoxW(
+                        crate::util::message_box(
                             Some(hwnd),
                             PCWSTR(text.as_ptr()),
                             APP_TITLE,
@@ -3154,7 +3154,7 @@ impl MainWindow {
             let text = wide(&sync_nothing_text(&d));
             // SAFETY: valid HWND and NUL-terminated strings; no borrow is held.
             unsafe {
-                MessageBoxW(
+                crate::util::message_box(
                     Some(self.hwnd()),
                     PCWSTR(text.as_ptr()),
                     APP_TITLE,
@@ -3168,7 +3168,7 @@ impl MainWindow {
         // No is the default: the question comes when the comparison ends, and an Enter
         // meant for the panel must not start copying.
         let answer = unsafe {
-            MessageBoxW(
+            crate::util::message_box(
                 Some(self.hwnd()),
                 PCWSTR(text.as_ptr()),
                 APP_TITLE,
@@ -3313,7 +3313,7 @@ impl MainWindow {
         let text = wide(&text);
         // SAFETY: valid HWND and NUL-terminated strings.
         let answer = unsafe {
-            MessageBoxW(
+            crate::util::message_box(
                 Some(self.hwnd()),
                 PCWSTR(text.as_ptr()),
                 APP_TITLE,
@@ -3425,8 +3425,9 @@ impl MainWindow {
             MB_YESNOCANCEL | MB_ICONWARNING
         };
         // SAFETY: valid HWND and NUL-terminated strings; no borrow is held.
-        let answer =
-            unsafe { MessageBoxW(Some(self.hwnd()), PCWSTR(text.as_ptr()), APP_TITLE, style) };
+        let answer = unsafe {
+            crate::util::message_box(Some(self.hwnd()), PCWSTR(text.as_ptr()), APP_TITLE, style)
+        };
         if answer == IDOK {
             return true;
         }
@@ -5122,7 +5123,7 @@ impl MainWindow {
         // SAFETY: valid owner HWND and NUL-terminated strings. The message box runs a
         // modal loop that re-enters wndproc; no borrow is held here.
         unsafe {
-            MessageBoxW(
+            crate::util::message_box(
                 Some(self.hwnd()),
                 PCWSTR(text.as_ptr()),
                 w!("About Rust Commander"),
@@ -6236,7 +6237,7 @@ impl MainWindow {
         let text = wide(&text);
         // SAFETY: valid HWND and NUL-terminated strings.
         let answer = unsafe {
-            MessageBoxW(
+            crate::util::message_box(
                 Some(self.hwnd()),
                 PCWSTR(text.as_ptr()),
                 APP_TITLE,
@@ -6269,7 +6270,7 @@ impl MainWindow {
         ));
         // SAFETY: valid owner and NUL-terminated strings.
         unsafe {
-            MessageBoxW(
+            crate::util::message_box(
                 Some(self.hwnd()),
                 PCWSTR(text.as_ptr()),
                 APP_TITLE,
@@ -6298,7 +6299,7 @@ impl MainWindow {
         ));
         // SAFETY: valid owner and NUL-terminated strings; no borrow is held.
         let answer = unsafe {
-            MessageBoxW(
+            crate::util::message_box(
                 Some(self.hwnd()),
                 PCWSTR(text.as_ptr()),
                 APP_TITLE,
@@ -6321,7 +6322,7 @@ impl MainWindow {
         ));
         // SAFETY: valid HWND and NUL-terminated strings.
         let answer = unsafe {
-            MessageBoxW(
+            crate::util::message_box(
                 Some(self.hwnd()),
                 PCWSTR(text.as_ptr()),
                 APP_TITLE,
@@ -6876,7 +6877,7 @@ impl MainWindow {
             ));
             // SAFETY: valid owner and NUL-terminated strings; no borrow is held.
             let answer = unsafe {
-                MessageBoxW(
+                crate::util::message_box(
                     Some(self.hwnd()),
                     PCWSTR(text.as_ptr()),
                     w!("Delete"),
@@ -6899,7 +6900,7 @@ impl MainWindow {
             // SAFETY: valid owner and NUL-terminated strings; modal loop re-enters
             // wndproc, no borrow is held.
             let answer = unsafe {
-                MessageBoxW(
+                crate::util::message_box(
                     Some(self.hwnd()),
                     PCWSTR(text.as_ptr()),
                     w!("Delete"),
@@ -8998,7 +8999,7 @@ fn set_attributes(paths: &[WPath], set: u32, clear: u32) {
         ));
         // SAFETY: NUL-terminated strings that outlive the call.
         unsafe {
-            MessageBoxW(
+            crate::util::message_box(
                 None,
                 PCWSTR(text.as_ptr()),
                 APP_TITLE,
@@ -9056,7 +9057,7 @@ fn error_box(text: &str) {
     let text = wide(text);
     // SAFETY: NUL-terminated strings that outlive the call.
     unsafe {
-        MessageBoxW(
+        crate::util::message_box(
             None,
             PCWSTR(text.as_ptr()),
             APP_TITLE,

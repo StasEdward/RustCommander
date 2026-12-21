@@ -333,7 +333,7 @@ impl MainWindow {
         // SAFETY: valid owner HWND and NUL-terminated strings. The message box runs a modal
         // loop that re-enters wndproc; no borrow is held here.
         unsafe {
-            MessageBoxW(
+            crate::util::message_box(
                 Some(self.hwnd()),
                 PCWSTR(text.as_ptr()),
                 title,
@@ -347,7 +347,7 @@ impl MainWindow {
         let text = wide(text);
         // SAFETY: as in `update_message`; no borrow is held across the modal loop.
         let answer = unsafe {
-            MessageBoxW(
+            crate::util::message_box(
                 Some(self.hwnd()),
                 PCWSTR(text.as_ptr()),
                 w!("Check for Updates"),

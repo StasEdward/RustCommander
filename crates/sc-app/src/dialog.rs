@@ -215,6 +215,7 @@ unsafe fn dlg_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
     unsafe {
         if msg == WM_INITDIALOG {
             SetWindowLongPtrW(dlg, GWLP_USERDATA, lparam.0);
+            crate::util::center_on_owner(dlg);
             let st = &*(lparam.0 as *const State);
             let _ = SetWindowTextW(dlg, PCWSTR(st.title.as_ptr()));
             let _ = SetWindowTextW(item_hwnd(dlg, ID_PROMPT), PCWSTR(st.prompt.as_ptr()));
@@ -505,6 +506,7 @@ unsafe fn attr_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
     unsafe {
         if msg == WM_INITDIALOG {
             SetWindowLongPtrW(dlg, GWLP_USERDATA, lparam.0);
+            crate::util::center_on_owner(dlg);
             let st = &*(lparam.0 as *const AttrState);
             set_item_text(dlg, ID_ATTR_INFO, &st.info);
             for (i, (name, _)) in ATTRS.iter().enumerate() {

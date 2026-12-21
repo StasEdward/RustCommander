@@ -177,6 +177,7 @@ unsafe fn dlg_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
     unsafe {
         if msg == WM_INITDIALOG {
             SetWindowLongPtrW(dlg, GWLP_USERDATA, lparam.0);
+            crate::util::center_on_owner(dlg);
             let st = &*(lparam.0 as *const State);
             init(dlg, st.dark, st.colors.dark);
             return 0; // focus set ourselves
@@ -473,7 +474,7 @@ fn command(dlg: HWND, id: i32, code: u32) -> bool {
                 let why: Vec<u16> = why.encode_utf16().chain(Some(0)).collect();
                 // SAFETY: valid HWNDs and NUL-terminated text.
                 unsafe {
-                    MessageBoxW(
+                    crate::util::message_box(
                         Some(dlg),
                         PCWSTR(why.as_ptr()),
                         w!("SSH Servers"),

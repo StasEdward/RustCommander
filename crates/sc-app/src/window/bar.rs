@@ -977,7 +977,9 @@ impl MainWindow {
         let text = wide(text);
         // SAFETY: valid owner and NUL-terminated strings. No borrow is held over the modal
         // loop.
-        unsafe { MessageBoxW(Some(self.hwnd()), PCWSTR(text.as_ptr()), APP_TITLE, style) }
+        unsafe {
+            crate::util::message_box(Some(self.hwnd()), PCWSTR(text.as_ptr()), APP_TITLE, style)
+        }
     }
 
     // ----- painting --------------------------------------------------------------------

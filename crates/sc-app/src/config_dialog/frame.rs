@@ -162,6 +162,7 @@ unsafe fn frame_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
     if msg == WM_INITDIALOG {
         // SAFETY: valid HWND; lparam is the State pointer `show` passed.
         unsafe { SetWindowLongPtrW(dlg, GWLP_USERDATA, lparam.0) };
+        crate::util::center_on_owner(dlg);
         init(dlg);
         return 0; // focus set ourselves
     }

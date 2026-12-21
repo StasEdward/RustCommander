@@ -20,7 +20,7 @@
 use crate::darkmode::DarkMode;
 use crate::dialog::{self, BUTTON, DialogColors, EDIT, STATIC, TemplateItem, set_item_text};
 use crate::theme::{Theme, rgb};
-use crate::util::{format_filetime, scale};
+use crate::util::{center_over, format_filetime, scale};
 use sc_core::copy::{
     ConflictAnswer, ConflictInfo, E_LINK_UNCHECKED, E_SAME_FILE, ErrorAnswer, ErrorInfo, JobEvent,
     JobHandle, JobState, Kind, Progress, Summary,
@@ -808,29 +808,6 @@ fn apply_colors(hwnd: HWND, st: &State, theme: &Theme, dark: &DarkMode) {
     }
 }
 
-/// Moves `hwnd` to the middle of `over`, shifted down-right by `offset` pixels.
-fn center_over(hwnd: HWND, over: HWND, offset: i32) {
-    let (mut a, mut b) = (RECT::default(), RECT::default());
-    // SAFETY: valid HWNDs and RECTs.
-    unsafe {
-        if GetWindowRect(over, &mut a).is_err() || GetWindowRect(hwnd, &mut b).is_err() {
-            return;
-        }
-        let (w, h) = (b.right - b.left, b.bottom - b.top);
-        let x = a.left + (a.right - a.left - w) / 2 + offset;
-        let y = a.top + (a.bottom - a.top - h) / 2 + offset;
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            x,
-            y,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
-}
-
 /// A dialog-unit rectangle in pixels.
 fn du_rect(dlg: HWND, x: i32, y: i32, w: i32, h: i32) -> RECT {
     let mut rc = RECT {
@@ -1040,7 +1017,7 @@ unsafe fn confirm_cancel(dlg: HWND, ptr: *const State) {
     let title: Vec<u16> = noun(st.kind).encode_utf16().chain(Some(0)).collect();
     // SAFETY: valid owner HWND; NUL-terminated strings. The box disables only this window.
     let answer = unsafe {
-        MessageBoxW(
+        crate::util::message_box(
             Some(dlg),
             w!("Cancel this operation?"),
             PCWSTR(title.as_ptr()),

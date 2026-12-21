@@ -209,7 +209,7 @@ impl MainWindow {
         // SAFETY: valid owner and NUL-terminated strings; no borrow is held over the modal
         // loop.
         let answer = unsafe {
-            MessageBoxW(
+            crate::util::message_box(
                 Some(self.hwnd()),
                 PCWSTR(text.as_ptr()),
                 APP_TITLE,
