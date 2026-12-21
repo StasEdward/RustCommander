@@ -5,12 +5,12 @@
 
 use crate::util::{scale, wide};
 use sc_core::settings::{ColorSet, Colors, FontSpec, Fonts};
-use windows::Win32::Foundation::{COLORREF, SIZE};
+use windows::Win32::Foundation::{COLORREF, LPARAM, SIZE};
 use windows::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontIndirectW, CreateFontW, CreateSolidBrush,
-    DEFAULT_CHARSET, DEFAULT_GUI_FONT, DeleteObject, FF_MODERN, FIXED_PITCH, FW_BOLD, FW_NORMAL,
-    GetDC, GetStockObject, GetTextExtentPoint32W, HBRUSH, HFONT, HGDIOBJ, LOGFONTW,
-    OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject,
+    DEFAULT_CHARSET, DEFAULT_GUI_FONT, DeleteObject, EnumFontFamiliesExW, FF_MODERN, FIXED_PITCH,
+    FW_BOLD, FW_NORMAL, GetDC, GetStockObject, GetTextExtentPoint32W, HBRUSH, HFONT, HGDIOBJ,
+    LOGFONTW, OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject, TEXTMETRICW,
 };
 use windows::Win32::UI::HiDpi::SystemParametersInfoForDpi;
 use windows::Win32::UI::WindowsAndMessaging::{NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS};
@@ -54,6 +54,12 @@ pub struct Palette {
     pub scroll_thumb: COLORREF,
     pub scroll_thumb_hot: COLORREF,
     pub scroll_thumb_pressed: COLORREF,
+    /// Derived, with no name in the settings (see [`palette_with`]): dim text on the list
+    /// background, the cursor row of the panel without the keyboard, and the text on the
+    /// diff backgrounds.
+    pub list_dim: COLORREF,
+    pub idle_bg: COLORREF,
+    pub diff_text: COLORREF,
 }
 
 pub const LIGHT: Palette = Palette {
@@ -80,6 +86,9 @@ pub const LIGHT: Palette = Palette {
     scroll_thumb: rgb(0xC1, 0xC1, 0xC1),
     scroll_thumb_hot: rgb(0xA6, 0xA6, 0xA6),
     scroll_thumb_pressed: rgb(0x78, 0x78, 0x78),
+    list_dim: rgb(0x60, 0x60, 0x60),
+    idle_bg: rgb(0xD0, 0xD0, 0xD0),
+    diff_text: rgb(0x1A, 0x1A, 0x1A),
 };
 
 pub const DARK: Palette = Palette {
@@ -106,6 +115,9 @@ pub const DARK: Palette = Palette {
     scroll_thumb: rgb(0x4D, 0x4D, 0x4D),
     scroll_thumb_hot: rgb(0x6A, 0x6A, 0x6A),
     scroll_thumb_pressed: rgb(0x8A, 0x8A, 0x8A),
+    list_dim: rgb(0x9A, 0x9A, 0x9A),
+    idle_bg: rgb(0x3A, 0x3A, 0x3A),
+    diff_text: rgb(0xE0, 0xE0, 0xE0),
 };
 
 /// 0xRRGGBB, as the settings keep colors, as a COLORREF.
@@ -152,14 +164,43 @@ fn field<'a>(p: &'a mut Palette, name: &str) -> Option<&'a mut COLORREF> {
     })
 }
 
-/// `base` with the colors of `set` laid over it.
-pub fn palette_with(mut base: Palette, set: &ColorSet) -> Palette {
+/// `base` with the colors of `set` laid over it. What is shown on the list background but
+/// was made for the built-in one is derived from the user's, to stay readable on it, unless
+/// it was set too.
+pub fn palette_with(base: Palette, set: &ColorSet) -> Palette {
+    let mut p = base;
     for (name, value) in set {
-        if let Some(color) = field(&mut base, name) {
+        if let Some(color) = field(&mut p, name) {
             *color = colorref(*value);
         }
     }
-    base
+    let is_set = |name: &str| set.iter().any(|c| c.0 == name);
+    let own_list = (p.list_bg, p.list_text) != (base.list_bg, base.list_text);
+    if is_set("TextDim") {
+        p.list_dim = p.text_dim;
+    } else if own_list {
+        p.list_dim = mix(p.list_bg, p.list_text, 60);
+    }
+    if own_list {
+        p.idle_bg = mix(p.list_bg, p.list_text, 20);
+    } else {
+        p.idle_bg = p.splitter;
+    }
+    let bands = ["DiffRemoved", "DiffAdded", "DiffChanged", "DiffGap"];
+    if bands.into_iter().any(is_set) {
+        p.diff_text = p.list_text;
+    }
+    p
+}
+
+/// `a` with `percent` of `b` in it.
+fn mix(a: COLORREF, b: COLORREF, percent: u32) -> COLORREF {
+    let (a, b) = (rgb_of(a), rgb_of(b));
+    let part = |shift: u32| {
+        let (a, b) = (a >> shift & 0xFF, b >> shift & 0xFF);
+        (a * (100 - percent) + b * percent) / 100
+    };
+    colorref(part(16) << 16 | part(8) << 8 | part(0))
 }
 
 /// The color of the palette field named `name` (one of `COLOR_NAMES`).
@@ -174,9 +215,7 @@ pub fn code_bg(p: &Palette) -> COLORREF {
     if p.list_bg == p.panel_bg {
         return p.status_bg;
     }
-    let (bg, text) = (rgb_of(p.list_bg), rgb_of(p.list_text));
-    let part = |shift: u32| ((bg >> shift & 0xFF) * 9 + (text >> shift & 0xFF)) / 10;
-    colorref(part(16) << 16 | part(8) << 8 | part(0))
+    mix(p.list_bg, p.list_text, 10)
 }
 
 /// The monospace font when none is chosen, as the Font page names it.
@@ -248,6 +287,46 @@ pub fn font_from(spec: &FontSpec, dpi: u32) -> Option<HFONT> {
     (!font.is_invalid()).then_some(font)
 }
 
+/// `spec` if its font is installed (and, if `fixed`, monospace), else None: the default.
+/// Windows itself would take some other font without a word.
+pub fn usable(spec: Option<&FontSpec>, fixed: bool) -> Option<&FontSpec> {
+    spec.filter(|s| {
+        let found = pitch_of(s);
+        found.is_some_and(|is_fixed| is_fixed || !fixed)
+    })
+}
+
+/// Whether the installed font `spec` names is monospace; None: there is no such font.
+fn pitch_of(spec: &FontSpec) -> Option<bool> {
+    unsafe extern "system" fn found(
+        lf: *const LOGFONTW,
+        _: *const TEXTMETRICW,
+        _: u32,
+        out: LPARAM,
+    ) -> i32 {
+        // SAFETY: Windows gives a complete LOGFONTW; `out` is the local of `pitch_of`,
+        // alive for the enumeration, which runs inside its call.
+        unsafe {
+            let fixed = (*lf).lfPitchAndFamily & 3 == FIXED_PITCH.0;
+            *(out.0 as *mut Option<bool>) = Some(fixed);
+        }
+        0 // one is enough
+    }
+    let wanted = LOGFONTW {
+        lfFaceName: logfont(spec, 96).lfFaceName,
+        lfCharSet: DEFAULT_CHARSET,
+        ..Default::default()
+    };
+    let mut out: Option<bool> = None;
+    // SAFETY: the screen DC, released here; `wanted` and `out` outlive the call.
+    unsafe {
+        let hdc = GetDC(None);
+        EnumFontFamiliesExW(hdc, &wanted, Some(found), LPARAM(&raw mut out as isize), 0);
+        ReleaseDC(None, hdc);
+    }
+    out
+}
+
 /// The file list font when none is chosen, as the Font page names it.
 pub fn default_list_font(dpi: u32) -> FontSpec {
     let (name, size) = match message_font(dpi) {
@@ -292,6 +371,7 @@ pub struct Brushes {
     pub splitter: HBRUSH,
     pub status_bg: HBRUSH,
     pub active_bg: HBRUSH,
+    pub idle_bg: HBRUSH,
 }
 
 pub struct Theme {
@@ -307,6 +387,9 @@ pub struct Theme {
     /// The DPI to scale the fixed columns of the lists by: more than `dpi` when the list
     /// font is wider than the default one.
     pub column_dpi: u32,
+    /// The user has chosen the list's or the highlight's colors: the cursor row is painted
+    /// by the app, as Windows would paint it in its own.
+    pub own_list: bool,
     /// The monospace font the user chose; None: the default (see [`mono_font`]).
     pub mono: Option<FontSpec>,
 }
@@ -321,6 +404,8 @@ impl Theme {
     pub fn styled(is_dark: bool, dpi: u32, fonts: &Fonts, colors: &Colors) -> Self {
         let built_in = if is_dark { DARK } else { LIGHT };
         let palette = palette_with(built_in, colors.of(is_dark));
+        let of_list = |p: &Palette| (p.list_bg, p.list_text, p.active_bg, p.active_text);
+        let own_list = of_list(&palette) != of_list(&built_in);
         // SAFETY: CreateSolidBrush has no preconditions; brushes are deleted in Drop.
         let brushes = unsafe {
             Brushes {
@@ -330,6 +415,7 @@ impl Theme {
                 splitter: CreateSolidBrush(palette.splitter),
                 status_bg: CreateSolidBrush(palette.status_bg),
                 active_bg: CreateSolidBrush(palette.active_bg),
+                idle_bg: CreateSolidBrush(palette.idle_bg),
             }
         };
         let (font, font_owned) = match ui_font(dpi) {
@@ -337,7 +423,7 @@ impl Theme {
             // SAFETY: stock objects are always valid and must not be deleted.
             None => (HFONT(unsafe { GetStockObject(DEFAULT_GUI_FONT) }.0), false),
         };
-        let chosen = fonts.list.as_ref().and_then(|spec| font_from(spec, dpi));
+        let chosen = usable(fonts.list.as_ref(), false).and_then(|spec| font_from(spec, dpi));
         let list_font = chosen.unwrap_or(font);
         let column_dpi = match chosen {
             Some(_) => {
@@ -355,7 +441,8 @@ impl Theme {
             font_owned,
             list_font,
             column_dpi,
-            mono: fonts.mono.clone(),
+            own_list,
+            mono: usable(fonts.mono.as_ref(), true).cloned(),
         }
     }
 }
@@ -368,6 +455,7 @@ impl Drop for Theme {
         unsafe {
             for h in [
                 b.list_bg,
+                b.idle_bg,
                 b.window_bg,
                 b.panel_bg,
                 b.splitter,
@@ -416,6 +504,68 @@ fn message_font(dpi: u32) -> Option<LOGFONTW> {
 mod tests {
     use super::*;
     use sc_core::settings::COLOR_NAMES;
+
+    #[test]
+    fn what_goes_with_the_list_follows_the_users_colors() {
+        for p in [LIGHT, DARK] {
+            assert_eq!((p.list_dim, p.idle_bg), (p.text_dim, p.splitter));
+            assert_eq!(p.diff_text, p.list_text);
+        }
+        // White on black in the light theme: its gray and its pale bands stay behind.
+        let set = vec![("ListBg", 0x000000), ("ListText", 0xFFFFFF)];
+        let p = palette_with(LIGHT, &set);
+        assert_eq!(p.list_dim, colorref(0x999999), "readable on the list");
+        assert_eq!(
+            p.idle_bg,
+            colorref(0x333333),
+            "the cursor row without the keyboard"
+        );
+        assert_eq!(p.diff_text, LIGHT.list_text, "dark on the pale bands");
+        assert_eq!(p.text_dim, LIGHT.text_dim, "the bars keep theirs");
+        // Colors set by name stand.
+        let mut set = set;
+        set.extend([("TextDim", 0x123456), ("DiffAdded", 0x002000)]);
+        let p = palette_with(LIGHT, &set);
+        assert_eq!(p.list_dim, colorref(0x123456));
+        assert_eq!(p.diff_text, p.list_text);
+    }
+
+    #[test]
+    fn the_app_paints_the_cursor_row_in_colors_of_the_users() {
+        let own = |name| {
+            let colors = Colors {
+                light: vec![(name, 0x123456)],
+                dark: vec![],
+            };
+            Theme::styled(false, 96, &Fonts::default(), &colors).own_list
+        };
+        for name in ["ListBg", "ListText", "ActiveBg", "ActiveText"] {
+            assert!(own(name), "{name}");
+        }
+        assert!(!own("Marked"));
+        assert!(!Theme::new(false, 96).own_list && !Theme::new(true, 96).own_list);
+    }
+
+    #[test]
+    fn a_font_that_is_not_there_is_the_default_one() {
+        let f = |s| FontSpec::parse(s);
+        assert_eq!(usable(f("No Such Font Xyz,11").as_ref(), false), None);
+        assert_eq!(
+            usable(f("Arial,11").as_ref(), false),
+            f("Arial,11").as_ref()
+        );
+        assert_eq!(usable(f("Arial,11").as_ref(), true), None, "not monospace");
+        assert_eq!(
+            usable(f("Consolas,11").as_ref(), true),
+            f("Consolas,11").as_ref()
+        );
+        let fonts = Fonts {
+            list: f("No Such Font Xyz,20"),
+            mono: f("Arial,20"),
+        };
+        let t = Theme::styled(true, 96, &fonts, &Colors::default());
+        assert_eq!((t.list_font, t.column_dpi, &t.mono), (t.font, 96, &None));
+    }
 
     #[test]
     fn code_stays_readable_on_a_background_of_the_users() {

@@ -6,7 +6,7 @@ use super::Values;
 use super::frame::draft;
 use super::pages::note;
 use crate::dialog::{BUTTON, STATIC, TemplateItem, item_hwnd, set_item_text};
-use crate::theme::{DEFAULT_MONO, default_list_font, font_from, logfont, mono_font};
+use crate::theme::{DEFAULT_MONO, default_list_font, font_from, logfont, mono_font, usable};
 use crate::util::center_on_owner;
 use sc_core::settings::{FontSpec, Fonts};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -163,8 +163,9 @@ fn change(p: HWND, which: Which) {
     let dpi = unsafe { GetDpiForWindow(p) };
     let default = which.default(dpi);
     let now = draft(p, |d| which.of(&mut d.fonts).clone());
-    let start = now.unwrap_or_else(|| default.clone());
-    if let Some(font) = choose_font(p, &start, matches!(which, Which::Mono)) {
+    let fixed = matches!(which, Which::Mono);
+    let start = usable(now.as_ref(), fixed).unwrap_or(&default);
+    if let Some(font) = choose_font(p, start, fixed) {
         // The default chosen by hand is the default: the file holds what differs from it.
         set(p, which, (font != default).then_some(font));
     }
@@ -175,10 +176,12 @@ fn set(p: HWND, which: Which, font: Option<FontSpec>) {
     show(p, which, font.as_ref());
 }
 
-/// Names `font` (None: the default) in its sample, written in that font.
+/// Names `font` in its sample, written in that font; with none, or one that is not
+/// installed, the default, which is what the app shows then.
 fn show(p: HWND, which: Which, font: Option<&FontSpec>) {
     // SAFETY: valid HWND.
     let dpi = unsafe { GetDpiForWindow(p) };
+    let font = usable(font, matches!(which, Which::Mono));
     let named = font.cloned().unwrap_or_else(|| which.default(dpi));
     let drawn = FontSpec {
         size: named.size.min(SAMPLE_MAX),

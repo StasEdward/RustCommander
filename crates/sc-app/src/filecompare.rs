@@ -199,6 +199,9 @@ struct Colors {
     bg: COLORREF,
     text: COLORREF,
     dim: COLORREF,
+    /// Dim text on `bg`, and the text on the bands of the four below.
+    list_dim: COLORREF,
+    diff_text: COLORREF,
     status_bg: COLORREF,
     removed: COLORREF,
     added: COLORREF,
@@ -578,6 +581,8 @@ pub fn open(
             bg: p.list_bg,
             text: p.list_text,
             dim: p.text_dim,
+            list_dim: p.list_dim,
+            diff_text: p.diff_text,
             status_bg: p.status_bg,
             removed: p.diff_removed,
             added: p.diff_added,
@@ -985,10 +990,14 @@ unsafe fn paint_rows(
                         let Some(n) = line else {
                             continue;
                         };
-                        SetTextColor(mem, k.dim);
+                        let (dim, text) = match bg {
+                            Some(_) => (k.dim, k.diff_text),
+                            None => (k.list_dim, k.text),
+                        };
+                        SetTextColor(mem, dim);
                         let num: Vec<u16> = format!("{:>6} ", n + 1).encode_utf16().collect();
                         text_at(mem, x, cw, 0, y, &num);
-                        SetTextColor(mem, k.text);
+                        SetTextColor(mem, text);
                         let t = viewer::display_units_upto(&side.line(n), LINE_CHARS);
                         let from = left.min(t.len());
                         let to = (left + visible).min(t.len());
@@ -1009,7 +1018,7 @@ unsafe fn paint_rows(
                         if differs {
                             fill(mem, &band(x), k.changed);
                         }
-                        SetTextColor(mem, k.text);
+                        SetTextColor(mem, if differs { k.diff_text } else { k.text });
                         let line = hex_line(bytes, i);
                         text_at(mem, x, cw, 0, y, fit(&line, cols));
                         if !differs || line.is_empty() {

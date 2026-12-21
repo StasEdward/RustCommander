@@ -2405,11 +2405,17 @@ impl MainWindow {
         !self.dark.undoc_active() && self.theme.try_borrow().is_ok_and(|t| t.is_dark)
     }
 
-    /// Whether the app paints the cursor row of the lists and the lines between their
-    /// columns itself: with the dark theme wherever Windows does not paint them dark
-    /// (before Windows 11, or with the undocumented dark mode turned off).
-    fn own_rows(&self) -> bool {
+    /// Whether the app paints the lines between the columns of the lists itself: with the
+    /// dark theme wherever Windows does not paint them dark (before Windows 11, or with the
+    /// undocumented dark mode turned off).
+    fn own_lines(&self) -> bool {
         !self.dark.dark_list_rows() && self.theme.try_borrow().is_ok_and(|t| t.is_dark)
+    }
+
+    /// Whether the app paints the cursor row itself: there, and wherever the user has
+    /// chosen its colors or those of the list, which Windows would not use for it.
+    fn own_rows(&self) -> bool {
+        self.own_lines() || self.theme.try_borrow().is_ok_and(|t| t.own_list)
     }
 
     /// Places the list of panel `idx` in the panel's list area.
@@ -2431,7 +2437,8 @@ impl MainWindow {
                 true,
             );
         }
-        listview::fit_columns(list, self.theme.borrow().column_dpi, self.ext_after_name());
+        let column_dpi = self.theme.borrow().column_dpi;
+        listview::fit_columns(list, column_dpi, self.ext_after_name());
         self.sync_list_bars(idx);
     }
 
@@ -8011,7 +8018,7 @@ impl MainWindow {
         let cd = unsafe { &mut *(lparam.0 as *mut NMLVCUSTOMDRAW) };
         let stage = cd.nmcd.dwDrawStage;
         if stage == CDDS_PREPAINT {
-            let after = if self.own_rows() {
+            let after = if self.own_lines() {
                 CDRF_NOTIFYPOSTPAINT
             } else {
                 0
@@ -8020,7 +8027,7 @@ impl MainWindow {
         }
         // The lines between the columns, where Windows draws none on a dark list.
         if stage == CDDS_POSTPAINT {
-            if self.own_rows()
+            if self.own_lines()
                 && let Ok(theme) = self.theme.try_borrow()
             {
                 let list = cd.nmcd.hdr.hwndFrom;
@@ -8056,7 +8063,7 @@ impl MainWindow {
                 cd.clrText = match st.model.row(row) {
                     _ if st.model.is_marked(row) => pal.marked,
                     _ if cmp.is_some() => cmp.unwrap_or(pal.list_text),
-                    Some(Row::Entry(_, e)) if e.is_hidden() => pal.text_dim,
+                    Some(Row::Entry(_, e)) if e.is_hidden() => pal.list_dim,
                     _ => pal.list_text,
                 };
                 cd.clrTextBk = if self.drop_hover.get() == Some((idx, row)) {
@@ -8075,7 +8082,7 @@ impl MainWindow {
                     let (brush, color) = if focused {
                         (theme.brushes.active_bg, pal.active_bg)
                     } else {
-                        (theme.brushes.splitter, pal.splitter)
+                        (theme.brushes.idle_bg, pal.idle_bg)
                     };
                     if focused && cd.clrText == pal.list_text {
                         cd.clrText = pal.active_text;
@@ -8441,7 +8448,7 @@ fn cmp_color(state: Option<CmpState>, pal: &crate::theme::Palette) -> Option<COL
         CmpState::OnlyHere => Some(pal.cmp_only),
         CmpState::Newer => Some(pal.cmp_newer),
         CmpState::Differs => Some(pal.cmp_differs),
-        CmpState::Older => Some(pal.text_dim),
+        CmpState::Older => Some(pal.list_dim),
         CmpState::Same | CmpState::Pending => None,
     }
 }

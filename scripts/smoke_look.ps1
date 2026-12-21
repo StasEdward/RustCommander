@@ -36,6 +36,14 @@ public static IntPtr Focus(IntPtr h) {
   GUITHREADINFO g = new GUITHREADINFO(); g.cbSize = Marshal.SizeOf(g);
   GetGUIThreadInfo(tid, ref g); return g.hwndFocus;
 }
+public static string Pixel(IntPtr top, IntPtr h, int x, int y) {
+  RECT t, r; GetWindowRect(top, out t); GetWindowRect(h, out r);
+  using (Bitmap b = new Bitmap(t.R - t.L, t.B - t.T)) {
+    using (Graphics g = Graphics.FromImage(b)) { IntPtr dc = g.GetHdc(); PrintWindow(top, dc, 2); g.ReleaseHdc(dc); }
+    Color c = b.GetPixel(r.L - t.L + x, r.T - t.T + y); return String.Format("{0:X2}{1:X2}{2:X2}", c.R, c.G, c.B);
+  }
+}
+[DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
 public static void Shot(IntPtr h, string file) {
   RECT r; GetWindowRect(h, out r);
   using (Bitmap b = new Bitmap(r.R - r.L, r.B - r.T)) {
@@ -90,9 +98,9 @@ function Page($d) {
 function Section($d) { Field $d 701 }
 function Row($d) { [int][W.U]::SendMessageW((Item $d 700), 0x0188, [IntPtr]0, [IntPtr]0) }
 function CanApply($d) { [W.U]::IsWindowEnabled((Item $d 703)) }
-# The app with these sections in its INI, on a dark theme.
-function Start-App($look) {
-  "[Theme]`r`nMode=dark`r`n[Update]`r`nCheckAtStartup=0`r`n[LeftTabs]`r`nCount=1`r`nActive=0`r`nTab0=$t\p`r`n[RightTabs]`r`nCount=1`r`nActive=0`r`nTab0=$t\q`r`n$look" | Set-Content $ini -Encoding utf8
+# The app with these sections in its INI.
+function Start-App($look, $mode = 'dark') {
+  "[Theme]`r`nMode=$mode`r`n[Update]`r`nCheckAtStartup=0`r`n[LeftTabs]`r`nCount=1`r`nActive=0`r`nTab0=$t\p`r`n[RightTabs]`r`nCount=1`r`nActive=0`r`nTab0=$t\q`r`n$look" | Set-Content $ini -Encoding utf8
   $script:p = Start-Process $exe -PassThru
   Start-Sleep 2; $p.Refresh(); $script:main = $p.MainWindowHandle
   $script:l1 = [W.U]::FindWindowExW($main, [IntPtr]::Zero, 'SysListView32', $N)
@@ -187,12 +195,21 @@ try {
   Check 'and no dark colors' ($text -match '\[Colors\.Dark\]') 'False'
   Check 'but the light one' (Ini 'Colors.Light' 'ListBg') '#FFFFEE'
 
-  '3. lines that cannot be used'
+  '3. the cursor row in the colors of the user'
+  # Windows would paint it in its own; the light theme, where it always did.
+  Start-App "[Colors.Light]`r`nListBg=#000080`r`nListText=#FFFFFF`r`nActiveBg=#008080`r`n" 'light'
+  $s = [W.U]::GetDpiForWindow($main) / 96
+  Check 'the cursor row' ([W.U]::Pixel($main, $l1, 120 * $s, 34 * $s)) '008080'
+  Check 'the row below' ([W.U]::Pixel($main, $l1, 120 * $s, 54 * $s)) '000080'
+  Shot $main 'main-navy'
+  Stop-App
+
+  '4. lines that cannot be used'
   Start-App "[Fonts]`r`nList=No Such Font Xyz,11`r`nMono=Consolas,500`r`n[Colors.Dark]`r`nNope=#000000`r`nListBg=red`r`n"
   Check 'the app runs' $p.HasExited 'False'
   Check 'in the built-in background' (Back) '191919'
   Open-Config 2; $pg = Page $d
-  Check 'the page says what the INI says' (Field $pg 760) 'No Such Font Xyz, 11 pt - report.pdf'
+  Check 'a font that is not installed is the default font' (Field $pg 760) 'Segoe UI, 9 pt - report.pdf'
   Check 'a size of 500 is the default font' (Field $pg 763) 'Consolas, 10 pt - fn main() {}'
   Push $d 2; Stop-App
 } finally {

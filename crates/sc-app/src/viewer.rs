@@ -181,6 +181,8 @@ pub struct ViewerColors {
     pub heading: COLORREF,
     pub link: COLORREF,
     pub code_bg: COLORREF,
+    /// Dim text on `bg`.
+    pub list_dim: COLORREF,
 }
 
 /// What reading a file gives: its bytes, its size on disk, and how much of it they are.
@@ -1265,6 +1267,7 @@ pub fn open(owner: HWND, path: &WPath, theme: &Theme, dark: &DarkMode) -> Result
         heading: p.cmp_only,
         link: p.cmp_only,
         code_bg: code_bg(p),
+        list_dim: p.list_dim,
     };
     let mut viewer = Box::new(Viewer::new(path, colors, pending));
     viewer.mono = theme.mono.clone();
@@ -1521,7 +1524,7 @@ fn paint(v: &Viewer, hwnd: HWND) {
         // No file yet, or none to come: the window says which.
         let pending = v.pending.borrow().message();
         if let Some(text) = &pending {
-            SetTextColor(mem, c.dim);
+            SetTextColor(mem, c.list_dim);
             let text: Vec<u16> = text.encode_utf16().collect();
             let _ = TextOutW(mem, ORIGIN.x, ORIGIN.y, &text);
         }
@@ -1668,7 +1671,7 @@ fn paint_markdown_row(
             Ink::Text | Ink::Code => c.text,
             Ink::Heading => c.heading,
             Ink::Link => c.link,
-            Ink::Dim => c.dim,
+            Ink::Dim => c.list_dim,
         };
         let font = match (st.bold, st.italic) {
             (false, false) => v.font.get(),
@@ -2458,6 +2461,7 @@ mod tests {
             heading: COLORREF(0),
             link: COLORREF(0),
             code_bg: COLORREF(0),
+            list_dim: COLORREF(0),
         };
         let path = WPath::parse(&format!(r"C:\{name}")).unwrap();
         Viewer::new(&path, colors, Pending::Loading(Arc::new(Slot::default())))
