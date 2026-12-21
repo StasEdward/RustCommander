@@ -46,6 +46,8 @@ mod listview;
 #[cfg(windows)]
 mod menu;
 #[cfg(windows)]
+mod pack_dialog;
+#[cfg(windows)]
 mod programs;
 #[cfg(windows)]
 mod search;

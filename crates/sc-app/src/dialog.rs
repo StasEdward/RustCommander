@@ -71,6 +71,40 @@ pub fn password(
     Some(password)
 }
 
+/// Asks for the password of a new archive, twice; None on Cancel. Two that differ ask again.
+pub fn new_password(
+    owner: HWND,
+    dark: &DarkMode,
+    colors: DialogColors,
+) -> Option<sc_core::archive::Password> {
+    let mut prompt = "Password for the new archive:";
+    loop {
+        let mut first = input_impl(owner, dark, colors, "Password", prompt, "", None, true)?;
+        let again = input_impl(
+            owner,
+            dark,
+            colors,
+            "Password",
+            "The password again:",
+            "",
+            None,
+            true,
+        );
+        let Some(mut again) = again else {
+            zeroize::Zeroize::zeroize(&mut first);
+            return None;
+        };
+        let same = first == again && !first.is_empty();
+        let password = same.then(|| sc_core::archive::Password::new(&first));
+        zeroize::Zeroize::zeroize(&mut first);
+        zeroize::Zeroize::zeroize(&mut again);
+        if password.is_some() {
+            return password;
+        }
+        prompt = "The two were not the same (or empty). Password for the new archive:";
+    }
+}
+
 /// Asks for something secret (masked), with no window of ours behind it: in front of all.
 pub fn secret(dark: &DarkMode, colors: DialogColors, title: &str, prompt: &str) -> Option<String> {
     let none = HWND::default();

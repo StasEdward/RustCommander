@@ -64,6 +64,13 @@ RAR archives, the files of SSH servers, and consoles.
   swaps it in with `ReplaceFileW`, so a failure or Cancel leaves the original as it was.
   Overwriting an encrypted entry is always asked about: the new version is not encrypted.
   7z, tar and RAR stay read-only; attributes and properties inside a zip are refused.
+- **Packing (Alt+F5, Files > Pack...)** makes an archive of the marked files and folders (or
+  the one under the cursor): zip, 7z, tar, tar.gz, tar.bz2 or tar.xz, with a compression
+  level, a password for zip and 7z (AES-256; a 7z hides its names too) and "Move to the
+  archive". It runs like a copy, with progress, pause, cancel and the F2 queue. A new archive
+  is written beside its target and takes its name only when complete, so Cancel or an error
+  leaves nothing behind; Move deletes the originals only then. Into an existing zip the files
+  are added; an existing 7z or tar is replaced after a question.
 - **RAR archives** (RAR 1.3 to RAR 7, solid or not) open the same way, read-only, with the
   pure Rust `rars` decoder. Enter on any volume of a set (`x.part2.rar`, `x.r00`) opens the
   whole set; a file split across volumes shows once with its full size, and when a volume is
@@ -271,6 +278,7 @@ Pull requests get the same checks and build, with the exe attached to the run as
 | F4 | Edit file in the external editor |
 | Shift+F4 | New file: asks for a name, creates the file if needed, opens it in the editor |
 | F5 | Copy |
+| Alt+F5 | Pack into an archive |
 | F6 / Shift+F6 | Move / rename |
 | F7 | New folder |
 | F8, Del / Shift+Del | Delete to Recycle Bin / delete permanently (on a server: always permanently) |
@@ -363,12 +371,13 @@ Done:
 - Dark theme.
 - Browsing zip, 7z, tar and RAR archives, RAR volume sets, passwords of RAR, zip and 7z.
 - Writing into zip archives: copy, move, new folder, rename, delete, F4 save-back.
+- Packing new zip, 7z and tar archives (Alt+F5).
 - Folder compare and synchronization; file compare (text and hex).
 
 Planned or not done yet:
 - NTFS MFT/USN-based instant search index.
 - Configurable fonts, colors and hotkeys.
-- Writing into 7z and tar; packing new archives.
+- Writing into existing 7z and tar archives.
 - FTP, multi-rename, checksums.
 
 ## Code signing policy

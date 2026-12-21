@@ -70,9 +70,10 @@ pub enum Cmd {
     CutToClipboard,
     CopyToClipboard,
     PasteFromClipboard,
+    Pack,
 }
 
-const ALL: [Cmd; 43] = [
+const ALL: [Cmd; 44] = [
     Cmd::Attributes,
     Cmd::Properties,
     Cmd::CalcSpace,
@@ -116,6 +117,7 @@ const ALL: [Cmd; 43] = [
     Cmd::CutToClipboard,
     Cmd::CopyToClipboard,
     Cmd::PasteFromClipboard,
+    Cmd::Pack,
 ];
 
 impl Cmd {
@@ -143,6 +145,7 @@ const MENUS: &[(&str, &[Item])] = &[
             C(Cmd::Properties, "&Properties...\tAlt+Enter"),
             C(Cmd::CalcSpace, "Calculate &Occupied Space\tCtrl+L"),
             C(Cmd::CompareFiles, "Compare by &Content...\tCtrl+Shift+F3"),
+            C(Cmd::Pack, "Pac&k...\tAlt+F5"),
             Sep,
             C(Cmd::CutToClipboard, "Cu&t to Clipboard\tCtrl+X"),
             C(Cmd::CopyToClipboard, "Cop&y to Clipboard\tCtrl+C"),
@@ -310,6 +313,7 @@ fn cmd_name(cmd: Cmd) -> &'static str {
         Cmd::CompareFolders => "cm_CompareDirs",
         Cmd::SyncFolders => "cm_FileSync",
         Cmd::CompareFiles => "cm_CompareFilesByContent",
+        Cmd::Pack => "cm_PackFiles",
         Cmd::ButtonBar => "cm_VisButtonBar",
         Cmd::EditButtonBar => "cm_ButtonConfig",
         Cmd::ImportButtonBar => "cm_ImportButtonBar",

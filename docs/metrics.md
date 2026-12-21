@@ -216,3 +216,8 @@ Exe: 7,221,248 bytes before, 6,215,168 after (-13.9%), with no speed change beyo
 - Not measured: changes that take work away without a benchmark of their own: allocations per list cell and per panel row, footer and main window repaints, refreshes that find nothing new, layout during a splitter drag, settings saved on a worker, special folder icons on a worker, polling of removable volumes while not seen, the search and extraction buffers, temp copies kept within 1 GB, kept footer totals, the button bar's one glyph font, kept paint buffers in the viewer, file compare and console, console rows repainted only where output changed them, re-layout at most every 100 ms while a window is resized, and the zip catalogue kept between F3 opens.
 - The 25-folder rows: "before" is the same build with the shared look at the selected items switched off (each step then looks for itself, as before the change); a separate build of the commit before could not be made, the compiler crashed building it in a new folder.
 - The lanes of a same-volume move: renames into one folder from eight threads at once took 27 s for 4,000 files here, one thread 1-1.4 s. That, not the scan, was most of the 72 s above.
+
+## Archive passwords and packing (2026-12-21)
+Release exe, same profile: 6,331,904 bytes on `main` before, 6,740,480 bytes with passwords for
+zip and 7z and packing (Alt+F5): +408 KB, for AES and the zip AES encryption, the LZMA2/xz
+encoder of 7z and tar.xz, and the gzip and bzip2 encoders. Speeds of packing are not measured.
