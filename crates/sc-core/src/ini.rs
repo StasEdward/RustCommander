@@ -158,6 +158,19 @@ impl Ini {
         sec.index.clear();
     }
 
+    /// Removes a section with its header; nothing happens if there is none.
+    pub fn remove_section(&mut self, name: &str) {
+        let Some(at) = self.index.remove(&fold(name)) else {
+            return;
+        };
+        self.sections.remove(at);
+        for i in self.index.values_mut() {
+            if *i > at {
+                *i -= 1;
+            }
+        }
+    }
+
     fn section_mut(&mut self, name: &str) -> &mut Section {
         let idx = match self.index.get(&fold(name)) {
             Some(&i) => i,

@@ -13,7 +13,7 @@ pub mod conpty;
 mod keys;
 
 use crate::darkmode::DarkMode;
-use crate::theme::{Theme, rgb};
+use crate::theme::{Theme, mono_font, rgb};
 use crate::util::{clipboard_text, scale, set_clipboard_text, wide};
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -27,6 +27,7 @@ use alacritty_terminal::term::{
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
 use conpty::{Pty, Spec};
 use keys::{Mods, Mouse};
+use sc_core::settings::FontSpec;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Once;
@@ -301,6 +302,8 @@ struct View {
     size: Cell<Size>,
     scheme: Cell<Scheme>,
     dpi: Cell<u32>,
+    /// The monospace font the user chose; None: the default.
+    mono: RefCell<Option<FontSpec>>,
     /// Normal and bold.
     fonts: Cell<[HFONT; 2]>,
     cell: Cell<(i32, i32)>,
@@ -356,6 +359,7 @@ impl Terminal {
             size: Cell::new(size),
             scheme: Cell::new(Scheme::of(theme)),
             dpi: Cell::new(theme.dpi),
+            mono: RefCell::new(theme.mono.clone()),
             fonts: Cell::new([HFONT::default(); 2]),
             cell: Cell::new((8, 16)),
             focused: Cell::new(false),
@@ -437,7 +441,9 @@ impl Terminal {
     pub fn apply_theme(&self, theme: &Theme, dark: &DarkMode) {
         let v = &self.view;
         v.scheme.set(Scheme::of(theme));
-        if v.dpi.replace(theme.dpi) != theme.dpi {
+        let other_dpi = v.dpi.replace(theme.dpi) != theme.dpi;
+        let other_font = v.mono.replace(theme.mono.clone()) != theme.mono;
+        if other_dpi || other_font {
             v.make_fonts();
             v.fit();
         }
@@ -765,29 +771,9 @@ impl View {
     // ----- size and scrolling --------------------------------------------------------------
 
     fn make_fonts(&self) {
-        let height = -scale(13, self.dpi.get());
-        let make = |weight: i32| {
-            // SAFETY: plain font creation; deleted when replaced or in Drop.
-            unsafe {
-                CreateFontW(
-                    height,
-                    0,
-                    0,
-                    0,
-                    weight,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET,
-                    OUT_DEFAULT_PRECIS,
-                    CLIP_DEFAULT_PRECIS,
-                    CLEARTYPE_QUALITY,
-                    FIXED_PITCH.0 as u32 | FF_MODERN.0 as u32,
-                    w!("Consolas"),
-                )
-            }
-        };
-        let fonts = [make(FW_NORMAL.0 as i32), make(FW_BOLD.0 as i32)];
+        let mono = self.mono.borrow();
+        let make = |bold| mono_font(mono.as_ref(), self.dpi.get(), bold, false);
+        let fonts = [make(false), make(true)];
         self.delete_fonts();
         self.fonts.set(fonts);
         // SAFETY: the screen DC, released here with its font put back.
@@ -1700,6 +1686,7 @@ mod tests {
             size: Cell::new(size),
             scheme: Cell::new(scheme()),
             dpi: Cell::new(96),
+            mono: RefCell::new(None),
             fonts: Cell::new([HFONT::default(); 2]),
             cell: Cell::new((8, 16)),
             focused: Cell::new(false),

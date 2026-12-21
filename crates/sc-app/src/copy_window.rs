@@ -519,7 +519,9 @@ fn colors_of(theme: &Theme) -> DialogColors {
         dark: theme.is_dark,
         bg: p.status_bg,
         text: p.text,
-        edit_bg: p.list_bg,
+        edit_bg: p.panel_bg,
+        sel_bg: p.active_bg,
+        sel_text: p.active_text,
     }
 }
 
@@ -771,7 +773,7 @@ fn apply_colors(hwnd: HWND, st: &State, theme: &Theme, dark: &DarkMode) {
                     bar,
                     PBM_SETBKCOLOR,
                     Some(WPARAM(0)),
-                    Some(LPARAM(theme.palette.list_bg.0 as isize)),
+                    Some(LPARAM(theme.palette.panel_bg.0 as isize)),
                 );
                 SendMessageW(
                     bar,

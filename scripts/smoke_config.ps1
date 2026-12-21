@@ -134,7 +134,7 @@ try {
   Check 'the bar is there' ([W.U]::IsWindowVisible($bar)) 'True'
 
   Cmd $main 1028; $d = Dialog 'Configuration'; $list = Item $d 700
-  Check 'six sections' ([int][W.U]::SendMessageW($list, 0x018B, [IntPtr]0, [IntPtr]0)) 6
+  Check 'seven sections' ([int][W.U]::SendMessageW($list, 0x018B, [IntPtr]0, [IntPtr]0)) 7
   Check 'it opens on Layout' (Section $d) 'Layout'
   Check 'Apply waits for a change' (CanApply $d) 'False'
   Check 'the focus is on the list' ([W.U]::Focus($d) -eq $list) 'True'
@@ -142,14 +142,15 @@ try {
 
   # Down and Up through the list, over the heading.
   Key $list 0x28; Check 'Down: Display' (Section $d) 'Display'; Shot $d 'display'
+  Key $list 0x28; Check 'Down: Font' (Section $d) 'Font'; Shot $d 'font'
   Key $list 0x28; Check 'Down: Color' (Section $d) 'Color'; Shot $d 'color'
-  Key $list 0x28; Check 'Down: the heading keeps the highlight' (Row $d) 3
+  Key $list 0x28; Check 'Down: the heading keeps the highlight' (Row $d) 4
   Check 'the heading shows Edit/View' (Section $d) 'Edit/View'
   Check 'that page has the editor field' ((Item (Page $d) 740) -ne [IntPtr]::Zero) 'True'
   Shot $d 'operation'
-  Key $list 0x28; Check 'Down: on to Edit/View' "$(Row $d) $(Section $d)" '4 Edit/View'
+  Key $list 0x28; Check 'Down: on to Edit/View' "$(Row $d) $(Section $d)" '5 Edit/View'
   Key $list 0x28; Check 'Down: Updates' (Section $d) 'Updates'; Shot $d 'updates'
-  Key $list 0x26; Key $list 0x26; Check 'Up twice: the heading again, no bounce' "$(Row $d) $(Section $d)" '3 Edit/View'
+  Key $list 0x26; Key $list 0x26; Check 'Up twice: the heading again, no bounce' "$(Row $d) $(Section $d)" '4 Edit/View'
   Key $list 0x26; Check 'Up: Color' (Section $d) 'Color'
   Key $list 0x24; Check 'Home: Layout' (Section $d) 'Layout'
 
@@ -179,7 +180,7 @@ try {
   Check 'the hidden file is listed' (Rows $l1) ($rows + 1)
 
   # Color: to the light theme while the window is open.
-  Key $list 0x28; $pg = Page $d; $combo = Item $pg 730
+  Key $list 0x28; Key $list 0x28; $pg = Page $d; $combo = Item $pg 730
   [void][W.U]::SendMessageW($combo, 0x014E, [IntPtr]1, [IntPtr]0)
   [void][W.U]::SendMessageW($pg, 0x111, [IntPtr](0x10000 -bor 730), $combo)
   Check 'another theme: Apply is there' (CanApply $d) 'True'
@@ -203,7 +204,7 @@ try {
 
   # It opens where it was closed. Cancel takes nothing over.
   Cmd $main 1028; $d = Dialog 'Configuration'; $list = Item $d 700
-  Check 'it opens on the section it was closed on' "$(Row $d) $(Section $d)" '4 Edit/View'
+  Check 'it opens on the section it was closed on' "$(Row $d) $(Section $d)" '5 Edit/View'
   Check 'Enter kept the editor' (Field (Page $d) 740) 'write.exe'
   Key $list 0x28; $pg = Page $d
   Check 'updates are off' (Checked $pg 750) 'False'
