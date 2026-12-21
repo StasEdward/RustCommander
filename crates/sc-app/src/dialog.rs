@@ -1,6 +1,7 @@
 //! Small modal text-input dialog (target path for F5/F6, new name, new folder name),
 //! built from an in-memory template and themed like the main window.
 
+use crate::config_dialog::Values;
 use crate::darkmode::DarkMode;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -346,26 +347,13 @@ const CHECKS: [(i32, i32); 6] = [
     (ID_UPDATES, ID_L_UPDATES),
 ];
 
-/// Values edited in the settings dialog.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SettingsValues {
-    pub theme_mode: sc_core::settings::ThemeMode,
-    pub undocumented_dark_mode: bool,
-    pub editor: String,
-    pub show_hidden: bool,
-    pub show_system: bool,
-    pub special_folder_icons: bool,
-    pub ext_after_name: bool,
-    pub check_updates: bool,
-}
-
 struct SettingsState<'a> {
     dark: &'a DarkMode,
     colors: DialogColors,
-    values: SettingsValues,
+    values: Values,
     bg_brush: HBRUSH,
     edit_brush: HBRUSH,
-    result: Option<SettingsValues>,
+    result: Option<Values>,
 }
 
 /// Modal settings dialog. Returns the new values, or None if cancelled.
@@ -373,8 +361,8 @@ pub fn settings(
     owner: HWND,
     dark: &DarkMode,
     colors: DialogColors,
-    values: SettingsValues,
-) -> Option<SettingsValues> {
+    values: Values,
+) -> Option<Values> {
     // SAFETY: CreateSolidBrush has no preconditions; brushes are deleted below.
     let (bg_brush, edit_brush) = unsafe {
         (
@@ -674,24 +662,19 @@ unsafe fn settings_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: L
                     let theme_mode = MODES
                         .get(sel.max(0) as usize)
                         .map_or(st.values.theme_mode, |m| m.0);
-                    let edit = item_hwnd(dlg, ID_EDITOR);
-                    let len = GetWindowTextLengthW(edit).max(0) as usize;
-                    let mut buf = vec![0u16; len + 1];
-                    let n = GetWindowTextW(edit, &mut buf).max(0) as usize;
-                    let editor = String::from_utf16_lossy(&buf[..n]).trim().to_string();
-                    st.result = Some(SettingsValues {
+                    let editor = crate::config_dialog::editor_from(&crate::copy_dialog::text_of(
+                        item_hwnd(dlg, ID_EDITOR),
+                    ));
+                    st.result = Some(Values {
                         theme_mode,
                         undocumented_dark_mode: checked(ID_UNDOC),
-                        editor: if editor.is_empty() {
-                            sc_core::settings::DEFAULT_EDITOR.to_string()
-                        } else {
-                            editor
-                        },
+                        editor,
                         show_hidden: checked(ID_HIDDEN),
                         show_system: checked(ID_SYSTEM),
                         special_folder_icons: checked(ID_SPECIAL),
                         ext_after_name: checked(ID_EXT_AFTER),
                         check_updates: checked(ID_UPDATES),
+                        show_button_bar: st.values.show_button_bar,
                     });
                     let _ = EndDialog(dlg, 1);
                     1

@@ -866,12 +866,15 @@ impl MainWindow {
 
     /// Shows or hides the bar.
     pub(super) fn toggle_bar(&self) {
-        {
-            let mut s = self.settings.borrow_mut();
-            s.show_button_bar = !s.show_button_bar;
-        }
-        self.layout();
+        let shown = self.settings.borrow().show_button_bar;
+        self.set_bar_shown(!shown);
         self.save_settings_soon(); // a failure is shown when it is known
+    }
+
+    /// Shows the bar or hides it, and lays the window out for that.
+    pub(super) fn set_bar_shown(&self, shown: bool) {
+        self.settings.borrow_mut().show_button_bar = shown;
+        self.layout();
     }
 
     /// The button editor.

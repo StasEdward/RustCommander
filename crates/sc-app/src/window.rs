@@ -14,6 +14,7 @@
 
 mod bar;
 mod clipboard;
+mod config;
 mod console;
 mod drag;
 mod server;
@@ -5107,63 +5108,6 @@ impl MainWindow {
                 self.invalidate_chrome(idx);
             }
         }
-    }
-
-    /// Ctrl+, : settings window.
-    fn show_settings(&self) {
-        let current = {
-            let s = self.settings.borrow();
-            dialog::SettingsValues {
-                theme_mode: s.theme_mode,
-                undocumented_dark_mode: s.undocumented_dark_mode,
-                editor: s.editor.clone(),
-                show_hidden: s.show_hidden,
-                show_system: s.show_system,
-                special_folder_icons: s.special_folder_icons,
-                ext_after_name: s.ext_after_name,
-                check_updates: s.update.check_at_startup,
-            }
-        };
-        let colors = self.dialog_colors();
-        let Some(new) = dialog::settings(self.hwnd(), &self.dark, colors, current.clone()) else {
-            return;
-        };
-        if new == current {
-            return;
-        }
-        {
-            let mut s = self.settings.borrow_mut();
-            s.theme_mode = new.theme_mode;
-            s.undocumented_dark_mode = new.undocumented_dark_mode;
-            s.editor = new.editor.clone();
-            s.show_hidden = new.show_hidden;
-            s.show_system = new.show_system;
-            s.special_folder_icons = new.special_folder_icons;
-            s.ext_after_name = new.ext_after_name;
-            s.update.check_at_startup = new.check_updates;
-        }
-        if new.theme_mode != current.theme_mode {
-            self.refresh_theme(true);
-            self.invalidate_chrome(0);
-            self.invalidate_chrome(1);
-        }
-        if (new.show_hidden, new.show_system) != (current.show_hidden, current.show_system) {
-            self.apply_hide_attrs();
-        }
-        if new.special_folder_icons != current.special_folder_icons {
-            for panel in &self.panels {
-                listview::invalidate(panel.list());
-            }
-        }
-        if new.ext_after_name != current.ext_after_name {
-            let dpi = self.dpi();
-            for panel in &self.panels {
-                listview::fit_columns(panel.list(), dpi, new.ext_after_name);
-                listview::invalidate(panel.list());
-                listview::invalidate_header(panel.list());
-            }
-        }
-        self.save_settings_soon(); // a failure is shown when it is known
     }
 
     fn show_about(&self) {
