@@ -159,7 +159,11 @@ try {
   Label $pg 711
   Check 'a click on the text turns the box over' (Checked $pg 710) 'False'
   Check 'Apply is there for it' (CanApply $d) 'True'
-  Key $list 0x09; Check 'Tab: from the list into the page' ([W.U]::Focus($d) -eq (Item $pg 710)) 'True'
+  $box = Item $pg 710
+  Key $list 0x09; Check 'Tab: from the list into the page' ([W.U]::Focus($d) -eq $box) 'True'
+  Key $box 0x20; Check 'Space on the box turns it over' (Checked $pg 710) 'True'
+  Check 'as applied again: nothing for Apply' (CanApply $d) 'False'
+  Key $box 0x20; Check 'Space again: unchecked, and Apply is there' "$(Checked $pg 710) $(CanApply $d)" 'False True'
   $apply = Item $d 703
   for ($i = 0; $i -lt 6 -and [W.U]::Focus($d) -ne $apply; $i++) { Key ([W.U]::Focus($d)) 0x09 }
   Check 'Tab reaches Apply' ([W.U]::Focus($d) -eq $apply) 'True'
@@ -193,29 +197,34 @@ try {
   Check 'the field shows the default editor' (Field $pg 740) 'notepad.exe'
   Check 'and Apply has nothing left' (CanApply $d) 'False'
   Shot $d 'editview-light'
-  SetField $pg 740 'write.exe'; Push $d 1
-  Check 'OK closes the window' ([W.U]::IsWindow($d)) 'False'
+  # Enter typed in a field of a page is the frame's OK.
+  SetField $pg 740 'write.exe'; Key (Item $pg 740) 0x0D; Start-Sleep -Milliseconds 400
+  Check 'Enter in a field of a page closes the window as OK' ([W.U]::IsWindow($d)) 'False'
 
   # It opens where it was closed. Cancel takes nothing over.
   Cmd $main 1028; $d = Dialog 'Configuration'; $list = Item $d 700
   Check 'it opens on the section it was closed on' "$(Row $d) $(Section $d)" '4 Edit/View'
-  Check 'OK kept the editor' (Field (Page $d) 740) 'write.exe'
+  Check 'Enter kept the editor' (Field (Page $d) 740) 'write.exe'
   Key $list 0x28; $pg = Page $d
   Check 'updates are off' (Checked $pg 750) 'False'
   Label $pg 755; Check 'checked' (Checked $pg 750) 'True'
-  Push $d 2
-  Check 'Cancel closes the window' ([W.U]::IsWindow($d)) 'False'
+  # Esc typed in a control of a page is the frame's Cancel.
+  Key (Item $pg 750) 0x1B; Start-Sleep -Milliseconds 400
+  Check 'Esc in a page closes the window' ([W.U]::IsWindow($d)) 'False'
   Cmd $main 1028; $d = Dialog 'Configuration'
-  Check 'Cancel left the box as it was' (Checked (Page $d) 750) 'False'
+  Check 'Esc left the box as it was' (Checked (Page $d) 750) 'False'
   Push $d 2
+  Check 'the Cancel button closes the window' ([W.U]::IsWindow($d)) 'False'
 
-  Start-Sleep -Milliseconds 800
+  # The program ends as its user ends it; then the INI has what was applied.
+  Check 'still running' $p.HasExited 'False'
+  [void]$p.CloseMainWindow(); [void]$p.WaitForExit(5000)
+  Check 'it ended' $p.HasExited 'True'
   Check 'the theme is saved' (Ini 'Theme' 'Mode').ToLower() 'light'
   Check 'hidden files are saved' (Ini 'Panels' 'ShowHidden') '1'
   Check 'the editor is saved' (Ini 'Tools' 'Editor') 'write.exe'
   Check 'the hidden bar is saved' (Ini 'ButtonBar' 'Show') '0'
   Check 'the update check is as it was' (Ini 'Update' 'CheckAtStartup') '0'
-  Check 'still running' $p.HasExited 'False'
 } finally {
   if (-not $p.HasExited) { [void]$p.CloseMainWindow(); if (-not $p.WaitForExit(4000)) { $p.Kill() } }
   if ($hadIni) { Move-Item "$ini.bak" $ini -Force } else { Remove-Item $ini -ErrorAction SilentlyContinue }

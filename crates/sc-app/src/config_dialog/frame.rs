@@ -301,6 +301,13 @@ fn init(dlg: HWND) {
         (page.init)(*hwnd);
         (page.load)(*hwnd, &values);
     }
+    if !all_made(&pages) {
+        // SAFETY: valid dialog HWND; ending it here is allowed, it closes once this returns.
+        unsafe {
+            let _ = EndDialog(dlg, 0);
+        }
+        return;
+    }
     let start = with(dlg, |st| {
         st.pages = pages;
         st.section
@@ -323,6 +330,12 @@ fn init(dlg: HWND) {
         let _ = EnableWindow(item_hwnd(dlg, ID_APPLY), false);
         let _ = SetFocus(Some(list));
     }
+}
+
+/// Whether every page was made. A page that was not would read as "every box unchecked, no
+/// editor", and OK would take that over into the settings: such a window is not shown.
+fn all_made(pages: &[HWND]) -> bool {
+    pages.iter().all(|page| !page.is_invalid())
 }
 
 /// Gives every control its theme for the colours in the state. `again`: the window was in
@@ -505,8 +518,9 @@ fn retheme(dlg: HWND, colors: DialogColors) {
         old
     });
     theme_all(dlg, true);
-    // SAFETY: valid HWND. The old brushes are no longer in the state, and what was painted
-    // with them is painted anew before they go.
+    // SAFETY: valid HWND. The old brushes are no longer in the state, so nothing is handed
+    // them again: a control asks for its brush each time it paints, and the repaint asked
+    // for here gets the new ones.
     unsafe {
         let _ = RedrawWindow(
             Some(dlg),
@@ -517,5 +531,21 @@ fn retheme(dlg: HWND, colors: DialogColors) {
         for b in old {
             let _ = DeleteObject(HGDIOBJ(b.0));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_with_a_page_missing_is_not_shown() {
+        // A page that was not made would read as "every box unchecked, no editor", and OK
+        // would take that over into the settings.
+        let made = HWND(std::ptr::without_provenance_mut(1));
+        assert!(all_made(&[made; PAGES.len()]));
+        let mut pages = [made; PAGES.len()];
+        pages[3] = HWND::default();
+        assert!(!all_made(&pages));
     }
 }
