@@ -100,7 +100,7 @@ pub struct JobSpec {
     /// The archive the sources live in, for F5 from inside an archive (read-only: a move
     /// is refused).
     pub source_archive: Option<WPath>,
-    /// The password for `source_archive` (encrypted RAR names or files).
+    /// The password for `source_archive` (encrypted names or files of RAR, zip or 7z).
     pub password: Option<crate::archive::Password>,
     /// The target is inside this zip archive (F5/F6 into it); with `source_archive` the
     /// same archive, a copy or move within it.
@@ -4662,6 +4662,79 @@ mod tests {
         );
     }
 
+    /// A 7z of three files whose data is encrypted with "secret" (names are not).
+    fn encrypted_7z(t: &Tmp) -> std::path::PathBuf {
+        use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
+        let p = t.path("enc.7z");
+        let mut a = sevenz_rust2::ArchiveWriter::create(&p).unwrap();
+        a.set_content_methods(vec![
+            AesEncoderOptions::new("secret".into()).into(),
+            Lzma2Options::default().into(),
+        ]);
+        a.set_encrypt_header(false);
+        for n in ["a.txt", "b.txt", "c.txt"] {
+            let data = format!("{n} ").repeat(500).into_bytes();
+            let entry = sevenz_rust2::ArchiveEntry::new_file(n);
+            a.push_archive_entry(entry, Some(std::io::Cursor::new(data)))
+                .unwrap();
+        }
+        a.finish().unwrap();
+        p
+    }
+
+    #[test]
+    fn sevenz_job_wrong_password_asks_and_skip_leaves_the_rest_asked_too() {
+        let t = Tmp::new("7z_wrong_skip");
+        let p = encrypted_7z(&t);
+        t.dir("dst");
+        let mut asked = Vec::new();
+        let out = run(
+            rar_spec(&p, &["a.txt", "b.txt", "c.txt"], t.w("dst"), Some("wrong")),
+            |h, ev| {
+                if let JobEvent::Error(e) = ev {
+                    asked.push(e.hresult);
+                    h.answer_error(ErrorAnswer::Skip);
+                }
+            },
+        );
+        let wrong = crate::archive::E_WRONG_PASSWORD_OR_DAMAGED;
+        assert_eq!(asked.first(), Some(&wrong), "{:?}", out.summary);
+        assert!(
+            out.summary.failed.iter().all(|f| f.1 == wrong),
+            "nothing said to be damaged: {:?}",
+            out.summary
+        );
+        assert_eq!(out.summary.files_copied, 0);
+    }
+
+    #[test]
+    fn sevenz_job_wrong_password_retry_with_new() {
+        let t = Tmp::new("7z_wrong_retry");
+        let p = encrypted_7z(&t);
+        t.dir("dst");
+        let mut asked = Vec::new();
+        let out = run(
+            rar_spec(&p, &["a.txt", "b.txt", "c.txt"], t.w("dst"), Some("wrong")),
+            |h, ev| {
+                if let JobEvent::Error(e) = ev {
+                    asked.push(e.hresult);
+                    h.answer_error(ErrorAnswer::RetryWith(crate::archive::Password::new(
+                        "secret",
+                    )));
+                }
+            },
+        );
+        assert_eq!(
+            asked,
+            vec![crate::archive::E_WRONG_PASSWORD_OR_DAMAGED],
+            "{:?}",
+            out.summary
+        );
+        assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        assert_eq!(out.summary.files_copied, 3);
+        let b = std::fs::read_to_string(t.path("dst\\b.txt")).unwrap();
+        assert!(b.starts_with("b.txt b.txt"));
+    }
     // ----- nested sources -----
 
     #[test]

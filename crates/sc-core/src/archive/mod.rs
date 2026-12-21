@@ -76,6 +76,76 @@ impl Password {
     }
 }
 
+/// The bytes to try as a zip password, the first first. Zip keeps no word on how its
+/// password was encoded: UTF-8 (what this app and newer tools write), then, for a password
+/// beyond ASCII, the ANSI and the OEM code pages of Windows, which older tools used.
+pub fn zip_passwords(password: &Password) -> Vec<Vec<u8>> {
+    let utf8 = password.bytes().to_vec();
+    let mut out = vec![utf8.clone()];
+    let Ok(text) = std::str::from_utf8(&utf8) else {
+        return out;
+    };
+    if text.is_ascii() {
+        return out;
+    }
+    for code_page in windows_code_pages() {
+        if let Some(bytes) = encoded(text, code_page)
+            && !out.contains(&bytes)
+        {
+            out.push(bytes);
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn windows_code_pages() -> [u32; 2] {
+    use windows::Win32::Globalization::{GetACP, GetOEMCP};
+    // SAFETY: no preconditions.
+    unsafe { [GetACP(), GetOEMCP()] }
+}
+
+#[cfg(not(windows))]
+fn windows_code_pages() -> [u32; 0] {
+    []
+}
+
+/// `text` in the code page `code_page`, or None if some character is not in it.
+#[cfg(windows)]
+pub fn encoded(text: &str, code_page: u32) -> Option<Vec<u8>> {
+    use windows::Win32::Globalization::{WC_NO_BEST_FIT_CHARS, WideCharToMultiByte};
+    const CP_UTF8: u32 = 65001;
+    if code_page == CP_UTF8 {
+        return Some(text.as_bytes().to_vec());
+    }
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let mut lost = windows::core::BOOL(0);
+    // SAFETY: the buffers live for the calls; the first call only measures.
+    unsafe {
+        let len = WideCharToMultiByte(
+            code_page,
+            WC_NO_BEST_FIT_CHARS,
+            &wide,
+            None,
+            None,
+            Some(&mut lost),
+        );
+        if len <= 0 || lost.as_bool() {
+            return None;
+        }
+        let mut out = vec![0u8; len as usize];
+        let n = WideCharToMultiByte(
+            code_page,
+            WC_NO_BEST_FIT_CHARS,
+            &wide,
+            Some(&mut out),
+            None,
+            Some(&mut lost),
+        );
+        (n == len && !lost.as_bool()).then_some(out)
+    }
+}
+
 impl PartialEq for Password {
     fn eq(&self, other: &Password) -> bool {
         self.bytes() == other.bytes()
@@ -95,7 +165,7 @@ pub fn error_text(hr: i32) -> Option<&'static str> {
     Some(match hr {
         E_NOT_ARCHIVE => "Not an archive, or a format that is not supported",
         E_UNSUPPORTED => "The archive uses a compression method that is not supported",
-        E_ENCRYPTED => "Encrypted archives are not supported yet",
+        E_ENCRYPTED => "This kind of encryption is not supported",
         E_DAMAGED => "The archive is damaged",
         E_READ_ONLY => "Archives are read-only",
         E_CHANGED => "The archive changed on disk; open it again",

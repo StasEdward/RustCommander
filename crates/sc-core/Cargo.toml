@@ -13,9 +13,9 @@ memchr = "2"
 bzip2 = "0.6"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz"] }
-sevenz-rust2 = { version = "=0.25", default-features = false, features = ["bzip2", "deflate"] }
+sevenz-rust2 = { version = "=0.25", default-features = false, features = ["aes256", "bzip2", "deflate"] }
 tar = { version = "0.4", default-features = false }
-zip = { version = "9", default-features = false, features = ["deflate-flate2", "deflate64", "bzip2", "lzma", "xz"] }
+zip = { version = "9", default-features = false, features = ["aes-crypto", "deflate-flate2", "deflate64", "bzip2", "lzma", "xz"] }
 # RAR 1.3-7 (read, volumes, RAR4/RAR5 encryption), pure Rust; no writer.
 rars = { version = "0.13.3", default-features = false, features = ["encryption"] }
 zeroize = "1"
@@ -28,7 +28,7 @@ similar = { version = "3.2.1", default-features = false, features = ["std"] }
 # Writing RAR only for tests and the archive_bench example (not in the exe).
 rars = { version = "0.13.3", default-features = false, features = ["encryption", "write"] }
 lzma-rust2 = { version = "0.25", features = ["encoder"] }
-sevenz-rust2 = { version = "=0.25", default-features = false, features = ["compress"] }
+sevenz-rust2 = { version = "=0.25", default-features = false, features = ["compress", "aes256"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [

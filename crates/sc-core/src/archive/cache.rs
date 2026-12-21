@@ -19,7 +19,7 @@ pub const ROOM: usize = 1_000_000;
 
 /// The index of the archive at `path`: cached if its files are unchanged (and, for
 /// encrypted names, the password is the same), else built on the caller's thread,
-/// outside the cache lock. `password` matters only for RAR.
+/// outside the cache lock. `password` matters for RAR and 7z with encrypted names.
 pub fn index_for(
     path: &WPath,
     password: Option<&Password>,

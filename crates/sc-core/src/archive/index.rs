@@ -51,7 +51,7 @@ pub struct IndexEntry {
     /// Boxed: nearly no entry is a link, and an index holds one of these for every file
     /// of the archive.
     pub link: Option<Box<LinkKind>>,
-    /// The entry's data is encrypted: extracting it gives `E_ENCRYPTED`.
+    /// The entry's data is encrypted: extracting it needs the archive's password.
     pub encrypted: bool,
 }
 
@@ -241,8 +241,8 @@ impl ArchiveIndex {
 
 /// Reads the archive's catalogue and builds its index. Errors are archive HRESULTs
 /// (`E_NOT_ARCHIVE`, `E_DAMAGED`, `E_ENCRYPTED`, the password and volume codes) or Win32
-/// HRESULTs for I/O failures. `password` matters only for RAR. A panic in a reader (a bug
-/// a hostile archive can reach) is reported as damage.
+/// HRESULTs for I/O failures. `password` matters for RAR and 7z, whose names can be
+/// encrypted. A panic in a reader (a bug a hostile archive can reach) is reported as damage.
 pub fn build_index(
     path: &WPath,
     password: Option<&super::Password>,
@@ -282,9 +282,15 @@ fn build_unguarded(
         index.missing_volume = info.missing_volume;
         return Ok(index);
     }
+    if format == Format::SevenZ {
+        let (raw, names_encrypted) = super::sevenz_reader::read_7z(path, password, cancel)?;
+        let mut index = from_raw(format, raw);
+        index.stamp = vec![(path.clone(), stamp)];
+        index.headers_encrypted = names_encrypted;
+        return Ok(index);
+    }
     let raw = match format {
         Format::Zip => super::zip_reader::read_zip(path, format, cancel)?,
-        Format::SevenZ => super::sevenz_reader::read_7z(path, format, cancel)?,
         _ => super::tar_reader::read_tar(path, format, cancel)?,
     };
     let mut index = from_raw(format, raw);

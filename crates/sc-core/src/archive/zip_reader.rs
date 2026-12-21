@@ -8,6 +8,9 @@ use crate::path::WPath;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Flag bit 6 of a zip entry: PKWARE's strong encryption.
+pub(crate) const STRONG_ENCRYPTION: u16 = 0x40;
+
 /// Longest symbolic-link target text we read from an entry.
 const MAX_LINK_TEXT: u64 = 4096;
 
@@ -44,7 +47,8 @@ pub(crate) fn read_zip(
                 f.size(),
                 mtime,
                 windows_attrs(f.unix_mode(), f.external_attributes()),
-                f.encrypted(),
+                // PKWARE's strong encryption (flag bit 6) is not read: no password helps.
+                f.encrypted() && f.flags().as_u16() & STRONG_ENCRYPTION == 0,
             )
         };
         let kind = if is_dir {
