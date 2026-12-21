@@ -255,6 +255,7 @@ unsafe fn dlg_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
     unsafe {
         if msg == WM_INITDIALOG {
             SetWindowLongPtrW(dlg, GWLP_USERDATA, lparam.0);
+            crate::util::center_on_owner(dlg);
             init(dlg);
             return 0; // focus set ourselves
         }

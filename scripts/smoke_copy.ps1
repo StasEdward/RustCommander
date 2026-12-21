@@ -180,7 +180,9 @@ try {
   $q = Find $p { param($h) [CU]::IsWindowVisible($h) -and [CU]::Text($h) -eq 'File exists' } 10000
   Check ($q -ne [IntPtr]::Zero) 'conflict dialog appeared'
   if ($q -ne [IntPtr]::Zero) { Click $q 625 }   # Skip all
-  $sum = Find $p { param($h) [CU]::IsWindowVisible($h) -and [CU]::Text($h) -eq 'Copy finished' } 15000
+  # Files skipped by the user's own answer do not keep a summary window open.
+  $sum = Find $p { param($h) [CU]::IsWindowVisible($h) -and [CU]::Text($h) -eq 'Copy finished' } 3000
+  Check ($sum -eq [IntPtr]::Zero) 'no summary window after Skip all'
   if ($sum -ne [IntPtr]::Zero) { Click $sum 2; [void](WaitGone $sum 3000) }
   Start-Sleep -Milliseconds 500
   $changed = 0; Get-ChildItem "$t\d1" -Recurse -File | ForEach-Object { if ($before[$_.FullName] -ne "$($_.Length)|$($_.LastWriteTimeUtc.Ticks)") { $changed++ } }

@@ -346,6 +346,7 @@ unsafe fn dlg_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
     unsafe {
         if msg == WM_INITDIALOG {
             SetWindowLongPtrW(dlg, GWLP_USERDATA, lparam.0);
+            crate::util::center_on_owner(dlg);
             OPEN_DIALOG.with(|d| d.set(dlg.0 as isize));
             let st = &*(lparam.0 as *const State);
             let init = st.init;

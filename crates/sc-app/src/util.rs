@@ -1,13 +1,22 @@
 //! Small helpers shared by the UI modules.
 
-use windows::Win32::Foundation::{FILETIME, HINSTANCE, SYSTEMTIME};
-use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, HBITMAP, HDC, HGDIOBJ,
-    SelectObject,
+use std::cell::Cell;
+use windows::Win32::Foundation::{
+    FILETIME, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SYSTEMTIME, WPARAM,
 };
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetMonitorInfoW, HBITMAP,
+    HDC, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, SelectObject,
+};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Controls::{LIM_LARGE, LIM_SMALL, LVITEMW, LoadIconMetric};
-use windows::Win32::UI::WindowsAndMessaging::{HICON, MB_ICONERROR, MB_OK, MessageBoxW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, GW_OWNER, GetClassNameW, GetWindow, GetWindowRect, HCBT_ACTIVATE, HHOOK, HICON,
+    IsIconic, MB_ICONERROR, MB_OK, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MessageBoxW,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx,
+    WH_CBT,
+};
 use windows::core::{PCWSTR, w};
 
 /// UTF-16, NUL-terminated copy of `s` for Win32 calls.
@@ -62,6 +71,138 @@ pub fn loword(v: usize) -> u32 {
 
 pub fn hiword(v: usize) -> u32 {
     ((v >> 16) & 0xFFFF) as u32
+}
+
+/// Where a window of `size` goes to sit in the middle of `over`, `offset` pixels further
+/// down and right, without leaving `area` (the work area of the monitor). A window larger
+/// than the area keeps its top left corner in it, where the title bar is.
+pub fn centered(over: RECT, size: (i32, i32), offset: i32, area: RECT) -> (i32, i32) {
+    let along = |from: i32, to: i32, size: i32, lo: i32, hi: i32| {
+        (from + (to - from - size) / 2 + offset)
+            .min(hi - size)
+            .max(lo)
+    };
+    (
+        along(over.left, over.right, size.0, area.left, area.right),
+        along(over.top, over.bottom, size.1, area.top, area.bottom),
+    )
+}
+
+/// Moves `hwnd` to the middle of `over`, shifted down and right by `offset` pixels and kept
+/// on the monitor of `over`. A minimized `over` has no place to go by: `hwnd` stays.
+pub fn center_over(hwnd: HWND, over: HWND, offset: i32) {
+    let (mut a, mut b) = (RECT::default(), RECT::default());
+    let mut monitor = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: valid HWNDs (or none: the calls fail and nothing moves) and out structures
+    // that live for the calls.
+    unsafe {
+        if IsIconic(over).as_bool()
+            || GetWindowRect(over, &mut a).is_err()
+            || GetWindowRect(hwnd, &mut b).is_err()
+            || !GetMonitorInfoW(
+                MonitorFromWindow(over, MONITOR_DEFAULTTONEAREST),
+                &mut monitor,
+            )
+            .as_bool()
+        {
+            return;
+        }
+        let size = (b.right - b.left, b.bottom - b.top);
+        let (x, y) = centered(a, size, offset, monitor.rcWork);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Moves a dialog to the middle of the window that owns it: the place every dialog of the
+/// app opens at. Called from WM_INITDIALOG. Without an owner it stays where Windows put it.
+pub fn center_on_owner(dlg: HWND) {
+    // SAFETY: valid HWND.
+    if let Ok(owner) = unsafe { GetWindow(dlg, GW_OWNER) } {
+        center_over(dlg, owner, 0);
+    }
+}
+
+thread_local! {
+    /// The hook of a message box that has not come up yet, and the window it is to be
+    /// centred over.
+    static BOX_TO_CENTER: Cell<Option<(isize, isize)>> = const { Cell::new(None) };
+}
+
+/// `MessageBoxW`, in the middle of `owner` instead of the middle of the screen, where
+/// Windows puts it. Windows gives no way to say where a message box goes: a hook of this
+/// thread moves it as it is activated for the first time, and is gone again then.
+///
+/// # Safety
+/// As `MessageBoxW`: `text` and `caption` are NUL-terminated and live for the call.
+pub unsafe fn message_box(
+    owner: Option<HWND>,
+    text: PCWSTR,
+    caption: PCWSTR,
+    style: MESSAGEBOX_STYLE,
+) -> MESSAGEBOX_RESULT {
+    forget_box_hook();
+    // SAFETY: the hook is of this thread only and is taken off below at the latest; the
+    // strings are the caller's, as for MessageBoxW.
+    unsafe {
+        if let Some(owner) = owner
+            && let Ok(hook) = SetWindowsHookExW(WH_CBT, Some(box_hook), None, GetCurrentThreadId())
+        {
+            BOX_TO_CENTER.set(Some((hook.0 as isize, owner.0 as isize)));
+        }
+        let result = MessageBoxW(owner, text, caption, style);
+        // The box did not come up (no memory, say): the hook is still there.
+        forget_box_hook();
+        result
+    }
+}
+
+/// Takes the hook of `message_box` off, if it is on.
+fn forget_box_hook() {
+    if let Some((hook, _)) = BOX_TO_CENTER.take() {
+        // SAFETY: the hook `message_box` set on this thread.
+        unsafe {
+            let _ = UnhookWindowsHookEx(HHOOK(hook as _));
+        }
+    }
+}
+
+/// The hook of `message_box`: the first dialog of `owner` to be activated is its box.
+unsafe extern "system" fn box_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    crate::crash::guard((), || {
+        if code != HCBT_ACTIVATE as i32 {
+            return;
+        }
+        let Some((_, owner)) = BOX_TO_CENTER.get() else {
+            return;
+        };
+        let (hwnd, owner) = (HWND(wparam.0 as _), HWND(owner as _));
+        let mut class = [0u16; 16];
+        // SAFETY: the window being activated, valid for this call; the buffer is ours.
+        let (len, owned) = unsafe {
+            (
+                GetClassNameW(hwnd, &mut class).max(0) as usize,
+                GetWindow(hwnd, GW_OWNER).is_ok_and(|o| o == owner),
+            )
+        };
+        // "#32770" is the class of dialogs, message boxes among them.
+        if owned && class[..len] == [35, 51, 50, 55, 55, 48] {
+            center_over(hwnd, owner, 0);
+            forget_box_hook();
+        }
+    });
+    // SAFETY: the arguments go on to the next hook as they came.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
 pub fn fatal_error(text: &str) {
@@ -486,5 +627,38 @@ mod tests {
         let long = format!(r"C:\{}\x.txt", "d".repeat(260));
         assert!(shell_path_problem(&w(&long)).unwrap().contains("260"));
         assert_eq!(shell_path_problem(&w(r"\\srv\share\a.txt")), None);
+    }
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn a_dialog_goes_to_the_middle_of_its_owner() {
+        let area = rect(0, 0, 1920, 1040);
+        let owner = rect(100, 100, 1100, 700);
+        assert_eq!(centered(owner, (400, 200), 0, area), (400, 300));
+        // The copy windows of several jobs step down and right.
+        assert_eq!(centered(owner, (400, 200), 24, area), (424, 324));
+        // A monitor to the left has negative coordinates.
+        let left = rect(-1920, 0, 0, 1040);
+        let there = rect(-1500, 100, -500, 700);
+        assert_eq!(centered(there, (400, 200), 0, left), (-1200, 300));
+    }
+
+    #[test]
+    fn a_centred_dialog_stays_on_the_monitor() {
+        let area = rect(0, 0, 1920, 1040);
+        // The owner hangs off the right and the bottom, then off the left and the top.
+        let low = rect(1700, 900, 2700, 1500);
+        assert_eq!(centered(low, (400, 200), 0, area), (1520, 840));
+        let high = rect(-900, -500, 100, 100);
+        assert_eq!(centered(high, (400, 200), 0, area), (0, 0));
+        // Larger than the monitor: its title bar is the part that stays.
+        assert_eq!(centered(area, (3000, 2000), 0, area), (0, 0));
     }
 }

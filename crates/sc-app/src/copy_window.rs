@@ -20,7 +20,7 @@
 use crate::darkmode::DarkMode;
 use crate::dialog::{self, BUTTON, DialogColors, EDIT, STATIC, TemplateItem, set_item_text};
 use crate::theme::{Theme, rgb};
-use crate::util::{format_filetime, scale};
+use crate::util::{center_over, format_filetime, scale};
 use sc_core::copy::{
     ConflictAnswer, ConflictInfo, E_LINK_UNCHECKED, E_SAME_FILE, ErrorAnswer, ErrorInfo, JobEvent,
     JobHandle, JobState, Kind, Progress, Summary,
@@ -275,12 +275,12 @@ impl Speed {
     }
 }
 
-/// Whether the window stays open with a summary when the job is over.
+/// Whether the window stays open with a summary when the job is over: when something went
+/// another way than the user was told. Files they chose to skip (by an answer, or by
+/// "Overwrite all older" meeting targets that are not older) do not keep it: they are in
+/// the summary only when it is shown for another reason.
 pub(crate) fn needs_summary(s: &Summary) -> bool {
-    s.state == JobState::Failed
-        || !s.skipped.is_empty()
-        || !s.failed.is_empty()
-        || !s.links_not_copied.is_empty()
+    s.state == JobState::Failed || !s.failed.is_empty() || !s.links_not_copied.is_empty()
 }
 
 fn plural(n: u64, one: &str, many: &str) -> String {
@@ -808,29 +808,6 @@ fn apply_colors(hwnd: HWND, st: &State, theme: &Theme, dark: &DarkMode) {
     }
 }
 
-/// Moves `hwnd` to the middle of `over`, shifted down-right by `offset` pixels.
-fn center_over(hwnd: HWND, over: HWND, offset: i32) {
-    let (mut a, mut b) = (RECT::default(), RECT::default());
-    // SAFETY: valid HWNDs and RECTs.
-    unsafe {
-        if GetWindowRect(over, &mut a).is_err() || GetWindowRect(hwnd, &mut b).is_err() {
-            return;
-        }
-        let (w, h) = (b.right - b.left, b.bottom - b.top);
-        let x = a.left + (a.right - a.left - w) / 2 + offset;
-        let y = a.top + (a.bottom - a.top - h) / 2 + offset;
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            x,
-            y,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
-}
-
 /// A dialog-unit rectangle in pixels.
 fn du_rect(dlg: HWND, x: i32, y: i32, w: i32, h: i32) -> RECT {
     let mut rc = RECT {
@@ -1040,7 +1017,7 @@ unsafe fn confirm_cancel(dlg: HWND, ptr: *const State) {
     let title: Vec<u16> = noun(st.kind).encode_utf16().chain(Some(0)).collect();
     // SAFETY: valid owner HWND; NUL-terminated strings. The box disables only this window.
     let answer = unsafe {
-        MessageBoxW(
+        crate::util::message_box(
             Some(dlg),
             w!("Cancel this operation?"),
             PCWSTR(title.as_ptr()),
@@ -1825,8 +1802,12 @@ mod tests {
         s.windows_copy.push(wp(r"C:\a"));
         assert!(!needs_summary(&s), "Windows copy alone closes the window");
         assert!(needs_summary(&summary(JobState::Failed)));
+        // What the user chose to skip (a conflict answered with Skip, "Overwrite all older"
+        // meeting targets that are not older) they know of: it does not keep the window.
+        let mut s = summary(JobState::Done);
+        s.skipped.push(wp(r"C:\a"));
+        assert!(!needs_summary(&s), "skipped by the user's own answer alone");
         for f in [
-            |s: &mut Summary| s.skipped.push(wp(r"C:\a")),
             |s: &mut Summary| s.failed.push((wp(r"C:\a"), 5)),
             |s: &mut Summary| s.links_not_copied.push(wp(r"C:\a")),
         ] {

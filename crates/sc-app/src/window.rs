@@ -14,6 +14,7 @@
 
 mod bar;
 mod clipboard;
+mod config;
 mod console;
 mod drag;
 mod server;
@@ -707,6 +708,8 @@ struct MainWindow {
     pending_surrogate: Cell<Option<u16>>,
     /// Character of a key the panel handled: its WM_CHAR is dropped when it arrives.
     swallow_char: Cell<Option<u16>>,
+    /// The section the configuration window was last closed on: it opens there again.
+    config_section: Cell<crate::config_dialog::Section>,
     /// Last frame of the window while neither minimized nor maximized (screen pixels):
     /// saved at exit so the next start opens at the same place.
     normal_rect: Cell<Option<RECT>>,
@@ -935,7 +938,7 @@ pub fn run() -> Result<()> {
                 let text = wide(note);
                 // SAFETY: NUL-terminated strings that outlive the call; no window yet.
                 unsafe {
-                    MessageBoxW(
+                    crate::util::message_box(
                         None,
                         PCWSTR(text.as_ptr()),
                         APP_TITLE,
@@ -1017,6 +1020,7 @@ pub fn run() -> Result<()> {
         quick_search: RefCell::new((Vec::new(), None)),
         pending_surrogate: Cell::new(None),
         swallow_char: Cell::new(None),
+        config_section: Cell::default(),
         normal_rect: Cell::new(None),
         known_archives: RefCell::new(Vec::new()),
         pinned_archives: RefCell::new(Vec::new()),
@@ -2097,7 +2101,7 @@ impl MainWindow {
                     let text = wide(&format!("The settings could not be saved:\n{e}"));
                     // SAFETY: valid owner and NUL-terminated strings.
                     unsafe {
-                        MessageBoxW(
+                        crate::util::message_box(
                             Some(hwnd),
                             PCWSTR(text.as_ptr()),
                             APP_TITLE,
@@ -3150,7 +3154,7 @@ impl MainWindow {
             let text = wide(&sync_nothing_text(&d));
             // SAFETY: valid HWND and NUL-terminated strings; no borrow is held.
             unsafe {
-                MessageBoxW(
+                crate::util::message_box(
                     Some(self.hwnd()),
                     PCWSTR(text.as_ptr()),
                     APP_TITLE,
@@ -3164,7 +3168,7 @@ impl MainWindow {
         // No is the default: the question comes when the comparison ends, and an Enter
         // meant for the panel must not start copying.
         let answer = unsafe {
-            MessageBoxW(
+            crate::util::message_box(
                 Some(self.hwnd()),
                 PCWSTR(text.as_ptr()),
                 APP_TITLE,
@@ -3309,7 +3313,7 @@ impl MainWindow {
         let text = wide(&text);
         // SAFETY: valid HWND and NUL-terminated strings.
         let answer = unsafe {
-            MessageBoxW(
+            crate::util::message_box(
                 Some(self.hwnd()),
                 PCWSTR(text.as_ptr()),
                 APP_TITLE,
@@ -3421,8 +3425,9 @@ impl MainWindow {
             MB_YESNOCANCEL | MB_ICONWARNING
         };
         // SAFETY: valid HWND and NUL-terminated strings; no borrow is held.
-        let answer =
-            unsafe { MessageBoxW(Some(self.hwnd()), PCWSTR(text.as_ptr()), APP_TITLE, style) };
+        let answer = unsafe {
+            crate::util::message_box(Some(self.hwnd()), PCWSTR(text.as_ptr()), APP_TITLE, style)
+        };
         if answer == IDOK {
             return true;
         }
@@ -5109,63 +5114,6 @@ impl MainWindow {
         }
     }
 
-    /// Ctrl+, : settings window.
-    fn show_settings(&self) {
-        let current = {
-            let s = self.settings.borrow();
-            dialog::SettingsValues {
-                theme_mode: s.theme_mode,
-                undocumented_dark_mode: s.undocumented_dark_mode,
-                editor: s.editor.clone(),
-                show_hidden: s.show_hidden,
-                show_system: s.show_system,
-                special_folder_icons: s.special_folder_icons,
-                ext_after_name: s.ext_after_name,
-                check_updates: s.update.check_at_startup,
-            }
-        };
-        let colors = self.dialog_colors();
-        let Some(new) = dialog::settings(self.hwnd(), &self.dark, colors, current.clone()) else {
-            return;
-        };
-        if new == current {
-            return;
-        }
-        {
-            let mut s = self.settings.borrow_mut();
-            s.theme_mode = new.theme_mode;
-            s.undocumented_dark_mode = new.undocumented_dark_mode;
-            s.editor = new.editor.clone();
-            s.show_hidden = new.show_hidden;
-            s.show_system = new.show_system;
-            s.special_folder_icons = new.special_folder_icons;
-            s.ext_after_name = new.ext_after_name;
-            s.update.check_at_startup = new.check_updates;
-        }
-        if new.theme_mode != current.theme_mode {
-            self.refresh_theme(true);
-            self.invalidate_chrome(0);
-            self.invalidate_chrome(1);
-        }
-        if (new.show_hidden, new.show_system) != (current.show_hidden, current.show_system) {
-            self.apply_hide_attrs();
-        }
-        if new.special_folder_icons != current.special_folder_icons {
-            for panel in &self.panels {
-                listview::invalidate(panel.list());
-            }
-        }
-        if new.ext_after_name != current.ext_after_name {
-            let dpi = self.dpi();
-            for panel in &self.panels {
-                listview::fit_columns(panel.list(), dpi, new.ext_after_name);
-                listview::invalidate(panel.list());
-                listview::invalidate_header(panel.list());
-            }
-        }
-        self.save_settings_soon(); // a failure is shown when it is known
-    }
-
     fn show_about(&self) {
         let text = wide(&format!(
             "Rust Commander {}\r\n\r\n{}",
@@ -5175,7 +5123,7 @@ impl MainWindow {
         // SAFETY: valid owner HWND and NUL-terminated strings. The message box runs a
         // modal loop that re-enters wndproc; no borrow is held here.
         unsafe {
-            MessageBoxW(
+            crate::util::message_box(
                 Some(self.hwnd()),
                 PCWSTR(text.as_ptr()),
                 w!("About Rust Commander"),
@@ -6289,7 +6237,7 @@ impl MainWindow {
         let text = wide(&text);
         // SAFETY: valid HWND and NUL-terminated strings.
         let answer = unsafe {
-            MessageBoxW(
+            crate::util::message_box(
                 Some(self.hwnd()),
                 PCWSTR(text.as_ptr()),
                 APP_TITLE,
@@ -6322,7 +6270,7 @@ impl MainWindow {
         ));
         // SAFETY: valid owner and NUL-terminated strings.
         unsafe {
-            MessageBoxW(
+            crate::util::message_box(
                 Some(self.hwnd()),
                 PCWSTR(text.as_ptr()),
                 APP_TITLE,
@@ -6351,7 +6299,7 @@ impl MainWindow {
         ));
         // SAFETY: valid owner and NUL-terminated strings; no borrow is held.
         let answer = unsafe {
-            MessageBoxW(
+            crate::util::message_box(
                 Some(self.hwnd()),
                 PCWSTR(text.as_ptr()),
                 APP_TITLE,
@@ -6374,7 +6322,7 @@ impl MainWindow {
         ));
         // SAFETY: valid HWND and NUL-terminated strings.
         let answer = unsafe {
-            MessageBoxW(
+            crate::util::message_box(
                 Some(self.hwnd()),
                 PCWSTR(text.as_ptr()),
                 APP_TITLE,
@@ -6929,7 +6877,7 @@ impl MainWindow {
             ));
             // SAFETY: valid owner and NUL-terminated strings; no borrow is held.
             let answer = unsafe {
-                MessageBoxW(
+                crate::util::message_box(
                     Some(self.hwnd()),
                     PCWSTR(text.as_ptr()),
                     w!("Delete"),
@@ -6952,7 +6900,7 @@ impl MainWindow {
             // SAFETY: valid owner and NUL-terminated strings; modal loop re-enters
             // wndproc, no borrow is held.
             let answer = unsafe {
-                MessageBoxW(
+                crate::util::message_box(
                     Some(self.hwnd()),
                     PCWSTR(text.as_ptr()),
                     w!("Delete"),
@@ -9051,7 +8999,7 @@ fn set_attributes(paths: &[WPath], set: u32, clear: u32) {
         ));
         // SAFETY: NUL-terminated strings that outlive the call.
         unsafe {
-            MessageBoxW(
+            crate::util::message_box(
                 None,
                 PCWSTR(text.as_ptr()),
                 APP_TITLE,
@@ -9109,7 +9057,7 @@ fn error_box(text: &str) {
     let text = wide(text);
     // SAFETY: NUL-terminated strings that outlive the call.
     unsafe {
-        MessageBoxW(
+        crate::util::message_box(
             None,
             PCWSTR(text.as_ptr()),
             APP_TITLE,

@@ -10,7 +10,7 @@ use windows::Win32::Foundation::{CloseHandle, HWND};
 use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
 use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MessageBoxW, SW_SHOWNORMAL,
+    MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, SW_SHOWNORMAL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -240,7 +240,7 @@ pub fn wait_done(name: String, archive: String, on_ok: impl FnOnce() + Send + 's
             // SAFETY: NUL-terminated strings that outlive the call; no owner window, so
             // the main window is not disabled.
             unsafe {
-                MessageBoxW(
+                crate::util::message_box(
                     None::<HWND>,
                     PCWSTR(text.as_ptr()),
                     w!("Rust Commander"),

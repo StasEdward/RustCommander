@@ -14,6 +14,8 @@ mod caption;
 #[cfg(windows)]
 mod cmdbar;
 #[cfg(windows)]
+mod config_dialog;
+#[cfg(windows)]
 mod connections;
 #[cfg(windows)]
 mod copy_dialog;

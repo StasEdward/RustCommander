@@ -241,6 +241,7 @@ pub fn open(main: HWND, root: &WPath, theme: &Theme, dark: &DarkMode) {
         // before that, the small State leaks; that only happens when out of resources.
         Err(_) => return,
     };
+    crate::util::center_on_owner(dlg);
     apply_theme(theme, dark);
     // SAFETY: valid HWND.
     unsafe {

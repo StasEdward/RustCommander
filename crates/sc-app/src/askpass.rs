@@ -73,7 +73,7 @@ fn ask(question: &str) -> Option<String> {
         let text = wide(&text);
         // SAFETY: NUL-terminated strings that outlive the call.
         let answer = unsafe {
-            MessageBoxW(
+            crate::util::message_box(
                 None,
                 PCWSTR(text.as_ptr()),
                 w!("SSH"),

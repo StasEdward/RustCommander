@@ -1137,7 +1137,7 @@ impl View {
             // SAFETY: valid owner and NUL-terminated strings. No borrow is held over the
             // modal loop.
             let answer = unsafe {
-                MessageBoxW(
+                crate::util::message_box(
                     Some(self.main),
                     PCWSTR(question.as_ptr()),
                     w!("Rust Commander"),
