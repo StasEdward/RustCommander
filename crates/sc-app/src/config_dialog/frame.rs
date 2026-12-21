@@ -11,7 +11,6 @@ use crate::dialog::{
     BUTTON, DialogColors, LISTBOX, STATIC, TemplateItem, child_template, item_hwnd, set_item_text,
     template,
 };
-use crate::theme::{DARK, LIGHT};
 use crate::util::scale;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -388,9 +387,8 @@ fn select(dlg: HWND, section: Section) {
 /// dark theme, and has no indent.
 fn draw_row(dlg: HWND, d: &DRAWITEMSTRUCT) {
     let colors = with(dlg, |st| st.colors);
-    let palette = if colors.dark { DARK } else { LIGHT };
     let (bg, fg) = if d.itemState.0 & ODS_SELECTED.0 != 0 {
-        (palette.active_bg, palette.active_text)
+        (colors.sel_bg, colors.sel_text)
     } else {
         (colors.edit_bg, colors.text)
     };

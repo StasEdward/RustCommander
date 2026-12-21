@@ -21,7 +21,11 @@ pub struct DialogColors {
     pub dark: bool,
     pub bg: COLORREF,
     pub text: COLORREF,
+    /// Edit fields and lists; their text is in `text`.
     pub edit_bg: COLORREF,
+    /// The chosen row of a list.
+    pub sel_bg: COLORREF,
+    pub sel_text: COLORREF,
 }
 
 struct State<'a> {

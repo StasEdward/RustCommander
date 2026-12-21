@@ -15,12 +15,13 @@
 //! Shift+F8 previous one, arrows, PgUp/PgDn, Home/End, mouse wheel.
 
 use crate::darkmode::DarkMode;
-use crate::theme::Theme;
+use crate::theme::{Theme, mono_font};
 use crate::util::{app_icons, scale, wide};
 use crate::viewer::{self, Data, Encoding, Part};
 use sc_core::filediff::{self, DIFF_DEADLINE, Row, Step};
 use sc_core::format::group_thousands;
 use sc_core::path::WPath;
+use sc_core::settings::FontSpec;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -207,6 +208,8 @@ struct Colors {
 }
 
 struct Compare {
+    /// The monospace font chosen when the window was opened.
+    mono: Option<FontSpec>,
     /// What `paint` draws into, kept between paints.
     back: crate::util::BackBuffer,
     a_path: WPath,
@@ -555,6 +558,7 @@ pub fn open(
     let cancel = Arc::new(AtomicBool::new(false));
     let p = &theme.palette;
     let cmp = Box::new(Compare {
+        mono: theme.mono.clone(),
         back: Default::default(),
         a_path: a.clone(),
         b_path: b.clone(),
@@ -694,22 +698,7 @@ fn make_font(c: &Compare, hwnd: HWND) {
     // SAFETY: valid HWND; the font is owned by the window and replaced/deleted once.
     unsafe {
         let dpi = GetDpiForWindow(hwnd);
-        let font = CreateFontW(
-            -scale(13, dpi),
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            FIXED_PITCH.0 as u32 | FF_MODERN.0 as u32,
-            w!("Consolas"),
-        );
+        let font = mono_font(c.mono.as_ref(), dpi, false, false);
         let old = c.font.replace(font);
         if !old.is_invalid() {
             let _ = DeleteObject(HGDIOBJ(old.0));

@@ -829,7 +829,7 @@ pub fn apply_theme(hwnd: HWND, theme: &Theme, dark: &DarkMode) {
             let _ = SetWindowTheme(hdr, PCWSTR::null(), PCWSTR::null());
         }
     }
-    send(hwnd, WM_SETFONT, theme.font.0 as usize, 1);
+    send(hwnd, WM_SETFONT, theme.list_font.0 as usize, 1);
     // SAFETY: valid HWNDs.
     unsafe {
         let _ = InvalidateRect(Some(hwnd), None, true);

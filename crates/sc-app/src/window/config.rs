@@ -36,6 +36,8 @@ impl MainWindow {
             ext_after_name: s.ext_after_name,
             check_updates: s.update.check_at_startup,
             show_button_bar: s.show_button_bar,
+            fonts: s.fonts.clone(),
+            colors: s.colors.clone(),
         }
     }
 
@@ -55,11 +57,17 @@ impl MainWindow {
             s.special_folder_icons = new.special_folder_icons;
             s.ext_after_name = new.ext_after_name;
             s.update.check_at_startup = new.check_updates;
+            s.fonts = new.fonts.clone();
+            s.colors = new.colors.clone();
         }
-        if changes.theme {
+        if changes.theme || changes.look {
             self.refresh_theme(true);
             self.invalidate_chrome(0);
             self.invalidate_chrome(1);
+        }
+        if changes.look {
+            // The rows and the columns follow the list font.
+            self.layout();
         }
         if changes.hide_attrs {
             self.apply_hide_attrs();
@@ -70,7 +78,7 @@ impl MainWindow {
             }
         }
         if changes.ext_after_name {
-            let dpi = self.dpi();
+            let dpi = self.theme.borrow().column_dpi;
             for panel in &self.panels {
                 listview::fit_columns(panel.list(), dpi, new.ext_after_name);
                 listview::invalidate(panel.list());

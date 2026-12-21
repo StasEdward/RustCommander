@@ -3,19 +3,24 @@
 //! One `Theme` is owned by the main window. On a theme or DPI change a new one is built
 //! and the old one is dropped (which deletes its GDI objects).
 
-use windows::Win32::Foundation::COLORREF;
+use crate::util::{scale, wide};
+use sc_core::settings::{ColorSet, Colors, FontSpec, Fonts};
+use windows::Win32::Foundation::{COLORREF, SIZE};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, CreateSolidBrush, DEFAULT_GUI_FONT, DeleteObject, GetStockObject, HBRUSH,
-    HFONT, HGDIOBJ,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontIndirectW, CreateFontW, CreateSolidBrush,
+    DEFAULT_CHARSET, DEFAULT_GUI_FONT, DeleteObject, FF_MODERN, FIXED_PITCH, FW_BOLD, FW_NORMAL,
+    GetDC, GetStockObject, GetTextExtentPoint32W, HBRUSH, HFONT, HGDIOBJ, LOGFONTW,
+    OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject,
 };
 use windows::Win32::UI::HiDpi::SystemParametersInfoForDpi;
 use windows::Win32::UI::WindowsAndMessaging::{NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS};
+use windows::core::PCWSTR;
 
 pub const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
     pub window_bg: COLORREF,
     pub panel_bg: COLORREF,
@@ -103,8 +108,186 @@ pub const DARK: Palette = Palette {
     scroll_thumb_pressed: rgb(0x8A, 0x8A, 0x8A),
 };
 
+/// 0xRRGGBB, as the settings keep colors, as a COLORREF.
+pub const fn colorref(rgb_value: u32) -> COLORREF {
+    rgb(
+        (rgb_value >> 16) as u8,
+        (rgb_value >> 8) as u8,
+        rgb_value as u8,
+    )
+}
+
+/// The reverse of [`colorref`].
+pub const fn rgb_of(color: COLORREF) -> u32 {
+    (color.0 & 0xFF) << 16 | (color.0 & 0xFF00) | (color.0 >> 16 & 0xFF)
+}
+
+/// The palette field that goes by `name` (one of `COLOR_NAMES`) in the settings.
+fn field<'a>(p: &'a mut Palette, name: &str) -> Option<&'a mut COLORREF> {
+    Some(match name {
+        "WindowBg" => &mut p.window_bg,
+        "PanelBg" => &mut p.panel_bg,
+        "Splitter" => &mut p.splitter,
+        "StatusBg" => &mut p.status_bg,
+        "Text" => &mut p.text,
+        "TextDim" => &mut p.text_dim,
+        "ListBg" => &mut p.list_bg,
+        "ListText" => &mut p.list_text,
+        "Marked" => &mut p.marked,
+        "HiddenMark" => &mut p.hidden_mark,
+        "ActiveBg" => &mut p.active_bg,
+        "ActiveText" => &mut p.active_text,
+        "CmpOnly" => &mut p.cmp_only,
+        "CmpNewer" => &mut p.cmp_newer,
+        "CmpDiffers" => &mut p.cmp_differs,
+        "DiffRemoved" => &mut p.diff_removed,
+        "DiffAdded" => &mut p.diff_added,
+        "DiffChanged" => &mut p.diff_changed,
+        "DiffGap" => &mut p.diff_gap,
+        "ScrollTrack" => &mut p.scroll_track,
+        "ScrollThumb" => &mut p.scroll_thumb,
+        "ScrollThumbHot" => &mut p.scroll_thumb_hot,
+        "ScrollThumbPressed" => &mut p.scroll_thumb_pressed,
+        _ => return None,
+    })
+}
+
+/// `base` with the colors of `set` laid over it.
+pub fn palette_with(mut base: Palette, set: &ColorSet) -> Palette {
+    for (name, value) in set {
+        if let Some(color) = field(&mut base, name) {
+            *color = colorref(*value);
+        }
+    }
+    base
+}
+
+/// The color of the palette field named `name` (one of `COLOR_NAMES`).
+pub fn color_of(palette: &Palette, name: &str) -> Option<COLORREF> {
+    field(&mut { *palette }, name).map(|c| *c)
+}
+
+/// The background of code in the viewer: the status bar's, as long as the list background
+/// is the built-in one; else that background with a little of its text color in it, so
+/// that the text stays readable on it.
+pub fn code_bg(p: &Palette) -> COLORREF {
+    if p.list_bg == p.panel_bg {
+        return p.status_bg;
+    }
+    let (bg, text) = (rgb_of(p.list_bg), rgb_of(p.list_text));
+    let part = |shift: u32| ((bg >> shift & 0xFF) * 9 + (text >> shift & 0xFF)) / 10;
+    colorref(part(16) << 16 | part(8) << 8 | part(0))
+}
+
+/// The monospace font when none is chosen, as the Font page names it.
+pub const DEFAULT_MONO: (&str, u32) = ("Consolas", 10);
+
+/// The height for CreateFont of `size` points.
+pub fn point_height(size: u32, dpi: u32) -> i32 {
+    -(((size * dpi + 36) / 72) as i32)
+}
+
+/// The height of the monospace font. The default is 13 pixels at 96 DPI, scaled: its
+/// 10 points would be another pixel at some scalings.
+pub fn mono_height(spec: Option<&FontSpec>, dpi: u32) -> i32 {
+    spec.map_or_else(|| -scale(13, dpi), |s| point_height(s.size, dpi))
+}
+
+/// The monospace font of the viewer, the compare window and the consoles, deleted by the
+/// caller. `bold` and `italic` add to what the chosen font is.
+pub fn mono_font(spec: Option<&FontSpec>, dpi: u32, bold: bool, italic: bool) -> HFONT {
+    let name = wide(spec.map_or(DEFAULT_MONO.0, |s| &s.name));
+    let bold = bold || spec.is_some_and(|s| s.bold);
+    let italic = italic || spec.is_some_and(|s| s.italic);
+    // SAFETY: plain font creation; the name is NUL-terminated and outlives the call.
+    unsafe {
+        CreateFontW(
+            mono_height(spec, dpi),
+            0,
+            0,
+            0,
+            if bold { FW_BOLD.0 } else { FW_NORMAL.0 } as i32,
+            u32::from(italic),
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            FIXED_PITCH.0 as u32 | FF_MODERN.0 as u32,
+            PCWSTR(name.as_ptr()),
+        )
+    }
+}
+
+/// `spec` as Windows describes a font.
+pub fn logfont(spec: &FontSpec, dpi: u32) -> LOGFONTW {
+    let mut lf = LOGFONTW {
+        lfHeight: point_height(spec.size, dpi),
+        lfWeight: if spec.bold { FW_BOLD.0 } else { FW_NORMAL.0 } as i32,
+        lfItalic: spec.italic.into(),
+        lfCharSet: DEFAULT_CHARSET,
+        lfQuality: CLEARTYPE_QUALITY,
+        ..Default::default()
+    };
+    // The last unit stays 0: the terminator.
+    let room = lf.lfFaceName.len() - 1;
+    for (to, from) in lf.lfFaceName[..room]
+        .iter_mut()
+        .zip(spec.name.encode_utf16())
+    {
+        *to = from;
+    }
+    lf
+}
+
+/// A font made from `spec`, deleted by the caller; None if Windows cannot make it.
+pub fn font_from(spec: &FontSpec, dpi: u32) -> Option<HFONT> {
+    // SAFETY: a complete LOGFONTW that lives for the call.
+    let font = unsafe { CreateFontIndirectW(&logfont(spec, dpi)) };
+    (!font.is_invalid()).then_some(font)
+}
+
+/// The file list font when none is chosen, as the Font page names it.
+pub fn default_list_font(dpi: u32) -> FontSpec {
+    let (name, size) = match message_font(dpi) {
+        Some(lf) => (
+            from_wide(&lf.lfFaceName),
+            (lf.lfHeight.unsigned_abs() * 72 + dpi / 2) / dpi.max(1),
+        ),
+        None => ("Segoe UI".to_string(), 9),
+    };
+    FontSpec {
+        name,
+        size,
+        bold: false,
+        italic: false,
+    }
+}
+
+fn from_wide(name: &[u16]) -> String {
+    let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    String::from_utf16_lossy(&name[..len])
+}
+
+/// The width of a date column's text in `font`.
+fn date_width(font: HFONT) -> i32 {
+    let text: Vec<u16> = "2026-12-28 20:38".encode_utf16().collect();
+    let mut size = SIZE::default();
+    // SAFETY: the screen DC, released here with its font put back.
+    unsafe {
+        let hdc = GetDC(None);
+        let old = SelectObject(hdc, HGDIOBJ(font.0));
+        let _ = GetTextExtentPoint32W(hdc, &text, &mut size);
+        SelectObject(hdc, old);
+        ReleaseDC(None, hdc);
+    }
+    size.cx
+}
+
 pub struct Brushes {
     pub window_bg: HBRUSH,
+    pub list_bg: HBRUSH,
     pub panel_bg: HBRUSH,
     pub splitter: HBRUSH,
     pub status_bg: HBRUSH,
@@ -116,17 +299,33 @@ pub struct Theme {
     pub dpi: u32,
     pub palette: Palette,
     pub brushes: Brushes,
+    /// The bars, the tabs and the footers.
     pub font: HFONT,
     font_owned: bool,
+    /// The file lists: the font the user chose, or `font`.
+    pub list_font: HFONT,
+    /// The DPI to scale the fixed columns of the lists by: more than `dpi` when the list
+    /// font is wider than the default one.
+    pub column_dpi: u32,
+    /// The monospace font the user chose; None: the default (see [`mono_font`]).
+    pub mono: Option<FontSpec>,
 }
 
 impl Theme {
+    /// The built-in look.
     pub fn new(is_dark: bool, dpi: u32) -> Self {
-        let palette = if is_dark { DARK } else { LIGHT };
+        Self::styled(is_dark, dpi, &Fonts::default(), &Colors::default())
+    }
+
+    /// The look with what the user chose laid over the built-in one.
+    pub fn styled(is_dark: bool, dpi: u32, fonts: &Fonts, colors: &Colors) -> Self {
+        let built_in = if is_dark { DARK } else { LIGHT };
+        let palette = palette_with(built_in, colors.of(is_dark));
         // SAFETY: CreateSolidBrush has no preconditions; brushes are deleted in Drop.
         let brushes = unsafe {
             Brushes {
                 window_bg: CreateSolidBrush(palette.window_bg),
+                list_bg: CreateSolidBrush(palette.list_bg),
                 panel_bg: CreateSolidBrush(palette.panel_bg),
                 splitter: CreateSolidBrush(palette.splitter),
                 status_bg: CreateSolidBrush(palette.status_bg),
@@ -138,6 +337,15 @@ impl Theme {
             // SAFETY: stock objects are always valid and must not be deleted.
             None => (HFONT(unsafe { GetStockObject(DEFAULT_GUI_FONT) }.0), false),
         };
+        let chosen = fonts.list.as_ref().and_then(|spec| font_from(spec, dpi));
+        let list_font = chosen.unwrap_or(font);
+        let column_dpi = match chosen {
+            Some(_) => {
+                let (new, default) = (date_width(list_font), date_width(font).max(1));
+                (dpi as i64 * new as i64 / default as i64).max(dpi as i64) as u32
+            }
+            None => dpi,
+        };
         Self {
             is_dark,
             dpi,
@@ -145,6 +353,9 @@ impl Theme {
             brushes,
             font,
             font_owned,
+            list_font,
+            column_dpi,
+            mono: fonts.mono.clone(),
         }
     }
 }
@@ -156,6 +367,7 @@ impl Drop for Theme {
         // outside of a WM_PAINT handler, which always restores the previous objects.
         unsafe {
             for h in [
+                b.list_bg,
                 b.window_bg,
                 b.panel_bg,
                 b.splitter,
@@ -163,6 +375,9 @@ impl Drop for Theme {
                 b.active_bg,
             ] {
                 let _ = DeleteObject(HGDIOBJ(h.0));
+            }
+            if self.list_font != self.font {
+                let _ = DeleteObject(HGDIOBJ(self.list_font.0));
             }
             if self.font_owned {
                 let _ = DeleteObject(HGDIOBJ(self.font.0));
@@ -173,6 +388,12 @@ impl Drop for Theme {
 
 /// The system message font (Segoe UI on Win10/11) at the given DPI.
 fn ui_font(dpi: u32) -> Option<HFONT> {
+    // SAFETY: a complete LOGFONTW that lives for the call.
+    let font = unsafe { CreateFontIndirectW(&message_font(dpi)?) };
+    (!font.is_invalid()).then_some(font)
+}
+
+fn message_font(dpi: u32) -> Option<LOGFONTW> {
     let mut ncm = NONCLIENTMETRICSW {
         cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
         ..Default::default()
@@ -187,7 +408,80 @@ fn ui_font(dpi: u32) -> Option<HFONT> {
             dpi,
         )
         .ok()?;
-        let font = CreateFontIndirectW(&ncm.lfMessageFont);
-        (!font.is_invalid()).then_some(font)
+    }
+    Some(ncm.lfMessageFont)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sc_core::settings::COLOR_NAMES;
+
+    #[test]
+    fn code_stays_readable_on_a_background_of_the_users() {
+        assert_eq!(code_bg(&DARK), DARK.status_bg);
+        assert_eq!(code_bg(&LIGHT), LIGHT.status_bg);
+        let own = palette_with(DARK, &vec![("ListBg", 0xFFFFFF), ("ListText", 0x000000)]);
+        assert_eq!(code_bg(&own), colorref(0xE5E5E5));
+    }
+
+    #[test]
+    fn every_color_name_is_a_field_of_its_own() {
+        for (i, name) in COLOR_NAMES.iter().enumerate() {
+            let rgb = 0x010203 + i as u32;
+            let p = palette_with(DARK, &vec![(*name, rgb)]);
+            assert_eq!(color_of(&p, name), Some(colorref(rgb)), "{name}");
+            // One field changed, the others as they were.
+            let same = COLOR_NAMES
+                .iter()
+                .filter(|n| color_of(&p, n) == color_of(&DARK, n))
+                .count();
+            assert_eq!(same, COLOR_NAMES.len() - 1, "{name}");
+        }
+        assert_eq!(color_of(&DARK, "Nope"), None);
+        assert_eq!(palette_with(LIGHT, &ColorSet::new()), LIGHT);
+    }
+
+    #[test]
+    fn a_color_of_the_file_is_red_green_blue() {
+        assert_eq!(colorref(0x102030), rgb(0x10, 0x20, 0x30));
+        assert_eq!(rgb_of(rgb(0x10, 0x20, 0x30)), 0x102030);
+    }
+
+    #[test]
+    fn colors_of_one_theme_stay_out_of_the_other() {
+        let colors = Colors {
+            dark: vec![("ListBg", 0x101418)],
+            light: vec![],
+        };
+        let none = Fonts::default();
+        let list_bg = Theme::styled(true, 96, &none, &colors).palette.list_bg;
+        assert_eq!(list_bg, colorref(0x101418));
+        assert_eq!(Theme::styled(false, 96, &none, &colors).palette, LIGHT);
+        assert_eq!(Theme::new(true, 96).palette, DARK);
+    }
+
+    #[test]
+    fn the_default_monospace_height_is_todays() {
+        for dpi in [96, 120, 144, 168, 192] {
+            assert_eq!(mono_height(None, dpi), -scale(13, dpi), "{dpi}");
+        }
+        let f = |s| FontSpec::parse(s).unwrap();
+        assert_eq!(mono_height(Some(&f("Consolas,10")), 96), -13);
+        assert_eq!(mono_height(Some(&f("Consolas,12")), 144), -24);
+    }
+
+    #[test]
+    fn columns_widen_with_the_list_font_and_never_narrow() {
+        let with = |s| {
+            let fonts = Fonts {
+                list: FontSpec::parse(s),
+                mono: None,
+            };
+            Theme::styled(true, 96, &fonts, &Colors::default()).column_dpi
+        };
+        assert_eq!(Theme::new(true, 96).column_dpi, 96);
+        assert!(with("Segoe UI,20") > 180);
+        assert_eq!(with("Segoe UI,6"), 96);
     }
 }

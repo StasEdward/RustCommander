@@ -973,6 +973,7 @@ pub fn run() -> Result<()> {
     let (cmp_tx, cmp_rx) = channel();
     let (info_tx, info_rx) = channel();
     let (job_tx, job_rx) = channel();
+    let theme = Theme::styled(is_dark, system_dpi, &settings.fonts, &settings.colors);
     let state = Box::new(MainWindow {
         hwnd: Cell::new(HWND::default()),
         settings: RefCell::new(settings),
@@ -981,7 +982,7 @@ pub fn run() -> Result<()> {
         saver: std::cell::OnceCell::new(),
         save_failure: Arc::new(std::sync::Mutex::new(None)),
         dark,
-        theme: RefCell::new(Theme::new(is_dark, system_dpi)),
+        theme: RefCell::new(theme),
         dpi_awareness_v2: is_per_monitor_v2(),
         comctl_version: comctl_version(),
         panels: [Panel::new(), Panel::new()],
@@ -1114,7 +1115,7 @@ pub fn run() -> Result<()> {
         // The window may have been placed on a monitor whose DPI differs from the system DPI.
         // A restored frame keeps its saved pixel size; only the default size is rescaled.
         if dpi != old_dpi {
-            app.set_theme(Theme::new(is_dark, dpi));
+            app.set_theme(app.make_theme(is_dark, dpi));
         }
         if dpi != old_dpi && saved_window.is_none() {
             let (w, h) = window_size_for_client(INITIAL_SIZE, dpi);
@@ -1661,6 +1662,12 @@ impl MainWindow {
         g
     }
 
+    /// A theme with the fonts and colors the user chose.
+    fn make_theme(&self, is_dark: bool, dpi: u32) -> Theme {
+        let s = self.settings.borrow();
+        Theme::styled(is_dark, dpi, &s.fonts, &s.colors)
+    }
+
     fn dpi(&self) -> u32 {
         self.theme.borrow().dpi
     }
@@ -1760,7 +1767,7 @@ impl MainWindow {
             WM_DPICHANGED => {
                 let dpi = loword(wparam.0);
                 let is_dark = self.theme.borrow().is_dark;
-                self.set_theme(Theme::new(is_dark, dpi));
+                self.set_theme(self.make_theme(is_dark, dpi));
                 // SAFETY: lparam points to the suggested window RECT for this message.
                 let rc = unsafe { *(lparam.0 as *const RECT) };
                 // SAFETY: valid HWND. Re-entrant WM_SIZE recomputes the layout.
@@ -1805,7 +1812,7 @@ impl MainWindow {
                 let dpi = unsafe { GetDpiForWindow(hwnd) };
                 let is_dark = effective_dark(self.settings.borrow().theme_mode);
                 self.dark.set_app_dark(is_dark);
-                self.set_theme(Theme::new(is_dark, dpi));
+                self.set_theme(self.make_theme(is_dark, dpi));
                 self.dark.apply_to_window(hwnd, is_dark);
                 self.apply_caption(is_dark);
                 // SAFETY: valid HWND.
@@ -2021,7 +2028,7 @@ impl MainWindow {
                     SetTextColor(hdc, theme.palette.list_text);
                     SetBkColor(hdc, theme.palette.list_bg);
                 }
-                LRESULT(theme.brushes.panel_bg.0 as isize)
+                LRESULT(theme.brushes.list_bg.0 as isize)
             }
             WM_LBUTTONUP => {
                 self.on_mouse_up(point_from_lparam(lparam));
@@ -2247,7 +2254,7 @@ impl MainWindow {
         }
         let hwnd = self.hwnd();
         self.dark.set_app_dark(is_dark);
-        self.set_theme(Theme::new(is_dark, dpi));
+        self.set_theme(self.make_theme(is_dark, dpi));
         self.dark.apply_to_window(hwnd, is_dark);
         self.apply_caption(is_dark);
         // SAFETY: valid HWND.
@@ -2424,7 +2431,7 @@ impl MainWindow {
                 true,
             );
         }
-        listview::fit_columns(list, self.dpi(), self.ext_after_name());
+        listview::fit_columns(list, self.theme.borrow().column_dpi, self.ext_after_name());
         self.sync_list_bars(idx);
     }
 
@@ -5823,7 +5830,9 @@ impl MainWindow {
             dark: t.is_dark,
             bg: t.palette.status_bg,
             text: t.palette.text,
-            edit_bg: t.palette.list_bg,
+            edit_bg: t.palette.panel_bg,
+            sel_bg: t.palette.active_bg,
+            sel_text: t.palette.active_text,
         }
     }
 
@@ -6441,7 +6450,7 @@ impl MainWindow {
             right: corners[1].x,
             bottom: corners[1].y,
         };
-        let font = self.theme.borrow().font;
+        let font = self.theme.borrow().list_font;
         match inline_edit::create(
             self.hwnd(),
             rc,

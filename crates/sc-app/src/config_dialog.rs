@@ -6,7 +6,7 @@ mod pages;
 
 pub use frame::show;
 
-use sc_core::settings::{DEFAULT_EDITOR, ThemeMode};
+use sc_core::settings::{Colors, DEFAULT_EDITOR, Fonts, ThemeMode};
 
 /// What the configuration window edits.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,6 +20,8 @@ pub struct Values {
     pub ext_after_name: bool,
     pub check_updates: bool,
     pub show_button_bar: bool,
+    pub fonts: Fonts,
+    pub colors: Colors,
 }
 
 /// What the main window has to redo after a change of values.
@@ -35,6 +37,8 @@ pub struct Changes {
     pub ext_after_name: bool,
     /// The button bar shown or not: the window is laid out anew.
     pub button_bar: bool,
+    /// Fonts or colors: everything is painted anew and the panels are laid out anew.
+    pub look: bool,
     /// Anything at all: the settings are saved.
     pub any: bool,
 }
@@ -47,6 +51,7 @@ impl Changes {
             icons: old.special_folder_icons != new.special_folder_icons,
             ext_after_name: old.ext_after_name != new.ext_after_name,
             button_bar: old.show_button_bar != new.show_button_bar,
+            look: old.fonts != new.fonts || old.colors != new.colors,
             any: old != new,
         }
     }
@@ -130,7 +135,7 @@ impl Applied {
 mod tests {
     use super::pages::PAGES;
     use super::*;
-    use sc_core::settings::ThemeMode;
+    use sc_core::settings::FontSpec;
 
     fn base() -> Values {
         Values {
@@ -143,6 +148,8 @@ mod tests {
             ext_after_name: false,
             check_updates: true,
             show_button_bar: true,
+            fonts: Fonts::default(),
+            colors: Colors::default(),
         }
     }
 
@@ -199,6 +206,9 @@ mod tests {
                 ..none
             })
         );
+        let look = only(Changes { look: true, ..none });
+        assert_eq!(with(|v| v.fonts.list = FontSpec::parse("Arial,12")), look);
+        assert_eq!(with(|v| v.colors.dark = vec![("Marked", 1)]), look);
         // Saved, nothing to redraw.
         let saved_only: [fn(&mut Values); 3] = [
             |v| v.editor = "x".into(),
