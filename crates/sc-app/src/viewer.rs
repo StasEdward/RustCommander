@@ -28,13 +28,14 @@ mod markdown;
 mod select;
 
 use crate::darkmode::DarkMode;
-use crate::theme::Theme;
+use crate::theme::{Theme, code_bg, mono_font};
 use crate::util::{app_icons, scale, set_clipboard_text, wide};
 use crate::window;
 use markdown::Rendered;
 use memchr::memchr_iter;
 use sc_core::format::group_thousands;
 use sc_core::path::WPath;
+use sc_core::settings::FontSpec;
 use sc_core::settings::WindowPlacement;
 use select::{RowCells, Selection, Step, char_col, hex_col};
 use std::cell::{Cell, OnceCell, Ref, RefCell};
@@ -180,6 +181,8 @@ pub struct ViewerColors {
     pub heading: COLORREF,
     pub link: COLORREF,
     pub code_bg: COLORREF,
+    /// Dim text on `bg`.
+    pub list_dim: COLORREF,
 }
 
 /// What reading a file gives: its bytes, its size on disk, and how much of it they are.
@@ -363,6 +366,8 @@ impl Pending {
 }
 
 struct Viewer {
+    /// The monospace font chosen when the window was opened.
+    mono: Option<FontSpec>,
     path: WPath,
     /// The file, once it is read: at once when that is quick, later from a slow disk.
     doc: OnceCell<Doc>,
@@ -470,6 +475,7 @@ impl Viewer {
     /// A viewer of the file `path`, not read yet.
     fn new(path: &WPath, colors: ViewerColors, pending: Pending) -> Viewer {
         Viewer {
+            mono: None,
             path: path.clone(),
             doc: OnceCell::new(),
             blank: Doc::blank(),
@@ -1260,9 +1266,11 @@ pub fn open(owner: HWND, path: &WPath, theme: &Theme, dark: &DarkMode) -> Result
         sel_text: p.active_text,
         heading: p.cmp_only,
         link: p.cmp_only,
-        code_bg: p.status_bg,
+        code_bg: code_bg(p),
+        list_dim: p.list_dim,
     };
-    let viewer = Box::new(Viewer::new(path, colors, pending));
+    let mut viewer = Box::new(Viewer::new(path, colors, pending));
+    viewer.mono = theme.mono.clone();
     if let Some(doc) = doc {
         viewer.show(doc);
     }
@@ -1350,25 +1358,7 @@ fn make_font(v: &Viewer, hwnd: HWND) {
     // SAFETY: valid HWND; the fonts are owned by the viewer and replaced/deleted once.
     unsafe {
         let dpi = GetDpiForWindow(hwnd);
-        let height = -scale(13, dpi);
-        let make = |bold: bool, italic: bool| {
-            CreateFontW(
-                height,
-                0,
-                0,
-                0,
-                if bold { FW_BOLD.0 } else { FW_NORMAL.0 } as i32,
-                u32::from(italic),
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                FIXED_PITCH.0 as u32 | FF_MODERN.0 as u32,
-                w!("Consolas"),
-            )
-        };
+        let make = |bold, italic| mono_font(v.mono.as_ref(), dpi, bold, italic);
         let font = make(false, false);
         let fonts = [make(true, false), make(false, true), make(true, true)];
         for (cell, new) in std::iter::once((&v.font, font)).chain(v.styled.iter().zip(fonts)) {
@@ -1534,7 +1524,7 @@ fn paint(v: &Viewer, hwnd: HWND) {
         // No file yet, or none to come: the window says which.
         let pending = v.pending.borrow().message();
         if let Some(text) = &pending {
-            SetTextColor(mem, c.dim);
+            SetTextColor(mem, c.list_dim);
             let text: Vec<u16> = text.encode_utf16().collect();
             let _ = TextOutW(mem, ORIGIN.x, ORIGIN.y, &text);
         }
@@ -1681,7 +1671,7 @@ fn paint_markdown_row(
             Ink::Text | Ink::Code => c.text,
             Ink::Heading => c.heading,
             Ink::Link => c.link,
-            Ink::Dim => c.dim,
+            Ink::Dim => c.list_dim,
         };
         let font = match (st.bold, st.italic) {
             (false, false) => v.font.get(),
@@ -2471,6 +2461,7 @@ mod tests {
             heading: COLORREF(0),
             link: COLORREF(0),
             code_bg: COLORREF(0),
+            list_dim: COLORREF(0),
         };
         let path = WPath::parse(&format!(r"C:\{name}")).unwrap();
         Viewer::new(&path, colors, Pending::Loading(Arc::new(Slot::default())))

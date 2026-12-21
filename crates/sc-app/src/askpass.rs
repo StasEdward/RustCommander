@@ -90,7 +90,9 @@ fn ask(question: &str) -> Option<String> {
         dark: is_dark,
         bg: p.status_bg,
         text: p.text,
-        edit_bg: p.list_bg,
+        edit_bg: p.panel_bg,
+        sel_bg: p.active_bg,
+        sel_text: p.active_text,
     };
     dialog::secret(&dark, colors, "SSH", &text)
 }

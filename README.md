@@ -176,6 +176,22 @@ RAR archives, the files of SSH servers, and consoles.
   title bar and borders; the popup menus stay light there. To see on a newer Windows what
   an older one gets, start the app with `RUSTCOMMANDER_AS_BUILD` set to that build
   (`14393` for Windows Server 2016).
+- **Your fonts and colors.** *Configuration > Options* (Ctrl+,) has a Font page (the font of the
+  file lists, and the monospace font of the viewer, the file compare and the consoles) and,
+  on its Color page, nine colors of the panels for each of the two themes. They are kept in
+  `RustCommander.ini`, only what differs from the defaults; all colors of a theme can be set
+  there by hand:
+
+  ```ini
+  [Fonts]
+  List=Segoe UI,11
+  Mono=Cascadia Mono,10,bold
+
+  [Colors.Dark]
+  ListBg=#101418
+  Marked=#FFD75F
+  ```
+
 - **Per-monitor DPI aware** (Per-Monitor V2), and long paths (`\\?\`) are supported.
 - **Portable:** settings are stored in `RustCommander.ini` next to the exe. If that folder is
   not writable, the app uses `%APPDATA%\RustCommander`. Settings saved by earlier versions
@@ -356,14 +372,14 @@ Done:
 - Quick filter and folder sizes.
 - Command line, menu bar, drive bar, button bar.
 - Files on SSH servers; consoles in the panels' tabs.
-- Dark theme.
+- Dark theme; configurable fonts and colors.
 - Browsing zip, 7z, tar and RAR archives, RAR volume sets and passwords.
 - Writing into zip archives: copy, move, new folder, rename, delete, F4 save-back.
 - Folder compare and synchronization; file compare (text and hex).
 
 Planned or not done yet:
 - NTFS MFT/USN-based instant search index.
-- Configurable fonts, colors and hotkeys.
+- Configurable hotkeys.
 - Passwords for zip and 7z; writing into 7z and tar; packing new archives.
 - FTP, multi-rename, checksums.
 

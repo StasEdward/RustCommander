@@ -6,7 +6,6 @@ use crate::darkmode::DarkMode;
 use crate::dialog::{
     BUTTON, DialogColors, EDIT, LISTBOX, STATIC, TemplateItem, item_hwnd, set_item_text, template,
 };
-use crate::theme::{DARK, LIGHT};
 use crate::util::scale;
 use sc_core::remote::{MAX_SERVERS, Server};
 use sc_shell::pick::{self, Pick};
@@ -259,9 +258,8 @@ impl State<'_> {
     /// Paints a row of the list: Windows would paint the selected one white on white in the
     /// dark theme.
     fn draw_item(&self, d: &DRAWITEMSTRUCT) {
-        let palette = if self.colors.dark { DARK } else { LIGHT };
         let (bg, fg) = if d.itemState.0 & ODS_SELECTED.0 != 0 {
-            (palette.active_bg, palette.active_text)
+            (self.colors.sel_bg, self.colors.sel_text)
         } else {
             (self.colors.edit_bg, self.colors.text)
         };

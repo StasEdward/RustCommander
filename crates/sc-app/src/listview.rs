@@ -233,12 +233,17 @@ pub fn header(hwnd: HWND) -> HWND {
 /// The right end of the Name header item (header client coordinates): while extensions
 /// follow the name it stands for the hidden Ext column, as in Total Commander. Names run
 /// on below it; the title and a click there are those of Ext.
+/// The width of the Ext part of the Name header at `dpi` (the lists' column DPI).
+fn ext_zone_width(dpi: u32) -> i32 {
+    scale(EXT_ZONE_WIDTH, dpi)
+}
+
 fn ext_zone(hdr: HWND, dpi: u32) -> Option<RECT> {
     let mut rc = RECT::default();
     if send(hdr, HDM_GETITEMRECT, COL_NAME, &mut rc as *mut _ as isize) == 0 {
         return None;
     }
-    let left = rc.right - scale(EXT_ZONE_WIDTH, dpi);
+    let left = rc.right - ext_zone_width(dpi);
     (left > rc.left).then_some(RECT { left, ..rc })
 }
 
@@ -306,7 +311,7 @@ pub fn draw_ext_zone(
             // A header item ends in its divider: one that would end where the zone
             // starts, cut down to that last column of pixels.
             let item = RECT {
-                left: zone.left - scale(EXT_ZONE_WIDTH, dpi),
+                left: zone.left - ext_zone_width(dpi),
                 right: zone.left,
                 ..zone
             };
@@ -476,7 +481,7 @@ fn draw_header_item(hdr: HWND, cd: &NMCUSTOMDRAW, theme: &Theme, ext_zone_on: bo
     );
     let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
     let zone = (ext_zone_on && cd.dwItemSpec == COL_NAME)
-        .then(|| ext_zone(hdr, dpi))
+        .then(|| ext_zone(hdr, theme.column_dpi))
         .flatten();
     let ext_arrow = zone.and_then(|_| {
         let mut ext = HDITEMW {
@@ -829,7 +834,7 @@ pub fn apply_theme(hwnd: HWND, theme: &Theme, dark: &DarkMode) {
             let _ = SetWindowTheme(hdr, PCWSTR::null(), PCWSTR::null());
         }
     }
-    send(hwnd, WM_SETFONT, theme.font.0 as usize, 1);
+    send(hwnd, WM_SETFONT, theme.list_font.0 as usize, 1);
     // SAFETY: valid HWNDs.
     unsafe {
         let _ = InvalidateRect(Some(hwnd), None, true);
@@ -1055,6 +1060,18 @@ pub fn cell_rect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ext_title_fits_its_zone_in_a_large_list_font() {
+        let fonts = sc_core::settings::Fonts {
+            list: sc_core::settings::FontSpec::parse("Arial,20"),
+            mono: None,
+        };
+        let theme = Theme::styled(true, 96, &fonts, &Default::default());
+        let room = ext_zone_width(theme.column_dpi) - 2 * scale(HEADER_TEXT_MARGIN, 96);
+        assert!(crate::theme::text_width(theme.list_font, "Ext") <= room);
+        assert_eq!(ext_zone_width(96), EXT_ZONE_WIDTH);
+    }
 
     fn icon(size: i32) -> RECT {
         RECT {
