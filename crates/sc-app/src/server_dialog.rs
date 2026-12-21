@@ -4,7 +4,7 @@
 use crate::copy_dialog::{text_of, theme_control};
 use crate::darkmode::DarkMode;
 use crate::dialog::{
-    BUTTON, DialogColors, EDIT, STATIC, TemplateItem, item_hwnd, set_item_text, template,
+    BUTTON, DialogColors, EDIT, LISTBOX, STATIC, TemplateItem, item_hwnd, set_item_text, template,
 };
 use crate::theme::{DARK, LIGHT};
 use crate::util::scale;
@@ -35,7 +35,6 @@ const ID_PICK_KEY: i32 = 620;
 const ID_LABEL: i32 = 630;
 const ID_HINT: i32 = 640;
 
-const LISTBOX: u16 = 0x0083;
 /// Height of a row of the list, in 96-DPI pixels.
 const ROW_HEIGHT: i32 = 18;
 

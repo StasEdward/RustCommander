@@ -708,6 +708,8 @@ struct MainWindow {
     pending_surrogate: Cell<Option<u16>>,
     /// Character of a key the panel handled: its WM_CHAR is dropped when it arrives.
     swallow_char: Cell<Option<u16>>,
+    /// The section the configuration window was last closed on: it opens there again.
+    config_section: Cell<crate::config_dialog::Section>,
     /// Last frame of the window while neither minimized nor maximized (screen pixels):
     /// saved at exit so the next start opens at the same place.
     normal_rect: Cell<Option<RECT>>,
@@ -1018,6 +1020,7 @@ pub fn run() -> Result<()> {
         quick_search: RefCell::new((Vec::new(), None)),
         pending_surrogate: Cell::new(None),
         swallow_char: Cell::new(None),
+        config_section: Cell::default(),
         normal_rect: Cell::new(None),
         known_archives: RefCell::new(Vec::new()),
         pinned_archives: RefCell::new(Vec::new()),

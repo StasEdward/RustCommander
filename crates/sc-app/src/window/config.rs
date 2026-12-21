@@ -2,16 +2,25 @@
 //! main window does when they change.
 
 use super::*;
-use crate::config_dialog::{Changes, Values};
+use crate::config_dialog::{self, Changes, Values};
 
 impl MainWindow {
-    /// Ctrl+, : settings window.
+    /// Ctrl+, : the configuration window. Apply and OK come back through `apply_settings`
+    /// while it is open.
     pub(super) fn show_settings(&self) {
-        let current = self.settings_values();
-        let colors = self.dialog_colors();
-        if let Some(new) = dialog::settings(self.hwnd(), &self.dark, colors, current) {
-            self.apply_settings(&new);
-        }
+        let mut apply = |new: &Values| {
+            self.apply_settings(new);
+            self.dialog_colors()
+        };
+        let section = config_dialog::show(
+            self.hwnd(),
+            &self.dark,
+            self.dialog_colors(),
+            self.settings_values(),
+            self.config_section.get(),
+            &mut apply,
+        );
+        self.config_section.set(section);
     }
 
     /// The settings as the window shows them.

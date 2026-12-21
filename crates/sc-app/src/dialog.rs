@@ -1,7 +1,6 @@
 //! Small modal text-input dialog (target path for F5/F6, new name, new folder name),
 //! built from an in-memory template and themed like the main window.
 
-use crate::config_dialog::Values;
 use crate::darkmode::DarkMode;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -17,7 +16,7 @@ use windows::core::{PCWSTR, w};
 const ID_EDIT: i32 = 100;
 const ID_PROMPT: i32 = 101;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct DialogColors {
     pub dark: bool,
     pub bg: COLORREF,
@@ -317,89 +316,13 @@ unsafe fn wipe_edit(edit: HWND, len: usize) {
     }
 }
 
-// ----- Settings dialog -------------------------------------------------------------------
-
-const ID_THEME: i32 = 200;
-const ID_UNDOC: i32 = 201;
-const ID_EDITOR: i32 = 202;
-const ID_L_THEME: i32 = 210;
-const ID_L_UNDOC: i32 = 211;
-const ID_L_EDITOR: i32 = 212;
-const ID_L_NOTE: i32 = 213;
-const ID_HIDDEN: i32 = 203;
-const ID_SYSTEM: i32 = 204;
-const ID_SPECIAL: i32 = 205;
-const ID_L_PANELS: i32 = 214;
-const ID_L_HIDDEN: i32 = 215;
-const ID_L_SYSTEM: i32 = 216;
-const ID_L_SPECIAL: i32 = 217;
-const ID_UPDATES: i32 = 206;
-const ID_L_UPDATES: i32 = 218;
-const ID_EXT_AFTER: i32 = 207;
-const ID_L_EXT_AFTER: i32 = 219;
-/// Check boxes of the settings dialog, each with its clickable label.
-const CHECKS: [(i32, i32); 6] = [
-    (ID_UNDOC, ID_L_UNDOC),
-    (ID_HIDDEN, ID_L_HIDDEN),
-    (ID_SYSTEM, ID_L_SYSTEM),
-    (ID_SPECIAL, ID_L_SPECIAL),
-    (ID_EXT_AFTER, ID_L_EXT_AFTER),
-    (ID_UPDATES, ID_L_UPDATES),
-];
-
-struct SettingsState<'a> {
-    dark: &'a DarkMode,
-    colors: DialogColors,
-    values: Values,
-    bg_brush: HBRUSH,
-    edit_brush: HBRUSH,
-    result: Option<Values>,
-}
-
-/// Modal settings dialog. Returns the new values, or None if cancelled.
-pub fn settings(
-    owner: HWND,
-    dark: &DarkMode,
-    colors: DialogColors,
-    values: Values,
-) -> Option<Values> {
-    // SAFETY: CreateSolidBrush has no preconditions; brushes are deleted below.
-    let (bg_brush, edit_brush) = unsafe {
-        (
-            CreateSolidBrush(colors.bg),
-            CreateSolidBrush(colors.edit_bg),
-        )
-    };
-    let mut state = SettingsState {
-        dark,
-        colors,
-        values,
-        bg_brush,
-        edit_brush,
-        result: None,
-    };
-    let template = settings_template();
-    // SAFETY: valid DWORD-aligned template; `state` outlives the modal loop.
-    unsafe {
-        DialogBoxIndirectParamW(
-            None,
-            template.as_ptr() as *const DLGTEMPLATE,
-            Some(owner),
-            Some(settings_proc),
-            LPARAM(&mut state as *mut SettingsState as isize),
-        );
-        let _ = DeleteObject(HGDIOBJ(bg_brush.0));
-        let _ = DeleteObject(HGDIOBJ(edit_brush.0));
-    }
-    state.result
-}
-
 /// One control of an in-memory dialog template: style (WS_CHILD | WS_VISIBLE are added),
 /// rectangle in dialog units, id, and predefined class atom.
 pub(crate) type TemplateItem = (u32, [i16; 4], i32, u16);
 pub(crate) const BUTTON: u16 = 0x0080;
 pub(crate) const EDIT: u16 = 0x0081;
 pub(crate) const STATIC: u16 = 0x0082;
+pub(crate) const LISTBOX: u16 = 0x0083;
 pub(crate) const COMBO: u16 = 0x0085;
 pub(crate) const SS_NOTIFY: u32 = 0x0100;
 
@@ -407,6 +330,24 @@ pub(crate) const SS_NOTIFY: u32 = 0x0100;
 /// dialog units, so the layout follows the font and the monitor DPI. The result is u32
 /// storage, so the template start is DWORD-aligned as DialogBoxIndirectParamW requires.
 pub(crate) fn template(title: &str, size: (i16, i16), items: &[TemplateItem]) -> Vec<u32> {
+    let style =
+        (WS_POPUP | WS_CAPTION | WS_SYSMENU).0 | (DS_MODALFRAME | DS_SETFONT | DS_CENTER) as u32;
+    template_of(style, title, size, items)
+}
+
+/// In-memory template of a page inside another dialog: a child without a caption, at (0, 0)
+/// until the parent places it, in the same font and units as `template`. DS_CONTROL lets Tab
+/// walk into its controls from the parent's.
+pub(crate) fn child_template(size: (i16, i16), items: &[TemplateItem]) -> Vec<u32> {
+    template_of(
+        WS_CHILD.0 | (DS_CONTROL | DS_SETFONT) as u32,
+        "",
+        size,
+        items,
+    )
+}
+
+fn template_of(style: u32, title: &str, size: (i16, i16), items: &[TemplateItem]) -> Vec<u32> {
     let mut t: Vec<u16> = Vec::new();
     let push_u32 = |t: &mut Vec<u16>, v: u32| {
         t.push(v as u16);
@@ -416,8 +357,6 @@ pub(crate) fn template(title: &str, size: (i16, i16), items: &[TemplateItem]) ->
         t.extend(s.encode_utf16());
         t.push(0);
     };
-    let style =
-        (WS_POPUP | WS_CAPTION | WS_SYSMENU).0 | (DS_MODALFRAME | DS_SETFONT | DS_CENTER) as u32;
     push_u32(&mut t, style);
     push_u32(&mut t, 0);
     t.push(items.len() as u16);
@@ -450,243 +389,11 @@ pub(crate) fn template(title: &str, size: (i16, i16), items: &[TemplateItem]) ->
         .collect()
 }
 
-fn settings_template() -> Vec<u32> {
-    let items: &[TemplateItem] = &[
-        (0, [7, 9, 60, 10], ID_L_THEME, STATIC),
-        (
-            (CBS_DROPDOWNLIST as u32) | WS_TABSTOP.0 | WS_VSCROLL.0,
-            [70, 7, 90, 60],
-            ID_THEME,
-            COMBO,
-        ),
-        (
-            (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0,
-            [70, 26, 10, 10],
-            ID_UNDOC,
-            BUTTON,
-        ),
-        (SS_NOTIFY, [82, 27, 190, 10], ID_L_UNDOC, STATIC),
-        (0, [7, 46, 60, 10], ID_L_EDITOR, STATIC),
-        (
-            (ES_AUTOHSCROLL as u32) | WS_BORDER.0 | WS_TABSTOP.0,
-            [70, 44, 203, 12],
-            ID_EDITOR,
-            EDIT,
-        ),
-        (0, [7, 63, 60, 10], ID_L_PANELS, STATIC),
-        (
-            (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0,
-            [70, 62, 10, 10],
-            ID_HIDDEN,
-            BUTTON,
-        ),
-        (SS_NOTIFY, [82, 63, 190, 10], ID_L_HIDDEN, STATIC),
-        (
-            (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0,
-            [70, 76, 10, 10],
-            ID_SYSTEM,
-            BUTTON,
-        ),
-        (SS_NOTIFY, [82, 77, 190, 10], ID_L_SYSTEM, STATIC),
-        (
-            (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0,
-            [70, 90, 10, 10],
-            ID_SPECIAL,
-            BUTTON,
-        ),
-        (SS_NOTIFY, [82, 91, 190, 10], ID_L_SPECIAL, STATIC),
-        (
-            (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0,
-            [70, 104, 10, 10],
-            ID_EXT_AFTER,
-            BUTTON,
-        ),
-        (SS_NOTIFY, [82, 105, 190, 10], ID_L_EXT_AFTER, STATIC),
-        (
-            (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0,
-            [70, 118, 10, 10],
-            ID_UPDATES,
-            BUTTON,
-        ),
-        (SS_NOTIFY, [82, 119, 190, 10], ID_L_UPDATES, STATIC),
-        (0, [7, 136, 266, 18], ID_L_NOTE, STATIC),
-        (
-            (BS_DEFPUSHBUTTON as u32) | WS_TABSTOP.0,
-            [169, 160, 50, 14],
-            IDOK.0,
-            BUTTON,
-        ),
-        (WS_TABSTOP.0, [223, 160, 50, 14], IDCANCEL.0, BUTTON),
-    ];
-    template("Settings", (280, 181), items)
-}
-
 pub(crate) fn set_item_text(dlg: HWND, id: i32, text: &str) {
     let w: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
     // SAFETY: NUL-terminated text for the duration of the call.
     unsafe {
         let _ = SetWindowTextW(item_hwnd(dlg, id), PCWSTR(w.as_ptr()));
-    }
-}
-
-unsafe extern "system" fn settings_proc(
-    dlg: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> isize {
-    // SAFETY: the arguments go on as Windows gave them. The guard keeps a panic from
-    // unwinding into Windows, which would end the process (see `crash`).
-    crate::crash::guard(0, || unsafe {
-        settings_proc_unguarded(dlg, msg, wparam, lparam)
-    })
-}
-
-/// The body of `settings_proc`, run under its panic guard.
-unsafe fn settings_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
-    use sc_core::settings::ThemeMode;
-    const MODES: [(ThemeMode, &str); 3] = [
-        (ThemeMode::System, "Same as Windows"),
-        (ThemeMode::Light, "Light"),
-        (ThemeMode::Dark, "Dark"),
-    ];
-    // SAFETY: GWLP_USERDATA holds the SettingsState pointer set in WM_INITDIALOG; it lives
-    // on the stack of `settings` for the whole modal loop. Single-threaded access.
-    unsafe {
-        if msg == WM_INITDIALOG {
-            SetWindowLongPtrW(dlg, GWLP_USERDATA, lparam.0);
-            let st = &*(lparam.0 as *const SettingsState);
-            set_item_text(dlg, ID_L_THEME, "Theme:");
-            set_item_text(
-                dlg,
-                ID_L_UNDOC,
-                "Dark menus and scroll bars (undocumented API)",
-            );
-            set_item_text(dlg, ID_L_EDITOR, "F4 editor:");
-            set_item_text(dlg, ID_L_PANELS, "Panels:");
-            set_item_text(dlg, ID_L_HIDDEN, "Show hidden files");
-            set_item_text(dlg, ID_L_SYSTEM, "Show system files");
-            set_item_text(
-                dlg,
-                ID_L_SPECIAL,
-                "Show icons for special folders: normal file system",
-            );
-            set_item_text(
-                dlg,
-                ID_L_EXT_AFTER,
-                "Show file extensions directly after the file name",
-            );
-            set_item_text(dlg, ID_L_UPDATES, "Check for updates at startup");
-            set_item_text(
-                dlg,
-                ID_L_NOTE,
-                "The dark menus option takes effect after a restart. The editor gets the file path in quotes.",
-            );
-            set_item_text(dlg, IDOK.0, "OK");
-            set_item_text(dlg, IDCANCEL.0, "Cancel");
-            let combo = item_hwnd(dlg, ID_THEME);
-            for (i, (mode, name)) in MODES.iter().enumerate() {
-                let w: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
-                SendMessageW(
-                    combo,
-                    CB_ADDSTRING,
-                    Some(WPARAM(0)),
-                    Some(LPARAM(w.as_ptr() as isize)),
-                );
-                if *mode == st.values.theme_mode {
-                    SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(i)), None);
-                }
-            }
-            let v = &st.values;
-            for (id, on) in [
-                (ID_UNDOC, v.undocumented_dark_mode),
-                (ID_HIDDEN, v.show_hidden),
-                (ID_SYSTEM, v.show_system),
-                (ID_SPECIAL, v.special_folder_icons),
-                (ID_EXT_AFTER, v.ext_after_name),
-                (ID_UPDATES, v.check_updates),
-            ] {
-                let _ = CheckDlgButton(dlg, id, if on { BST_CHECKED } else { BST_UNCHECKED });
-            }
-            set_item_text(dlg, ID_EDITOR, &st.values.editor);
-            let use_dark = st.colors.dark && st.dark.undoc_active();
-            for (id, theme) in [
-                (IDOK.0, w!("DarkMode_Explorer")),
-                (IDCANCEL.0, w!("DarkMode_Explorer")),
-                (ID_UNDOC, w!("DarkMode_Explorer")),
-                (ID_HIDDEN, w!("DarkMode_Explorer")),
-                (ID_SYSTEM, w!("DarkMode_Explorer")),
-                (ID_SPECIAL, w!("DarkMode_Explorer")),
-                (ID_EXT_AFTER, w!("DarkMode_Explorer")),
-                (ID_UPDATES, w!("DarkMode_Explorer")),
-                (ID_THEME, w!("DarkMode_CFD")),
-                (ID_EDITOR, w!("DarkMode_CFD")),
-            ] {
-                let h = item_hwnd(dlg, id);
-                st.dark.allow_dark_for_window(h, use_dark);
-                if use_dark {
-                    let _ = SetWindowTheme(h, theme, PCWSTR::null());
-                }
-            }
-            st.dark.apply_to_window(dlg, st.colors.dark);
-            return 1; // default focus
-        }
-        let ptr = GetWindowLongPtrW(dlg, GWLP_USERDATA) as *mut SettingsState;
-        if ptr.is_null() {
-            return 0;
-        }
-        let st = &mut *ptr;
-        match msg {
-            WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
-                let hdc = HDC(wparam.0 as _);
-                SetTextColor(hdc, st.colors.text);
-                SetBkColor(hdc, st.colors.bg);
-                st.bg_brush.0 as isize
-            }
-            WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
-                let hdc = HDC(wparam.0 as _);
-                SetTextColor(hdc, st.colors.text);
-                SetBkColor(hdc, st.colors.edit_bg);
-                st.edit_brush.0 as isize
-            }
-            WM_COMMAND => {
-                let id = (wparam.0 & 0xFFFF) as i32;
-                let checked = |id| IsDlgButtonChecked(dlg, id) == BST_CHECKED.0;
-                if let Some(&(check, _)) = CHECKS.iter().find(|c| c.1 == id) {
-                    let on = checked(check);
-                    let _ =
-                        CheckDlgButton(dlg, check, if on { BST_UNCHECKED } else { BST_CHECKED });
-                    1
-                } else if id == IDOK.0 {
-                    let sel = SendMessageW(item_hwnd(dlg, ID_THEME), CB_GETCURSEL, None, None).0;
-                    let theme_mode = MODES
-                        .get(sel.max(0) as usize)
-                        .map_or(st.values.theme_mode, |m| m.0);
-                    let editor = crate::config_dialog::editor_from(&crate::copy_dialog::text_of(
-                        item_hwnd(dlg, ID_EDITOR),
-                    ));
-                    st.result = Some(Values {
-                        theme_mode,
-                        undocumented_dark_mode: checked(ID_UNDOC),
-                        editor,
-                        show_hidden: checked(ID_HIDDEN),
-                        show_system: checked(ID_SYSTEM),
-                        special_folder_icons: checked(ID_SPECIAL),
-                        ext_after_name: checked(ID_EXT_AFTER),
-                        check_updates: checked(ID_UPDATES),
-                        show_button_bar: st.values.show_button_bar,
-                    });
-                    let _ = EndDialog(dlg, 1);
-                    1
-                } else if id == IDCANCEL.0 {
-                    let _ = EndDialog(dlg, 0);
-                    1
-                } else {
-                    0
-                }
-            }
-            _ => 0,
-        }
     }
 }
 
