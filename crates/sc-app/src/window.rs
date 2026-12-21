@@ -8662,27 +8662,53 @@ fn run_program(program: String, args: String, dir: Option<WPath>) {
         .name("sc-run".into())
         .spawn(move || {
             let _com = ComApartment::init_sta();
-            let Some(full) = programs::locate(&program, None) else {
-                error_box(&format!(
-                    "Cannot find the editor {program}.\nGive its full path in the settings."
-                ));
-                return;
-            };
-            let program = wide(&full);
-            let args = wide(&args);
-            let dir = dir.map(|d| d.to_shell_display_nul());
-            // SAFETY: NUL-terminated strings that outlive the call.
-            unsafe {
-                ShellExecuteW(
-                    None,
-                    w!("open"),
-                    PCWSTR(program.as_ptr()),
-                    PCWSTR(args.as_ptr()),
-                    dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
-                    SW_SHOWNORMAL,
-                );
+            if let Some(problem) = start_editor(&program, &args, dir.as_ref()) {
+                error_box(&problem);
             }
         });
+}
+
+/// Starts the editor `program` with `args` in `dir`, like a command line program
+/// (`launch`): by its full path, Windows showing nothing itself. The message to show when
+/// it was not started; None when it was, or when the user refused it.
+fn start_editor(program: &str, args: &str, dir: Option<&WPath>) -> Option<String> {
+    let Some(full) = programs::locate(program, None) else {
+        return Some(format!(
+            "Cannot find the editor {program}.\nGive its full path in the settings."
+        ));
+    };
+    let e = shell_execute_as(&full, args, dir, false, SW_SHOWNORMAL).err()?;
+    editor_start_problem(
+        &full,
+        e.code().0 as u32,
+        &e.message(),
+        programs::from_internet(&full),
+    )
+}
+
+/// What to say when Windows did not start the editor `program`: its own `message` for the
+/// error `code`, and for a program marked as downloaded (`from_internet`) how to allow it,
+/// since Windows cancels those without a word. None for a cancelled start of a program
+/// without the mark: the user refused a UAC prompt.
+fn editor_start_problem(
+    program: &str,
+    code: u32,
+    message: &str,
+    from_internet: bool,
+) -> Option<String> {
+    const CANCELLED: u32 = 0x8007_04C7; // ERROR_CANCELLED
+    let mut text = match (code == CANCELLED, from_internet) {
+        (true, false) => return None,
+        (true, true) => format!("Windows did not start the editor {program}."),
+        (false, _) => format!("Cannot start the editor {program}:\n{message}"),
+    };
+    if from_internet {
+        text.push_str(
+            "\n\nThe file is marked as downloaded from the internet, and Windows may refuse \
+             to start it. If you trust it, open its Properties in Explorer and tick Unblock.",
+        );
+    }
+    Some(text)
 }
 
 /// Opens a file with its associated program on a separate thread: ShellExecute can block
@@ -8735,20 +8761,21 @@ fn measure_text(hwnd: HWND, theme: &Theme, text: &str) -> i32 {
 /// ShellExecuteExW with a normal window; with `show_errors` false Windows shows no error
 /// dialog.
 fn shell_execute(file: &str, params: &str, dir: &WPath, show_errors: bool) -> Result<()> {
-    shell_execute_as(file, params, dir, show_errors, SW_SHOWNORMAL)
+    shell_execute_as(file, params, Some(dir), show_errors, SW_SHOWNORMAL)
 }
 
-/// `shell_execute` with the window `show` asks for.
+/// `shell_execute` with the window `show` asks for; without `dir`, in the app's own
+/// current folder.
 fn shell_execute_as(
     file: &str,
     params: &str,
-    dir: &WPath,
+    dir: Option<&WPath>,
     show_errors: bool,
     show: SHOW_WINDOW_CMD,
 ) -> Result<()> {
     let file = wide(file);
     let params = wide(params);
-    let dir = dir.to_shell_display_nul();
+    let dir = dir.map(WPath::to_shell_display_nul);
     let mut mask = SEE_MASK_NOASYNC;
     if !show_errors {
         mask |= SEE_MASK_FLAG_NO_UI;
@@ -8759,7 +8786,7 @@ fn shell_execute_as(
         lpVerb: w!("open"),
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: PCWSTR(params.as_ptr()),
-        lpDirectory: PCWSTR(dir.as_ptr()),
+        lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
         nShow: show.0,
         ..Default::default()
     };
@@ -9196,6 +9223,36 @@ fn setting_name(lparam: LPARAM) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_editor_start_is_told() {
+        const CANCELLED: u32 = 0x8007_04C7;
+        let ed = r"C:\Tools\ed.exe";
+        assert_eq!(
+            editor_start_problem(ed, CANCELLED, "The operation was canceled.", false),
+            None,
+            "a UAC prompt the user refused needs no message"
+        );
+        // Windows cancels a downloaded program without a word: say why, and what to do.
+        let blocked = editor_start_problem(ed, CANCELLED, "The operation was canceled.", true)
+            .expect("a message");
+        assert!(blocked.contains(ed), "{blocked}");
+        assert!(blocked.contains("Unblock"), "{blocked}");
+        let denied =
+            editor_start_problem(ed, 0x8007_0005, "Access is denied.", false).expect("a message");
+        assert!(denied.contains(ed), "{denied}");
+        assert!(denied.contains("Access is denied."), "{denied}");
+        assert!(!denied.contains("Unblock"), "{denied}");
+    }
+
+    #[test]
+    fn an_editor_windows_does_not_start_gives_a_message() {
+        let missing = r"C:\sc_no_such_dir\sc_no_such_editor.exe";
+        let problem = start_editor(missing, "\"x.txt\"", None).expect("a message");
+        assert!(problem.contains(missing), "{problem}");
+        let unknown = start_editor("sc_no_such_editor_name", "", None).expect("a message");
+        assert!(unknown.contains("Cannot find the editor"), "{unknown}");
+    }
 
     #[test]
     fn new_file_names() {

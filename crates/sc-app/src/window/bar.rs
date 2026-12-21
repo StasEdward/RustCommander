@@ -1120,7 +1120,7 @@ fn start_program(command: String, params: String, dir: WPath, show: ShowMode) {
                 ShowMode::Minimized => SW_SHOWMINNOACTIVE,
                 ShowMode::Maximized => SW_SHOWMAXIMIZED,
             };
-            if let Err(e) = shell_execute_as(&found, args.trim(), &dir, false, show)
+            if let Err(e) = shell_execute_as(&found, args.trim(), Some(&dir), false, show)
                 && e.code().0 as u32 != CANCELLED
             {
                 error_box(&format!("Cannot start {found}:\n{}", e.message()));
