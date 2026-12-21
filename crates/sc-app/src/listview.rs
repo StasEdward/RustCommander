@@ -7,9 +7,11 @@
 use crate::darkmode::DarkMode;
 use crate::theme::Theme;
 use crate::util::scale;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, FillRect, HDC, HGDIOBJ, InvalidateRect,
+    COLOR_BTNTEXT, CreateSolidBrush, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject,
+    DrawTextW, FillRect, GetSysColor, HDC, HGDIOBJ, InvalidateRect, RestoreDC, SaveDC,
+    ScreenToClient, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -33,6 +35,10 @@ pub const COLUMNS: [Column; 5] = [
     ("Attr", 48, false),
 ];
 const NAME_MIN_WIDTH: i32 = 80;
+/// Width at 96 DPI of the "Ext" part of the Name header (see `draw_ext_zone`).
+const EXT_ZONE_WIDTH: i32 = 36;
+/// Space at 96 DPI between a header item's left edge and its title.
+const HEADER_TEXT_MARGIN: i32 = 6;
 
 fn send(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize {
     // SAFETY: callers pass messages whose wparam/lparam are plain values or pointers to
@@ -106,13 +112,20 @@ fn insert_columns(hwnd: HWND, dpi: u32, columns: &[Column]) {
     }
 }
 
-/// Fixed columns follow the DPI; Name fills what is left of the client width.
-pub fn fit_columns(hwnd: HWND, dpi: u32) {
-    fit_columns_with(hwnd, dpi, &COLUMNS);
+/// Fixed columns follow the DPI; Name fills what is left of the client width. With
+/// `ext_after_name` the Name column shows whole names, so the Ext column is hidden (it stays
+/// in the list with no width: the column numbers do not change). Its title stays, drawn
+/// into the right end of the Name header (`draw_ext_zone`).
+pub fn fit_columns(hwnd: HWND, dpi: u32, ext_after_name: bool) {
+    fit_columns_hiding(hwnd, dpi, &COLUMNS, ext_after_name.then_some(COL_EXT));
 }
 
 /// Fixed columns follow the DPI; the column with width 0 fills the rest.
 pub fn fit_columns_with(hwnd: HWND, dpi: u32, columns: &[Column]) {
+    fit_columns_hiding(hwnd, dpi, columns, None);
+}
+
+fn fit_columns_hiding(hwnd: HWND, dpi: u32, columns: &[Column], hidden: Option<usize>) {
     let mut rc = Default::default();
     // SAFETY: valid HWND and out RECT.
     if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() {
@@ -129,6 +142,10 @@ pub fn fit_columns_with(hwnd: HWND, dpi: u32, columns: &[Column]) {
     let mut fixed = 0;
     let mut fill = None;
     for (i, (_, width, _)) in columns.iter().enumerate() {
+        if hidden == Some(i) {
+            set(i, 0);
+            continue;
+        }
         if *width == 0 {
             fill = Some(i);
             continue;
@@ -212,6 +229,146 @@ pub fn header(hwnd: HWND) -> HWND {
     HWND(send(hwnd, LVM_GETHEADER, 0, 0) as _)
 }
 
+/// The right end of the Name header item (header client coordinates): while extensions
+/// follow the name it stands for the hidden Ext column, as in Total Commander. Names run
+/// on below it; the title and a click there are those of Ext.
+fn ext_zone(hdr: HWND, dpi: u32) -> Option<RECT> {
+    let mut rc = RECT::default();
+    if send(hdr, HDM_GETITEMRECT, COL_NAME, &mut rc as *mut _ as isize) == 0 {
+        return None;
+    }
+    let left = rc.right - scale(EXT_ZONE_WIDTH, dpi);
+    (left > rc.left).then_some(RECT { left, ..rc })
+}
+
+/// Whether the mouse message being handled (a click on the Name header) was on its
+/// "Ext" part.
+pub fn ext_zone_clicked(list: HWND, dpi: u32) -> bool {
+    let hdr = header(list);
+    let Some(zone) = ext_zone(hdr, dpi) else {
+        return false;
+    };
+    // SAFETY: no preconditions.
+    let pos = unsafe { GetMessagePos() };
+    // Screen coordinates are signed: a monitor left of or above the primary one.
+    let mut pt = POINT {
+        x: i32::from(pos as u16 as i16),
+        y: i32::from((pos >> 16) as u16 as i16),
+    };
+    // SAFETY: valid HWND and POINT.
+    let _ = unsafe { ScreenToClient(hdr, &mut pt) };
+    (zone.left..zone.right).contains(&pt.x)
+}
+
+/// Draws the "Ext" part over the painted Name header item: the divider before it, the
+/// title and, when the list is sorted by extension, the sort arrow (the hidden Ext item
+/// carries the arrow flags, see `set_sort_arrow`). `state` is the item's custom draw
+/// state; `text` is the title color, None for the theme's own.
+pub fn draw_ext_zone(
+    hdr: HWND,
+    hdc: HDC,
+    state: NMCUSTOMDRAW_DRAW_STATE_FLAGS,
+    dpi: u32,
+    text: Option<COLORREF>,
+) {
+    let Some(zone) = ext_zone(hdr, dpi) else {
+        return;
+    };
+    let mut ext = HDITEMW {
+        mask: HDI_FORMAT,
+        ..Default::default()
+    };
+    send(hdr, HDM_GETITEMW, COL_EXT, &mut ext as *mut _ as isize);
+    let arrow = if ext.fmt.0 & HDF_SORTUP.0 != 0 {
+        Some(HSAS_SORTEDUP)
+    } else if ext.fmt.0 & HDF_SORTDOWN.0 != 0 {
+        Some(HSAS_SORTEDDOWN)
+    } else {
+        None
+    };
+    let item_state = if state.0 & CDIS_SELECTED.0 != 0 {
+        HIS_PRESSED
+    } else if state.0 & CDIS_HOT.0 != 0 {
+        HIS_HOT
+    } else {
+        HIS_NORMAL
+    };
+    let mut title: Vec<u16> = COLUMNS[COL_EXT].0.encode_utf16().collect();
+    // SAFETY: `hdc` is the header's paint DC for the Name item, given to its custom draw;
+    // its state is saved and restored around the drawing. The theme handle is closed
+    // before returning; rectangles and the text buffer are locals.
+    unsafe {
+        let saved = SaveDC(hdc);
+        let theme = OpenThemeData(Some(hdr), w!("Header"));
+        let mut color = text;
+        if !theme.is_invalid() {
+            // A header item ends in its divider: one that would end where the zone
+            // starts, cut down to that last column of pixels.
+            let item = RECT {
+                left: zone.left - scale(EXT_ZONE_WIDTH, dpi),
+                right: zone.left,
+                ..zone
+            };
+            let clip = RECT {
+                left: zone.left - 1,
+                ..item
+            };
+            let _ = DrawThemeBackground(
+                theme,
+                hdc,
+                HP_HEADERITEM.0,
+                item_state.0,
+                &item,
+                Some(&clip),
+            );
+            if let Some(arrow) = arrow
+                && let Ok(size) = GetThemePartSize(
+                    theme,
+                    Some(hdc),
+                    HP_HEADERSORTARROW.0,
+                    arrow.0,
+                    None,
+                    TS_TRUE,
+                )
+            {
+                // Where the header draws its own: centered at the top of the item.
+                let left = zone.left + (zone.right - zone.left - size.cx) / 2;
+                let rc = RECT {
+                    left,
+                    top: zone.top,
+                    right: left + size.cx,
+                    bottom: zone.top + size.cy,
+                };
+                let _ = DrawThemeBackground(theme, hdc, HP_HEADERSORTARROW.0, arrow.0, &rc, None);
+            }
+            if color.is_none() {
+                color = GetThemeColor(theme, HP_HEADERITEM.0, HIS_NORMAL.0, TMT_TEXTCOLOR).ok();
+            }
+            let _ = CloseThemeData(theme);
+        }
+        let font = send(hdr, WM_GETFONT, 0, 0);
+        if font != 0 {
+            SelectObject(hdc, HGDIOBJ(font as _));
+        }
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(
+            hdc,
+            color.unwrap_or_else(|| COLORREF(GetSysColor(COLOR_BTNTEXT))),
+        );
+        let mut rc = RECT {
+            left: zone.left + scale(HEADER_TEXT_MARGIN, dpi),
+            ..zone
+        };
+        DrawTextW(
+            hdc,
+            &mut title,
+            &mut rc,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+        let _ = RestoreDC(hdc, saved);
+    }
+}
+
 fn set_colors(hwnd: HWND, theme: &Theme) {
     let p = &theme.palette;
     send(hwnd, LVM_SETBKCOLOR, 0, p.list_bg.0 as isize);
@@ -268,6 +425,14 @@ pub fn invalidate(hwnd: HWND) {
     }
 }
 
+/// Repaints the column header of a list.
+pub fn invalidate_header(hwnd: HWND) {
+    // SAFETY: valid HWND.
+    unsafe {
+        let _ = InvalidateRect(Some(header(hwnd)), None, true);
+    }
+}
+
 pub fn redraw_row(hwnd: HWND, row: usize) {
     send(hwnd, LVM_REDRAWITEMS, row, row as isize);
 }
@@ -314,6 +479,12 @@ pub fn set_sort_arrow(hwnd: HWND, column: usize, descending: bool) {
         }
         item.fmt = HEADER_CONTROL_FORMAT_FLAGS(fmt);
         send(hdr, HDM_SETITEMW, i, &item as *const _ as isize);
+    }
+    // The arrow of a hidden Ext column is drawn in the Name item (`draw_ext_zone`), which
+    // the header does not repaint for a change of another item.
+    // SAFETY: valid HWND.
+    unsafe {
+        let _ = InvalidateRect(Some(hdr), None, false);
     }
 }
 
