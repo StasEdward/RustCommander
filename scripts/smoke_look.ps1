@@ -131,6 +131,11 @@ function Off($a, $b) {
   [Math]::Max([Math]::Abs($x.L + $x.R - $y.L - $y.R), [Math]::Abs($x.T + $x.B - $y.T - $y.B)) / 2
 }
 
+# The Windows message font as the Font page names it when no list font is chosen.
+Add-Type -AssemblyName System.Drawing
+$ui = [System.Drawing.SystemFonts]::MessageBoxFont
+$uiFont = "$($ui.Name), $([Math]::Round($ui.SizeInPoints)) pt"
+
 try {
   '1. nothing set: the look as built in'
   Start-App ''
@@ -140,7 +145,7 @@ try {
   Check 'the built-in background' (Back) '191919'
   Open-Config 2; $pg = Page $d
   Check 'the Font page' (Section $d) 'Font'
-  Check 'the list font is named' (Field $pg 760) 'Segoe UI, 9 pt - report.pdf'
+  Check 'the list font is named' (Field $pg 760) "$uiFont - report.pdf"
   Check 'the monospace font is named' (Field $pg 763) 'Consolas, 10 pt - fn main() {}'
   Push $pg 762; Push $pg 765
   Check 'Default changes nothing here' (CanApply $d) 'False'
@@ -174,6 +179,22 @@ try {
   Check 'the background of the INI' (Back) '302010'
   Check 'fewer rows in the larger font' ((PerPage) -lt $rows) 'True'
   Shot $main 'main-20pt'
+  # The rename box: two clicks on a name, a pause apart, as the user starts one. It is in the
+  # list's font, as tall as a row of 20 points (40 pixels of header and of row at 96 DPI).
+  $s = [W.U]::GetDpiForWindow($main) / 96; $y = [int]((40 + 41 + 20) * $s); $x = [int](60 * $s)
+  $lp = [IntPtr](($y -shl 16) -bor $x); $dbl = 500
+  foreach ($i in 1, 2) {
+    [void][W.U]::PostMessageW($l1, 0x201, [IntPtr]1, $lp); [void][W.U]::PostMessageW($l1, 0x202, [IntPtr]0, $lp)
+    Start-Sleep -Milliseconds 1600
+  }
+  $e = [W.U]::FindWindowExW($main, [IntPtr]::Zero, 'Edit', $N)
+  Check 'a rename box came' ($e -ne [IntPtr]::Zero) 'True'
+  if ($e -ne [IntPtr]::Zero) {
+    $r = New-Object W.U+RECT; [void][W.U]::GetWindowRect($e, [ref]$r)
+    Check 'it is as tall as the large rows' (($r.B - $r.T) -ge 32 * $s) 'True'
+    Shot $main 'rename-20pt'
+    [void][W.U]::PostMessageW($e, 0x100, [IntPtr]0x1B, [IntPtr]0); Start-Sleep -Milliseconds 400
+  }
   Open-Config 2; $pg = Page $d; Shot $d 'font-set'
   Check 'the page names the font of the INI' (Field $pg 760) 'Segoe UI, 20 pt - report.pdf'
   Check 'and the bold one' (Field $pg 763) 'Consolas, 12 pt, bold - fn main() {}'
@@ -209,7 +230,7 @@ try {
   Check 'the app runs' $p.HasExited 'False'
   Check 'in the built-in background' (Back) '191919'
   Open-Config 2; $pg = Page $d
-  Check 'a font that is not installed is the default font' (Field $pg 760) 'Segoe UI, 9 pt - report.pdf'
+  Check 'a font that is not installed is the default font' (Field $pg 760) "$uiFont - report.pdf"
   Check 'a size of 500 is the default font' (Field $pg 763) 'Consolas, 10 pt - fn main() {}'
   Push $d 2; Stop-App
 } finally {

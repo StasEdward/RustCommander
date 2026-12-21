@@ -65,10 +65,6 @@ impl MainWindow {
             self.invalidate_chrome(0);
             self.invalidate_chrome(1);
         }
-        if changes.look {
-            // The rows and the columns follow the list font.
-            self.layout();
-        }
         if changes.hide_attrs {
             self.apply_hide_attrs();
         }

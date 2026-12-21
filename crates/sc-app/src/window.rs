@@ -1668,6 +1668,11 @@ impl MainWindow {
         Theme::styled(is_dark, dpi, &s.fonts, &s.colors)
     }
 
+    /// The DPI the fixed columns of the lists are sized by (see `Theme::column_dpi`).
+    fn column_dpi(&self) -> u32 {
+        self.theme.borrow().column_dpi
+    }
+
     fn dpi(&self) -> u32 {
         self.theme.borrow().dpi
     }
@@ -7907,7 +7912,7 @@ impl MainWindow {
                 // The right end of the Name header stands for the hidden Ext column.
                 if column == COL_NAME
                     && self.ext_after_name()
-                    && listview::ext_zone_clicked(self.panels[idx].list(), self.dpi())
+                    && listview::ext_zone_clicked(self.panels[idx].list(), self.column_dpi())
                 {
                     column = COL_EXT;
                 }
@@ -8149,7 +8154,7 @@ impl MainWindow {
                     cd.hdr.hwndFrom,
                     cd.hdc,
                     cd.uItemState,
-                    theme.dpi,
+                    theme.column_dpi,
                     dark.then_some(theme.palette.text),
                 );
             }
@@ -8361,7 +8366,7 @@ fn rects_touch(a: &RECT, b: &RECT) -> bool {
 fn footer_text(st: &TabState, theme: &Theme) -> (String, COLORREF) {
     let pal = &theme.palette;
     if let Some(err) = &st.error {
-        return (err.clone(), pal.marked);
+        return (err.clone(), pal.error);
     }
     if let Some(pending) = &st.pending {
         return (format!("Loading {}...", pending.path), pal.text_dim);

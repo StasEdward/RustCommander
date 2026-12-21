@@ -60,6 +60,8 @@ pub struct Palette {
     pub list_dim: COLORREF,
     pub idle_bg: COLORREF,
     pub diff_text: COLORREF,
+    /// Errors on the bars: the built-in red of the theme, whatever the user made of `marked`.
+    pub error: COLORREF,
 }
 
 pub const LIGHT: Palette = Palette {
@@ -89,6 +91,7 @@ pub const LIGHT: Palette = Palette {
     list_dim: rgb(0x60, 0x60, 0x60),
     idle_bg: rgb(0xD0, 0xD0, 0xD0),
     diff_text: rgb(0x1A, 0x1A, 0x1A),
+    error: rgb(0xD0, 0x10, 0x10),
 };
 
 pub const DARK: Palette = Palette {
@@ -118,6 +121,7 @@ pub const DARK: Palette = Palette {
     list_dim: rgb(0x9A, 0x9A, 0x9A),
     idle_bg: rgb(0x3A, 0x3A, 0x3A),
     diff_text: rgb(0xE0, 0xE0, 0xE0),
+    error: rgb(0xFF, 0x70, 0x70),
 };
 
 /// 0xRRGGBB, as the settings keep colors, as a COLORREF.
@@ -174,6 +178,7 @@ pub fn palette_with(base: Palette, set: &ColorSet) -> Palette {
             *color = colorref(*value);
         }
     }
+    p.error = base.marked;
     let is_set = |name: &str| set.iter().any(|c| c.0 == name);
     let own_list = (p.list_bg, p.list_text) != (base.list_bg, base.list_text);
     if is_set("TextDim") {
@@ -351,7 +356,12 @@ fn from_wide(name: &[u16]) -> String {
 
 /// The width of a date column's text in `font`.
 fn date_width(font: HFONT) -> i32 {
-    let text: Vec<u16> = "2026-12-28 20:38".encode_utf16().collect();
+    text_width(font, "2026-12-28 20:38")
+}
+
+/// The width of `text` in `font`, in pixels.
+pub fn text_width(font: HFONT, text: &str) -> i32 {
+    let text: Vec<u16> = text.encode_utf16().collect();
     let mut size = SIZE::default();
     // SAFETY: the screen DC, released here with its font put back.
     unsafe {
@@ -504,6 +514,16 @@ fn message_font(dpi: u32) -> Option<LOGFONTW> {
 mod tests {
     use super::*;
     use sc_core::settings::COLOR_NAMES;
+
+    #[test]
+    fn errors_keep_the_built_in_red() {
+        let p = palette_with(LIGHT, &vec![("Marked", 0xFFFF00)]);
+        assert_eq!(
+            p.error, LIGHT.marked,
+            "yellow would not be seen on the light bar"
+        );
+        assert_eq!((LIGHT.error, DARK.error), (LIGHT.marked, DARK.marked));
+    }
 
     #[test]
     fn what_goes_with_the_list_follows_the_users_colors() {
