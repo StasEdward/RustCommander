@@ -177,8 +177,9 @@ struct State<'a> {
 }
 
 thread_local! {
-    /// The open copy dialog (for the F2 hook); null when none is open.
-    static OPEN_DIALOG: Cell<isize> = const { Cell::new(0) };
+    /// The open copy or pack dialog and the id of its Queue button (for the F2 hook); a
+    /// null dialog when none is open.
+    static OPEN_DIALOG: Cell<(isize, i32)> = const { Cell::new((0, 0)) };
 }
 
 /// Shows the dialog modal to `owner`. Returns None if cancelled.
@@ -208,7 +209,7 @@ pub fn show(
     // valid DWORD-aligned DLGTEMPLATE and `state` outlives the modal loop, which runs on
     // this thread only.
     unsafe {
-        let hook = SetWindowsHookExW(WH_MSGFILTER, Some(f2_hook), None, GetCurrentThreadId()).ok();
+        let hook = f2_queue_hook();
         DialogBoxIndirectParamW(
             None,
             template.as_ptr() as *const DLGTEMPLATE,
@@ -216,10 +217,7 @@ pub fn show(
             Some(dlg_proc),
             LPARAM(&mut state as *mut State as isize),
         );
-        OPEN_DIALOG.with(|d| d.set(0));
-        if let Some(h) = hook {
-            let _ = UnhookWindowsHookEx(h);
-        }
+        f2_queue_off(hook);
         let _ = DeleteObject(HGDIOBJ(bg_brush.0));
         let _ = DeleteObject(HGDIOBJ(edit_brush.0));
     }
@@ -255,6 +253,28 @@ fn build_template(title: &str) -> Vec<u32> {
     template(title, (300, 99), items)
 }
 
+/// Installs the F2 hook of this thread for a dialog about to run (`f2_queue_on` names it).
+pub(crate) fn f2_queue_hook() -> Option<HHOOK> {
+    // SAFETY: a hook of this thread only, taken off by `f2_queue_off`.
+    unsafe { SetWindowsHookExW(WH_MSGFILTER, Some(f2_hook), None, GetCurrentThreadId()).ok() }
+}
+
+/// F2 in `dlg` presses its button `queue`. Called from its WM_INITDIALOG.
+pub(crate) fn f2_queue_on(dlg: HWND, queue: i32) {
+    OPEN_DIALOG.with(|d| d.set((dlg.0 as isize, queue)));
+}
+
+/// Takes the hook off once the dialog has ended.
+pub(crate) fn f2_queue_off(hook: Option<HHOOK>) {
+    OPEN_DIALOG.with(|d| d.set((0, 0)));
+    if let Some(h) = hook {
+        // SAFETY: the hook `f2_queue_hook` set on this thread.
+        unsafe {
+            let _ = UnhookWindowsHookEx(h);
+        }
+    }
+}
+
 /// F2 anywhere in the dialog (whatever control has focus) means Queue. A message filter
 /// hook sees every message of the dialog's modal loop before the focused control does.
 unsafe extern "system" fn f2_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -272,13 +292,14 @@ unsafe fn f2_hook_unguarded(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
     unsafe {
         if code == MSGF_DIALOGBOX as i32 && lparam.0 != 0 {
             let msg = &*(lparam.0 as *const MSG);
-            let dlg = HWND(OPEN_DIALOG.with(Cell::get) as _);
+            let (dlg, queue) = OPEN_DIALOG.with(Cell::get);
+            let dlg = HWND(dlg as _);
             if msg.message == WM_KEYDOWN
                 && msg.wParam.0 == usize::from(VK_F2.0)
                 && !dlg.is_invalid()
                 && (msg.hwnd == dlg || IsChild(dlg, msg.hwnd).as_bool())
             {
-                let _ = PostMessageW(Some(dlg), WM_COMMAND, WPARAM(ID_QUEUE as usize), LPARAM(0));
+                let _ = PostMessageW(Some(dlg), WM_COMMAND, WPARAM(queue as usize), LPARAM(0));
                 return LRESULT(1);
             }
         }
@@ -347,7 +368,7 @@ unsafe fn dlg_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
         if msg == WM_INITDIALOG {
             SetWindowLongPtrW(dlg, GWLP_USERDATA, lparam.0);
             crate::util::center_on_owner(dlg);
-            OPEN_DIALOG.with(|d| d.set(dlg.0 as isize));
+            f2_queue_on(dlg, ID_QUEUE);
             let st = &*(lparam.0 as *const State);
             let init = st.init;
             set_item_text(dlg, ID_PROMPT, init.prompt);

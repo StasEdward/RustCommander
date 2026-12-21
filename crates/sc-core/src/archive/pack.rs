@@ -121,6 +121,25 @@ pub fn with_extension(path: &str, format: PackFormat) -> String {
     format!("{dir}{stem}.{}", format.name())
 }
 
+/// The format whose extension `path` ends in, if it ends in one (`.tgz`, `.tbz2` and `.txz`
+/// too).
+pub fn format_of_name(path: &str) -> Option<PackFormat> {
+    let lower = path.to_ascii_lowercase();
+    let short = [
+        ("tgz", PackFormat::TarGz),
+        ("tbz2", PackFormat::TarBz2),
+        ("txz", PackFormat::TarXz),
+    ];
+    let mut known: Vec<(&str, PackFormat)> =
+        PackFormat::ALL.iter().map(|f| (f.name(), *f)).collect();
+    known.extend(short);
+    known.sort_by_key(|k| std::cmp::Reverse(k.0.len()));
+    known
+        .into_iter()
+        .find(|(ext, _)| lower.ends_with(&format!(".{ext}")))
+        .map(|(_, f)| f)
+}
+
 /// One thing to pack: a file (with its source) or a folder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackItem {
@@ -412,6 +431,17 @@ mod tests {
     use crate::archive::index::tests::{TempDir, w, wpath};
     use crate::archive::{Format, build_index};
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn a_typed_extension_names_its_format() {
+        assert_eq!(format_of_name(r"D:\b\x.ZIP"), Some(PackFormat::Zip));
+        assert_eq!(format_of_name("x.tar.gz"), Some(PackFormat::TarGz));
+        assert_eq!(format_of_name("x.tar"), Some(PackFormat::Tar));
+        assert_eq!(format_of_name("x.tgz"), Some(PackFormat::TarGz));
+        assert_eq!(format_of_name("x.7z"), Some(PackFormat::SevenZ));
+        assert_eq!(format_of_name("x.rar"), None);
+        assert_eq!(format_of_name("x"), None);
+    }
 
     #[test]
     fn a_new_format_changes_the_extension() {

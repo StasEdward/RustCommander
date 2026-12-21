@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::Controls::{
     BST_CHECKED, BST_UNCHECKED, CheckDlgButton, IsDlgButtonChecked,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
@@ -60,15 +60,16 @@ pub fn prompt(single: Option<&str>, files: usize, folders: usize) -> String {
 }
 
 /// The archive offered: in `folder` (with its trailing `\`), named after the one item
-/// packed (without its extension) or else after the folder the items are in.
+/// packed (a file without its extension) or else after the folder the items are in.
 pub fn default_target(
     folder: &str,
-    single: Option<&str>,
+    single: Option<(&str, bool)>,
     base_name: &str,
     f: PackFormat,
 ) -> String {
     let name = match single {
-        Some(one) => match one.rfind('.') {
+        Some((one, true)) => one,
+        Some((one, false)) => match one.rfind('.') {
             Some(dot) if dot > 0 => &one[..dot],
             _ => one,
         },
@@ -116,6 +117,7 @@ pub fn show(
         result: None,
     };
     let template = build_template();
+    let hook = crate::copy_dialog::f2_queue_hook();
     // SAFETY: a valid DWORD-aligned template; `state` outlives the modal loop, which runs
     // on this thread only.
     unsafe {
@@ -126,6 +128,7 @@ pub fn show(
             Some(dlg_proc),
             LPARAM(&raw mut state as isize),
         );
+        crate::copy_dialog::f2_queue_off(hook);
         for b in [bg_brush, edit_brush] {
             let _ = DeleteObject(HGDIOBJ(b.0));
         }
@@ -137,8 +140,7 @@ fn build_template() -> Vec<u32> {
     let tab = WS_TABSTOP.0;
     let combo_edit = (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32 | tab | WS_VSCROLL.0;
     let combo_list = CBS_DROPDOWNLIST as u32 | tab | WS_VSCROLL.0;
-    // Turned over by `command`, not by Windows: an automatic box that was disabled and
-    // enabled again (Encrypt, when the format changes) no longer turns over when clicked.
+    // Turned over by `command`, for a click on the box or on its label, in one place.
     let check = BS_CHECKBOX as u32 | tab;
     let mut items: Vec<TemplateItem> = vec![
         (
@@ -200,6 +202,7 @@ unsafe fn dlg_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
     unsafe {
         if msg == WM_INITDIALOG {
             SetWindowLongPtrW(dlg, GWLP_USERDATA, lparam.0);
+            crate::copy_dialog::f2_queue_on(dlg, ID_QUEUE);
             crate::util::center_on_owner(dlg);
             init(dlg, &*(lparam.0 as *const State));
             return 0; // focus set ourselves
@@ -224,7 +227,10 @@ unsafe fn dlg_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             }
             WM_COMMAND => {
                 let id = (wparam.0 & 0xFFFF) as i32;
-                command(dlg, st, id) as isize
+                // A click (BN_CLICKED, STN_CLICKED); a label also tells when it is enabled or
+                // disabled (STN_ENABLE, STN_DISABLE), which is no click.
+                let click = wparam.0 >> 16 & 0xFFFF == 0;
+                (click && command(dlg, st, id)) as isize
             }
             _ => 0,
         }
@@ -339,6 +345,9 @@ fn set_format(dlg: HWND, format: PackFormat) {
     // SAFETY: valid HWNDs.
     unsafe {
         let _ = EnableWindow(item_hwnd(dlg, ID_LEVEL), format.compresses());
+        for id in [ID_ENCRYPT, ID_L_ENCRYPT] {
+            let _ = EnableWindow(item_hwnd(dlg, id), format.encrypts());
+        }
     }
     if !format.encrypts() {
         check(dlg, ID_ENCRYPT, false);
@@ -353,9 +362,9 @@ fn current_format(dlg: HWND) -> PackFormat {
 }
 
 fn toggle(dlg: HWND, id: i32) {
-    // Encrypt stays enabled (a box disabled and enabled again stopped taking clicks), and
-    // is not checked for a format that cannot be encrypted.
-    if id == ID_ENCRYPT && !current_format(dlg).encrypts() {
+    // A label of a disabled box (Encrypt, for a tar) does nothing.
+    // SAFETY: valid HWND.
+    if !unsafe { IsWindowEnabled(item_hwnd(dlg, id)) }.as_bool() {
         return;
     }
     check(dlg, id, !checked(dlg, id));
@@ -407,16 +416,20 @@ mod tests {
     fn the_archive_offered_is_named_after_what_is_packed() {
         let f = |single, base, format| default_target(r"D:\Backup\", single, base, format);
         assert_eq!(
-            f(Some("Photos"), "x", PackFormat::Zip),
+            f(Some(("Photos", true)), "x", PackFormat::Zip),
             r"D:\Backup\Photos.zip"
         );
         assert_eq!(
-            f(Some("report.pdf"), "x", PackFormat::SevenZ),
+            f(Some(("report.pdf", false)), "x", PackFormat::SevenZ),
             r"D:\Backup\report.7z"
         );
         assert_eq!(
-            f(Some(".config"), "x", PackFormat::Tar),
+            f(Some((".config", false)), "x", PackFormat::Tar),
             r"D:\Backup\.config.tar"
+        );
+        assert_eq!(
+            f(Some(("my.photos", true)), "x", PackFormat::Zip),
+            r"D:\Backup\my.photos.zip"
         );
         assert_eq!(f(None, "Work", PackFormat::TarGz), r"D:\Backup\Work.tar.gz");
         assert_eq!(f(None, "", PackFormat::Zip), r"D:\Backup\archive.zip");

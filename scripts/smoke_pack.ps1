@@ -102,7 +102,12 @@ try {
 
   # 7z with a password: asked twice.
   Remove-Item "$t\dst\data.7z"
-  $d = Open-Pack; Click $d 461; Click $d 455
+  $d = Open-Pack; [void][KU]::SetForegroundWindow($d); Start-Sleep -Milliseconds 200
+  Click $d 465
+  Check (-not [KU]::IsWindowEnabled([KU]::GetDlgItem($d, 455))) 'Encrypt is off for tar.xz'
+  Click $d 461
+  $box = [KU]::GetDlgItem($d, 455)
+  Post $box 0x201 1 0x00050005; Post $box 0x202 0 0x00050005; Start-Sleep -Milliseconds 300
   Check ([int][KU]::SendMessageW([KU]::GetDlgItem($d, 455), 0xF0, [IntPtr]0, [IntPtr]0) -eq 1) 'a click checks Encrypt'
   Post $d 0x111 1 0
   $pw = FindWindow '#32770|Password'
@@ -126,6 +131,22 @@ try {
     Check ($again -ne [IntPtr]::Zero) 'No goes back to the dialog'
     if ($again -ne [IntPtr]::Zero) { Post $again 0x111 2 0; WaitGone $again }
   }
+
+  # F2 queues, from the name field.
+  $d = Open-Pack; Click $d 460
+  $edit = [KU]::FindWindowExW([KU]::GetDlgItem($d, 451), [IntPtr]::Zero, 'Edit', $null)
+  [void][KU]::SendText($edit, 0x000C, [IntPtr]0, "$t\dst\queued.zip")
+  Post $edit 0x100 0x71 0
+  Check (WaitFile "$t\dst\queued.zip") 'F2 queues the pack'
+
+  # The typed extension decides the format.
+  $d = Open-Pack; Click $d 461
+  $edit = [KU]::FindWindowExW([KU]::GetDlgItem($d, 451), [IntPtr]::Zero, 'Edit', $null)
+  [void][KU]::SendText($edit, 0x000C, [IntPtr]0, "$t\dst\typed.zip")
+  Post $d 0x111 1 0
+  Check (WaitFile "$t\dst\typed.zip") 'a .zip typed with 7z chosen is written'
+  $head = [IO.File]::ReadAllBytes("$t\dst\typed.zip")[0..1] -join ','
+  Check ($head -eq '80,75') "and it is a zip ($head)"
 
   # Move into a new zip: the originals go once it is written.
   $d = Open-Pack; Click $d 460; Click $d 457

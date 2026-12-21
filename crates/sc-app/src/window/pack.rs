@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::pack_dialog::{self, PackChoice};
-use sc_core::archive::pack::{PackFormat, PackOptions};
+use sc_core::archive::pack::{PackFormat, PackOptions, format_of_name};
 
 impl MainWindow {
     /// Alt+F5, Files > Pack...
@@ -39,7 +39,9 @@ impl MainWindow {
         let mut choice = PackChoice {
             target: pack_dialog::default_target(
                 &folder_text(&folder.to_string()),
-                single.as_deref(),
+                single
+                    .as_deref()
+                    .map(|s| (s, wpath_is_dir(&base.join(&names[0])))),
                 &base_name,
                 last.0,
             ),
@@ -65,14 +67,32 @@ impl MainWindow {
                 return;
             }
             let typed = names::expand_vars(&choice.target, &|v| std::env::var(v).ok());
-            let Some(target) = WPath::parse(&copy_dialog::absolutize(&typed, &base)) else {
+            let Some(mut target) = WPath::parse(&copy_dialog::absolutize(&typed, &base)) else {
                 self.set_error(idx, format!("Pack: not a path: {}", choice.target));
                 return;
             };
+            // A folder (picked from the history, say): the archive goes into it, named as offered.
             if wpath_is_dir(&target) {
-                self.message(&format!(
-                    "{target} is a folder. Choose a name for the archive."
-                ));
+                let offered = pack_dialog::default_target(
+                    &folder_text(&target.to_string()),
+                    single
+                        .as_deref()
+                        .map(|s| (s, wpath_is_dir(&base.join(&names[0])))),
+                    &base_name,
+                    choice.format,
+                );
+                match WPath::parse(&offered) {
+                    Some(t) => target = t,
+                    None => continue,
+                }
+            }
+            // The extension typed decides: "backup.zip" is a zip whatever was chosen.
+            if let Some(typed_format) = format_of_name(&target.to_string()) {
+                choice.format = typed_format;
+            }
+            if choice.encrypt && !choice.format.encrypts() {
+                let name = choice.format.name();
+                self.message(&format!("A {name} archive cannot be encrypted."));
                 continue;
             }
             let exists = std::fs::metadata(target.to_extended_os()).is_ok();
