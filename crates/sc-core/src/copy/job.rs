@@ -931,7 +931,7 @@ fn run_pack(
     events: &Sender<(u64, JobEvent)>,
     wake: &(dyn Fn() + Send + Sync),
 ) -> Summary {
-    use crate::archive::pack::{PackFormat, PackItem, temp_path, write_stream};
+    use crate::archive::pack::{PackFormat, PackItem, temp_path, write_stream_counting};
     let mut summary = empty_summary();
     let (Some(options), Some(archive)) = (&spec.pack, &spec.target_archive) else {
         return summary;
@@ -1062,7 +1062,16 @@ fn run_pack(
             return summary;
         }
         lane.counters.bytes_done.store(0, Ordering::Relaxed);
-        match write_stream(&temp, &items, options, &sh.ctl, &lane.counters) {
+        sh.files_done.store(0, Ordering::Relaxed);
+        let packed = write_stream_counting(
+            &temp,
+            &items,
+            options,
+            &sh.ctl,
+            &lane.counters,
+            &sh.files_done,
+        );
+        match packed {
             Ok(()) => break,
             Err((_, hr)) if hr == crate::copy::file::E_ABORTED => {
                 summary.state = JobState::Cancelled;

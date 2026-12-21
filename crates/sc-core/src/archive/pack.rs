@@ -7,7 +7,7 @@ use super::{Password, io_hr};
 use crate::copy::file::{Control, Counters, E_ABORTED};
 use crate::path::WPath;
 use std::io::{Read, Write};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// An archive format that can be packed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -178,6 +178,18 @@ pub fn write_stream(
     ctl: &Control,
     counters: &Counters,
 ) -> Result<(), (Option<WPath>, i32)> {
+    write_stream_counting(path, items, options, ctl, counters, &AtomicU64::new(0))
+}
+
+/// `write_stream`, adding one to `files_done` as each file is packed.
+pub fn write_stream_counting(
+    path: &WPath,
+    items: &[PackItem],
+    options: &PackOptions,
+    ctl: &Control,
+    counters: &Counters,
+    files_done: &AtomicU64,
+) -> Result<(), (Option<WPath>, i32)> {
     let failed_on = std::cell::RefCell::new(None);
     let result = super::guarded(|| {
         let file = std::fs::OpenOptions::new()
@@ -190,6 +202,7 @@ pub fn write_stream(
             ctl,
             counters,
             failed_on: &failed_on,
+            files_done,
         };
         let written = match options.format {
             PackFormat::SevenZ => write_7z(out, items, options, &sources),
@@ -209,15 +222,18 @@ struct Sources<'a> {
     ctl: &'a Control,
     counters: &'a Counters,
     failed_on: &'a std::cell::RefCell<Option<WPath>>,
+    files_done: &'a AtomicU64,
 }
 
 impl Sources<'_> {
-    /// A reader of `source` that opens it at its first read.
-    fn reader(&self, source: &WPath, size: u64) -> SourceFile<'_> {
+    /// A reader of `source` that opens it at its first read, and counts it as packed then if
+    /// `count`.
+    fn reader(&self, source: &WPath, size: u64, count: bool) -> SourceFile<'_> {
         SourceFile {
             path: source.clone(),
             file: None,
             size,
+            count,
             sources: self,
         }
     }
@@ -234,6 +250,7 @@ struct SourceFile<'a> {
     path: WPath,
     file: Option<std::fs::File>,
     size: u64,
+    count: bool,
     sources: &'a Sources<'a>,
 }
 
@@ -251,6 +268,9 @@ impl Read for SourceFile<'_> {
             let f = std::fs::File::open(os_path(&self.path)).map_err(|e| fail(io_hr(&e)))?;
             s.counters.file_total.store(self.size, Ordering::Relaxed);
             s.counters.file_done.store(0, Ordering::Relaxed);
+            if self.count {
+                s.files_done.fetch_add(1, Ordering::Relaxed);
+            }
             self.file = Some(f);
         }
         let file = self.file.as_mut().expect("opened above");
@@ -258,6 +278,35 @@ impl Read for SourceFile<'_> {
         s.counters.file_done.fetch_add(n as u64, Ordering::Relaxed);
         s.counters.bytes_done.fetch_add(n as u64, Ordering::Relaxed);
         Ok(n)
+    }
+}
+
+/// The most bytes of one solid block of a 7z.
+const SOLID_BLOCK: u64 = 256 << 20;
+
+/// Consecutive runs of `sizes` of at most `cap` bytes each; one larger than `cap` alone.
+fn solid_groups(sizes: &[u64], cap: u64) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let (mut start, mut held) = (0, 0u64);
+    for (i, &size) in sizes.iter().enumerate() {
+        if i > start && held + size > cap {
+            out.push(start..i);
+            (start, held) = (i, 0);
+        }
+        held += size;
+    }
+    if start < sizes.len() {
+        out.push(start..sizes.len());
+    }
+    out
+}
+
+/// A 7z writer error as an HRESULT: one of the disk as it is (`io` makes it), anything
+/// else as a failure to write, never as damage.
+fn writer_error(e: sevenz_rust2::Error, io: &dyn Fn(&std::io::Error) -> i32) -> i32 {
+    match e {
+        sevenz_rust2::Error::Io(e, _) => io(&e),
+        _ => super::E_PACK_FAILED,
     }
 }
 
@@ -269,14 +318,11 @@ fn write_7z(
 ) -> Result<std::fs::File, i32> {
     use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
     use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderMethod};
-    let err7 = |e: sevenz_rust2::Error| match e {
-        sevenz_rust2::Error::Io(e, _) => sources.hr(&e),
-        _ => super::E_DAMAGED,
-    };
+    let err7 = |e| writer_error(e, &|e| sources.hr(e));
     let mut w = ArchiveWriter::new(out).map_err(err7)?;
     let mut methods = Vec::new();
     if let Some(p) = &options.password {
-        let text = String::from_utf8_lossy(p.bytes()).into_owned();
+        let text = zeroize::Zeroizing::new(String::from_utf8_lossy(p.bytes()).into_owned());
         methods.push(AesEncoderOptions::new(text.as_str().into()).into());
     }
     methods.push(match options.level.lzma2() {
@@ -298,24 +344,35 @@ fn write_7z(
         e.windows_attributes = item.attrs & 0x27 | if item.source.is_none() { 0x10 } else { 0 };
         e
     };
-    // Folders and empty files have no data; the rest goes into one solid block.
-    let (mut entries, mut readers) = (Vec::new(), Vec::new());
+    // Folders and empty files have no data; the rest goes into solid blocks of at most
+    // `SOLID_BLOCK` bytes, so that one file is not behind gigabytes of others.
+    let mut with_data = Vec::new();
     for item in items {
         match &item.source {
-            Some(src) if item.size > 0 => {
-                entries.push(entry(item));
-                readers.push(sevenz_rust2::SourceReader::new(
-                    sources.reader(src, item.size),
-                ));
-            }
-            _ => {
+            Some(_) if item.size > 0 => with_data.push(item),
+            source => {
                 let mut e = entry(item);
                 e.has_stream = false;
                 w.push_archive_entry::<&[u8]>(e, None).map_err(err7)?;
+                if source.is_some() {
+                    sources.files_done.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     }
-    if !entries.is_empty() {
+    let sizes: Vec<u64> = with_data.iter().map(|i| i.size).collect();
+    for group in solid_groups(&sizes, SOLID_BLOCK) {
+        let block = &with_data[group];
+        let entries = block.iter().map(|i| entry(i)).collect();
+        let readers = block
+            .iter()
+            .filter_map(|i| {
+                let src = i.source.as_ref()?;
+                Some(sevenz_rust2::SourceReader::new(
+                    sources.reader(src, i.size, true),
+                ))
+            })
+            .collect();
         w.push_archive_entries(entries, readers).map_err(err7)?;
     }
     let out = w.finish().map_err(|e| sources.hr(&e))?;
@@ -370,9 +427,12 @@ fn tar_into<W: Write>(out: W, items: &[PackItem], sources: &Sources<'_>) -> Resu
                 header.set_entry_type(tar::EntryType::Regular);
                 header.set_mode(if item.attrs & 1 != 0 { 0o444 } else { 0o644 });
                 header.set_size(item.size);
-                let data = sources.reader(src, item.size).take(item.size);
+                let data = sources.reader(src, item.size, false).take(item.size);
                 // A file that shrank since it was planned: the declared size is filled.
                 tar.append_data(&mut header, &name, ShortFill(data, item.size))
+                    .inspect(|()| {
+                        sources.files_done.fetch_add(1, Ordering::Relaxed);
+                    })
             }
             None => {
                 header.set_entry_type(tar::EntryType::Directory);
@@ -430,7 +490,7 @@ mod tests {
     use super::*;
     use crate::archive::index::tests::{TempDir, w, wpath};
     use crate::archive::{Format, build_index};
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
 
     #[test]
     fn a_typed_extension_names_its_format() {
@@ -623,6 +683,47 @@ mod tests {
             assert_eq!(on, Some(wpath(&gone)), "{format:?}");
             assert_eq!(hr, 0x8007_0002_u32 as i32, "{format:?}: file not found");
             assert!(!p.exists(), "{format:?}");
+        }
+    }
+
+    #[test]
+    fn solid_blocks_are_cut_at_the_cap() {
+        assert_eq!(solid_groups(&[], 10), Vec::<std::ops::Range<usize>>::new());
+        assert_eq!(solid_groups(&[3, 3, 3], 10), vec![0..3]);
+        assert_eq!(solid_groups(&[6, 6, 6], 10), vec![0..1, 1..2, 2..3]);
+        assert_eq!(solid_groups(&[4, 5, 1, 20, 2], 10), vec![0..3, 3..4, 4..5]);
+    }
+
+    #[test]
+    fn a_7z_error_that_is_not_one_of_the_disk_is_no_damage() {
+        let other = sevenz_rust2::Error::Other("x".into());
+        assert_eq!(writer_error(other, &|_| 0), crate::archive::E_PACK_FAILED);
+        let io = sevenz_rust2::Error::Io(std::io::Error::from_raw_os_error(112), "".into());
+        assert_eq!(writer_error(io, &|e| e.raw_os_error().unwrap()), 112);
+    }
+
+    #[test]
+    fn files_are_counted_as_they_are_packed() {
+        for format in [PackFormat::SevenZ, PackFormat::Tar, PackFormat::TarGz] {
+            let t = TempDir::new(&format!("pack-files-{}", format.name()));
+            let list = items(&t);
+            let files = list.iter().filter(|i| i.source.is_some()).count() as u64;
+            let done = AtomicU64::new(0);
+            let p = t.file(&format!("f.{}", format.name()));
+            let opts = PackOptions {
+                format,
+                ..Default::default()
+            };
+            write_stream_counting(
+                &wpath(&p),
+                &list,
+                &opts,
+                &Control::default(),
+                &Counters::default(),
+                &done,
+            )
+            .unwrap();
+            assert_eq!(done.load(Ordering::Relaxed), files, "{format:?}");
         }
     }
 

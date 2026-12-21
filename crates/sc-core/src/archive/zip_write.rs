@@ -648,10 +648,9 @@ fn rewrite_unguarded(
                     _ => zip::CompressionMethod::Deflated,
                 };
                 let level = (new.level > 0).then_some(new.level);
-                let password = new
-                    .password
-                    .as_ref()
-                    .map(|p| String::from_utf8_lossy(p.bytes()).into_owned());
+                let password = new.password.as_ref().map(|p| {
+                    zeroize::Zeroizing::new(String::from_utf8_lossy(p.bytes()).into_owned())
+                });
                 let opts = zip::write::SimpleFileOptions::default()
                     .compression_method(method)
                     .compression_level(level)

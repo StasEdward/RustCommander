@@ -55,6 +55,8 @@ pub const E_MEMORY_LIMIT: i32 = 0xA000_001B_u32 as i32;
 pub const E_TOO_LARGE: i32 = 0xA000_001D_u32 as i32;
 /// A file packed with Move changed between the plan and the packing: it is kept.
 pub const E_SOURCE_CHANGED: i32 = 0xA000_001E_u32 as i32;
+/// Writing a new archive failed for a reason of the writer, not of the disk.
+pub const E_PACK_FAILED: i32 = 0xA000_001F_u32 as i32;
 
 /// A password typed for an archive: the UTF-8 bytes, wiped from memory when the last copy
 /// goes away, never shown by `Debug`.
@@ -182,6 +184,7 @@ pub fn error_text(hr: i32) -> Option<&'static str> {
         E_MEMORY_LIMIT => "Needs more memory than allowed (dictionary over 4 GB)",
         E_TOO_LARGE => "The archive lists more entries than can be read",
         E_SOURCE_CHANGED => "The file changed while it was packed: it was not deleted",
+        E_PACK_FAILED => "The archive could not be written",
         extract::E_LINK_NOT_COPIED => "Symbolic link inside the archive, not copied",
         _ => return None,
     })
