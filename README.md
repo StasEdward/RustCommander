@@ -159,8 +159,8 @@ RAR archives, the files of SSH servers, and consoles.
   - Quick filter (Ctrl+S).
   - Folder sizes (Alt+Shift+Enter); sorted by Size, folders then follow their computed size.
 - **Extensions in their own column or after the name.** By default a file's extension is
-  shown apart, in the Ext column. *Show file extensions directly after the file name* in the
-  settings (Ctrl+,) shows whole names (`report.pdf`) in the Name column instead, as in Total
+  shown apart, in the Ext column. *Show file extensions directly after the file name* on the
+  Display page of the configuration window (Ctrl+,) shows whole names (`report.pdf`) in the Name column instead, as in Total
   Commander: the Ext column goes, and a narrow Ext title stays at the right end of the Name
   header for sorting by extension.
 - **Hidden and system entries stand out**, as in Total Commander: gray text, a dimmed icon
@@ -296,7 +296,7 @@ Pull requests get the same checks and build, with the exe attached to the run as
 | Ctrl+Enter / Ctrl+Shift+Enter | Put name / full path into the command line |
 | Ctrl+Down | Command line history |
 | Shift+Enter (in the command line) | Run in a console that stays open |
-| Ctrl+, | Settings |
+| Ctrl+, | Configuration |
 | F1 | About (with diagnostics for bug reports) |
 | F10, Alt | Menu |
 
