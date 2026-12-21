@@ -475,6 +475,37 @@ impl<'a> Keys<'a> {
     }
 }
 
+/// How the files a rewrite adds are written: the Deflate level (0: stored) and the password
+/// that encrypts them with AES-256, if any. The default is what F5 into a zip writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewEntries {
+    pub level: i64,
+    pub password: Option<super::Password>,
+}
+
+impl Default for NewEntries {
+    fn default() -> Self {
+        NewEntries {
+            level: 6,
+            password: None,
+        }
+    }
+}
+
+/// Makes an empty zip at `path`, which must not exist yet: the start of a new archive that
+/// a rewrite then fills.
+pub fn create_empty(path: &WPath) -> Result<(), i32> {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(extended(path))
+        .map_err(|e| io_hr(&e))?;
+    zip::ZipWriter::new(file)
+        .finish()
+        .map(drop)
+        .map_err(|e| zip_err(&e))
+}
+
 /// Rewrites `archive` with `changes` (see the module doc). The caller holds the archive's
 /// write gate and has settled conflicts. A panic while reading the old archive (a decoder
 /// bug its data can reach) fails the rewrite as damage; the temp file goes and the archive
@@ -485,12 +516,24 @@ pub fn rewrite(
     ctl: &Control,
     counters: &Counters,
 ) -> Result<(), i32> {
-    super::guarded(|| rewrite_unguarded(archive, changes, ctl, counters))
+    super::guarded(|| rewrite_unguarded(archive, changes, &NewEntries::default(), ctl, counters))
+}
+
+/// `rewrite`, writing the added files as `new` says.
+pub fn rewrite_with(
+    archive: &WPath,
+    changes: &[ZipChange],
+    new: &NewEntries,
+    ctl: &Control,
+    counters: &Counters,
+) -> Result<(), i32> {
+    super::guarded(|| rewrite_unguarded(archive, changes, new, ctl, counters))
 }
 
 fn rewrite_unguarded(
     archive: &WPath,
     changes: &[ZipChange],
+    new: &NewEntries,
     ctl: &Control,
     counters: &Counters,
 ) -> Result<(), i32> {
@@ -600,12 +643,24 @@ fn rewrite_unguarded(
             } => {
                 let mut input = std::fs::File::open(extended(source)).map_err(|e| io_hr(&e))?;
                 let len = input.metadata().map_err(|e| io_hr(&e))?.len();
+                let method = match new.level {
+                    0 => zip::CompressionMethod::Stored,
+                    _ => zip::CompressionMethod::Deflated,
+                };
+                let level = (new.level > 0).then_some(new.level);
+                let password = new.password.as_ref().map(|p| {
+                    zeroize::Zeroizing::new(String::from_utf8_lossy(p.bytes()).into_owned())
+                });
                 let opts = zip::write::SimpleFileOptions::default()
-                    .compression_method(zip::CompressionMethod::Deflated)
-                    .compression_level(Some(6))
+                    .compression_method(method)
+                    .compression_level(level)
                     .last_modified_time(dos_time(*mtime))
                     .large_file(len >= 0xFFFF_0000)
                     .external_attributes(attrs & 0x27);
+                let opts = match &password {
+                    Some(p) => opts.with_aes_encryption(zip::AesMode::Aes256, p),
+                    None => opts,
+                };
                 w.start_file(stored_name(inner, &folders), opts)
                     .map_err(|e| zip_err(&e))?;
                 counters.file_total.store(len, Ordering::Relaxed);
@@ -1136,6 +1191,52 @@ mod tests {
         assert!(leftovers(&t.0).is_empty(), "{:?}", leftovers(&t.0));
     }
 
+    #[test]
+    fn a_new_zip_takes_the_chosen_level_and_password() {
+        let t = TempDir::new("zw-new");
+        let z = t.file("new.zip");
+        create_empty(&wpath(&z)).unwrap();
+        assert!(build_ok(&z), "an empty zip opens");
+        let a = src(&t, "a.txt", &b"aaaa".repeat(100));
+        let add = [ZipChange::AddFile {
+            inner: "a.txt".into(),
+            source: a,
+            mtime: 0,
+            attrs: 0,
+        }];
+        let new = NewEntries {
+            level: 0,
+            password: Some(crate::archive::Password::new("secret")),
+        };
+        rewrite_with(
+            &wpath(&z),
+            &add,
+            &new,
+            &Control::default(),
+            &Counters::default(),
+        )
+        .unwrap();
+        let mut za = zip::ZipArchive::new(std::fs::File::open(&z).unwrap()).unwrap();
+        let f = za.by_index_data(0).unwrap();
+        assert!(f.encrypted());
+        assert_eq!(f.compression(), zip::CompressionMethod::Stored);
+        drop(f);
+        let mut s = String::new();
+        za.by_index_decrypt(0, b"secret")
+            .unwrap()
+            .read_to_string(&mut s)
+            .unwrap();
+        assert!(s.starts_with("aaaa"));
+        assert!(
+            create_empty(&wpath(&z)).is_err(),
+            "an existing file is never replaced"
+        );
+    }
+
+    fn build_ok(p: &std::path::Path) -> bool {
+        crate::archive::build_index(&wpath(p), None, &std::sync::atomic::AtomicBool::new(false))
+            .is_ok()
+    }
     fn go(p: &std::path::Path, changes: &[ZipChange]) -> Result<(), i32> {
         rewrite(
             &wpath(p),

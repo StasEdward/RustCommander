@@ -17,6 +17,7 @@ mod clipboard;
 mod config;
 mod console;
 mod drag;
+mod pack;
 mod server;
 mod updates;
 
@@ -710,6 +711,12 @@ struct MainWindow {
     swallow_char: Cell<Option<u16>>,
     /// The section the configuration window was last closed on: it opens there again.
     config_section: Cell<crate::config_dialog::Section>,
+    /// The format, compression and Move of the last Alt+F5, while the app runs.
+    pack_last: Cell<(
+        sc_core::archive::pack::PackFormat,
+        sc_core::archive::pack::Level,
+        bool,
+    )>,
     /// Last frame of the window while neither minimized nor maximized (screen pixels):
     /// saved at exit so the next start opens at the same place.
     normal_rect: Cell<Option<RECT>>,
@@ -1022,6 +1029,7 @@ pub fn run() -> Result<()> {
         pending_surrogate: Cell::new(None),
         swallow_char: Cell::new(None),
         config_section: Cell::default(),
+        pack_last: Cell::default(),
         normal_rect: Cell::new(None),
         known_archives: RefCell::new(Vec::new()),
         pinned_archives: RefCell::new(Vec::new()),
@@ -2901,6 +2909,7 @@ impl MainWindow {
             password: None,
             target_archive: None,
             remote: None,
+            pack: None,
             archive_edit: Some(sc_core::copy::ArchiveEdit {
                 archive: loc.archive.clone(),
                 changes,
@@ -3210,6 +3219,7 @@ impl MainWindow {
                 source_archive: None,
                 password: None,
                 target_archive: None,
+                pack: None,
                 archive_edit: None,
                 remote: None,
                 target: Target::Mirror {
@@ -4737,6 +4747,7 @@ impl MainWindow {
             VK_F2 if alt => self.drive_menu(1),
             VK_F1 => self.show_about(),
             VK_F5 if plain && !shift => self.copy_or_move(idx, false),
+            VK_F5 if alt && !ctrl && !shift => self.pack(idx),
             VK_F6 if plain && shift => self.rename(idx),
             VK_F6 if plain => self.copy_or_move(idx, true),
             VK_F7 if alt && !ctrl && !shift => self.open_search(idx),
@@ -6084,6 +6095,7 @@ impl MainWindow {
             source_archive: in_archive.map(|l| l.archive),
             password,
             target_archive,
+            pack: None,
             archive_edit: None,
             remote: connection,
             target,
@@ -6109,6 +6121,7 @@ impl MainWindow {
             return None;
         }
         let verb = match (&spec.archive_edit, spec.kind) {
+            _ if spec.pack.is_some() => "Pack",
             (Some(_), _) => "Update",
             (None, Kind::Copy) => "Copy",
             (None, Kind::Move) => "Move",
@@ -7591,6 +7604,7 @@ impl MainWindow {
             Cmd::CompareFolders => self.toggle_compare(idx),
             Cmd::SyncFolders => self.start_sync(idx),
             Cmd::CompareFiles => self.compare_files(idx),
+            Cmd::Pack => self.pack(idx),
             Cmd::ButtonBar => self.toggle_bar(),
             Cmd::EditButtonBar => self.edit_bar(bar_dialog::Start::Edit(0)),
             Cmd::ImportButtonBar => self.import_bar(),

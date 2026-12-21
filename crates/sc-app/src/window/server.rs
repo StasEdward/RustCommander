@@ -526,6 +526,7 @@ impl MainWindow {
             source_archive: None,
             password: None,
             target_archive: None,
+            pack: None,
             archive_edit: None,
             remote: Some(sftp),
             target: Target::As(file.clone()),
