@@ -147,6 +147,9 @@ pub struct Settings {
     /// Folders customized with a `desktop.ini` (Documents, Downloads, Fonts...) get the
     /// icon Explorer gives them instead of the plain folder: on local drives only.
     pub special_folder_icons: bool,
+    /// The panels show a file's extension directly after its name ("report.pdf" in the
+    /// Name column) instead of apart in the Ext column, which is then hidden.
+    pub ext_after_name: bool,
     /// Buttons of the button bar, and whether it is shown.
     pub buttons: Vec<BarButton>,
     pub show_button_bar: bool,
@@ -178,6 +181,7 @@ impl Default for Settings {
             show_hidden: true,
             show_system: true,
             special_folder_icons: true,
+            ext_after_name: false,
             buttons: Vec::new(),
             show_button_bar: true,
             servers: Vec::new(),
@@ -197,6 +201,7 @@ const KEY_RIGHT: &str = "RightPath";
 const KEY_SHOW_HIDDEN: &str = "ShowHidden";
 const KEY_SHOW_SYSTEM: &str = "ShowSystem";
 const KEY_SPECIAL_ICONS: &str = "SpecialFolderIcons";
+const KEY_EXT_AFTER_NAME: &str = "ExtAfterName";
 const SEC_TOOLS: &str = "Tools";
 const KEY_EDITOR: &str = "Editor";
 const SEC_CMD_HISTORY: &str = "CommandHistory";
@@ -480,6 +485,10 @@ impl Settings {
                 .get(SEC_PANELS, KEY_SPECIAL_ICONS)
                 .and_then(parse_bool)
                 .unwrap_or(d.special_folder_icons),
+            ext_after_name: ini
+                .get(SEC_PANELS, KEY_EXT_AFTER_NAME)
+                .and_then(parse_bool)
+                .unwrap_or(d.ext_after_name),
             buttons: buttonbar::read(ini),
             show_button_bar: buttonbar::read_shown(ini)
                 .and_then(parse_bool)
@@ -519,6 +528,11 @@ impl Settings {
             SEC_PANELS,
             KEY_SPECIAL_ICONS,
             if self.special_folder_icons { "1" } else { "0" },
+        );
+        ini.set(
+            SEC_PANELS,
+            KEY_EXT_AFTER_NAME,
+            if self.ext_after_name { "1" } else { "0" },
         );
         ini.set(SEC_TOOLS, KEY_EDITOR, &self.editor);
         write_cmd_history(ini, &self.cmd_history);
@@ -904,6 +918,27 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(s.hide_attrs(), ATTR_HIDDEN);
+    }
+
+    #[test]
+    fn ext_after_name_roundtrip_and_default() {
+        // Off unless asked for: files written before the key existed keep the Ext column.
+        assert!(!Settings::default().ext_after_name);
+        assert!(!Settings::from_ini(&Ini::parse("[Panels]\nShowHidden=1\n")).ext_after_name);
+        assert!(!Settings::from_ini(&Ini::parse("[Panels]\nExtAfterName=maybe\n")).ext_after_name);
+        for on in [true, false] {
+            let s = Settings {
+                ext_after_name: on,
+                ..Settings::default()
+            };
+            let mut ini = Ini::default();
+            s.write_to(&mut ini);
+            assert_eq!(
+                ini.get("Panels", "ExtAfterName"),
+                Some(if on { "1" } else { "0" })
+            );
+            assert_eq!(Settings::from_ini(&ini).ext_after_name, on);
+        }
     }
 
     #[test]

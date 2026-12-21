@@ -85,12 +85,13 @@ use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::UI::Controls::{
-    CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_NOTIFYITEMDRAW, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES,
-    ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX,
-    InitCommonControlsEx, LVIF_IMAGE, LVIF_TEXT, LVITEMW, LVN_BEGINDRAG, LVN_COLUMNCLICK,
-    LVN_GETDISPINFOW, LVN_ODFINDITEMW, NM_CUSTOMDRAW, NM_DBLCLK, NM_SETFOCUS, NMCUSTOMDRAW, NMHDR,
-    NMITEMACTIVATE, NMLISTVIEW, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVFINDITEMW, TCN_SELCHANGE,
-    WM_MOUSELEAVE,
+    CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_NOTIFYITEMDRAW,
+    CDRF_NOTIFYPOSTPAINT, HDN_BEGINTRACKA, HDN_BEGINTRACKW, HDN_DIVIDERDBLCLICKA,
+    HDN_DIVIDERDBLCLICKW, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS,
+    ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVIF_IMAGE,
+    LVIF_TEXT, LVITEMW, LVN_BEGINDRAG, LVN_COLUMNCLICK, LVN_GETDISPINFOW, LVN_ODFINDITEMW,
+    NM_CUSTOMDRAW, NM_DBLCLK, NM_SETFOCUS, NMCUSTOMDRAW, NMHDR, NMHEADERW, NMITEMACTIVATE,
+    NMLISTVIEW, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVFINDITEMW, TCN_SELCHANGE, WM_MOUSELEAVE,
 };
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, AreDpiAwarenessContextsEqual,
@@ -1435,6 +1436,17 @@ unsafe fn list_subclass_unguarded(
                 {
                     return r;
                 }
+                // The hidden Ext column stays hidden: no dragging or double-clicking its
+                // divider open.
+                if matches!(
+                    hdr.code,
+                    HDN_BEGINTRACKW | HDN_BEGINTRACKA | HDN_DIVIDERDBLCLICKW | HDN_DIVIDERDBLCLICKA
+                ) && hdr.hwndFrom == listview::header(hwnd)
+                    && (*(lparam.0 as *const NMHEADERW)).iItem == COL_EXT as i32
+                    && app.ext_after_name()
+                {
+                    return LRESULT(1);
+                }
             }
             // Before the window goes: the drop target points at the window state.
             WM_DESTROY => app.revoke_drop_target(id),
@@ -1615,6 +1627,11 @@ impl MainWindow {
 
     fn dpi(&self) -> u32 {
         self.theme.borrow().dpi
+    }
+
+    /// Whether the panels show extensions directly after the name, with no Ext column.
+    fn ext_after_name(&self) -> bool {
+        self.settings.try_borrow().is_ok_and(|s| s.ext_after_name)
     }
 
     fn handle(&self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -2193,6 +2210,7 @@ impl MainWindow {
         self.layout_bar(width);
         let top = self.bar_height();
         let dpi = self.dpi();
+        let ext_after_name = self.ext_after_name();
         let split_w = scale(SPLITTER_WIDTH, dpi);
         let avail = (width - split_w).max(0);
         let min_w = scale(MIN_PANEL_WIDTH, dpi).min(avail / 2);
@@ -2312,7 +2330,7 @@ impl MainWindow {
                     true,
                 );
             }
-            listview::fit_columns(list, dpi);
+            listview::fit_columns(list, dpi, ext_after_name);
         }
         for idx in 0..PANELS {
             self.show_tab_window(idx);
@@ -5012,6 +5030,7 @@ impl MainWindow {
                 show_hidden: s.show_hidden,
                 show_system: s.show_system,
                 special_folder_icons: s.special_folder_icons,
+                ext_after_name: s.ext_after_name,
                 check_updates: s.update.check_at_startup,
             }
         };
@@ -5030,6 +5049,7 @@ impl MainWindow {
             s.show_hidden = new.show_hidden;
             s.show_system = new.show_system;
             s.special_folder_icons = new.special_folder_icons;
+            s.ext_after_name = new.ext_after_name;
             s.update.check_at_startup = new.check_updates;
         }
         if new.theme_mode != current.theme_mode {
@@ -5043,6 +5063,14 @@ impl MainWindow {
         if new.special_folder_icons != current.special_folder_icons {
             for panel in &self.panels {
                 listview::invalidate(panel.list());
+            }
+        }
+        if new.ext_after_name != current.ext_after_name {
+            let dpi = self.dpi();
+            for panel in &self.panels {
+                listview::fit_columns(panel.list(), dpi, new.ext_after_name);
+                listview::invalidate(panel.list());
+                listview::invalidate_header(panel.list());
             }
         }
         self.save_settings_soon(); // a failure is shown when it is known
@@ -7817,7 +7845,15 @@ impl MainWindow {
             LVN_COLUMNCLICK => {
                 // SAFETY: code identifies an NMLISTVIEW.
                 let nm = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
-                self.set_sort_column(idx, nm.iSubItem.max(0) as usize);
+                let mut column = nm.iSubItem.max(0) as usize;
+                // The right end of the Name header stands for the hidden Ext column.
+                if column == COL_NAME
+                    && self.ext_after_name()
+                    && listview::ext_zone_clicked(self.panels[idx].list(), self.dpi())
+                {
+                    column = COL_EXT;
+                }
+                self.set_sort_column(idx, column);
             }
             NM_DBLCLK => {
                 // SAFETY: a list view's NM_DBLCLK comes with an NMITEMACTIVATE.
@@ -7892,8 +7928,10 @@ impl MainWindow {
             (Row::Parent, COL_NAME) => copy_text(item, &[b'.' as u16, b'.' as u16]),
             (Row::Parent, COL_SIZE) => copy_str(item, "<DIR>"),
             (Row::Parent, _) => copy_text(item, &[]),
+            (Row::Entry(_, e), COL_NAME) if self.ext_after_name() => copy_text(item, &e.name),
             (Row::Entry(_, e), COL_NAME) => copy_text(item, e.stem()),
-            (Row::Entry(_, e), COL_EXT) => copy_text(item, e.ext()),
+            // Hidden while the name shows it; empty too, should the column be seen.
+            (Row::Entry(_, e), COL_EXT) if !self.ext_after_name() => copy_text(item, e.ext()),
             (Row::Entry(_, e), COL_SIZE) if e.is_dir() => match st.model.dir_size(&e.name) {
                 Some(size) => copy_text(item, CellText::grouped(size).units()),
                 None => copy_str(item, "<DIR>"),
@@ -7942,21 +7980,43 @@ impl MainWindow {
 
     /// Header text color in dark mode (the DarkMode_ItemsView theme paints the background
     /// dark but leaves black text). Light mode keeps the default drawing.
+    ///
+    /// While extensions follow the name, the Name item also gets the "Ext" part drawn into
+    /// its right end, in both modes (`listview::draw_ext_zone`).
     fn header_custom_draw(&self, lparam: LPARAM) -> Option<LRESULT> {
         let theme = self.theme.try_borrow().ok()?;
-        if !(theme.is_dark && self.dark.undoc_active()) {
+        let dark = theme.is_dark && self.dark.undoc_active();
+        let ext_zone = self.ext_after_name();
+        if !dark && !ext_zone {
             return None;
         }
         // SAFETY: NM_CUSTOMDRAW from a header carries an NMCUSTOMDRAW.
         let cd = unsafe { &*(lparam.0 as *const NMCUSTOMDRAW) };
+        let on_name = ext_zone && cd.dwItemSpec == COL_NAME;
         if cd.dwDrawStage == CDDS_PREPAINT {
             return Some(LRESULT(CDRF_NOTIFYITEMDRAW as isize));
         }
         if cd.dwDrawStage == CDDS_ITEMPREPAINT {
-            // SAFETY: hdc is the header's paint DC for this item.
-            unsafe {
-                SetTextColor(cd.hdc, theme.palette.text);
+            if dark {
+                // SAFETY: hdc is the header's paint DC for this item.
+                unsafe {
+                    SetTextColor(cd.hdc, theme.palette.text);
+                }
             }
+            return Some(LRESULT(if on_name {
+                CDRF_NOTIFYPOSTPAINT as isize
+            } else {
+                CDRF_DEFAULT
+            }));
+        }
+        if cd.dwDrawStage == CDDS_ITEMPOSTPAINT && on_name {
+            listview::draw_ext_zone(
+                cd.hdr.hwndFrom,
+                cd.hdc,
+                cd.uItemState,
+                theme.dpi,
+                dark.then_some(theme.palette.text),
+            );
             return Some(LRESULT(CDRF_DEFAULT));
         }
         None
