@@ -256,14 +256,14 @@ fn extract_unguarded(
     password: Option<&super::Password>,
 ) -> Result<(), i32> {
     let entry = index.get(inner).ok_or(E_NOT_FOUND)?;
-    check_extractable(entry, index.format)?;
+    check_extractable(entry)?;
     check_unchanged(index)?;
-    match entry.locator {
+    let result = match entry.locator {
         Locator::Zip(i) => {
             let mut za = zips.reader(archive)?;
-            let result = match za.by_index(i) {
+            let result = match open_zip(&mut za, i, password) {
                 Ok(mut f) => write_entry(&mut f, entry, archive, dst, ctl, counters),
-                Err(e) => Err(map_zip_err(&e)),
+                Err(hr) => Err(hr),
             };
             zips.give(za);
             result
@@ -296,7 +296,7 @@ fn extract_unguarded(
                 &|l| (*l == entry.locator).then_some(0),
                 &|| ctl.is_cancelled(),
                 &|| false,
-                None,
+                password,
                 &mut |_, r| {
                     result = write_entry(r, entry, archive, dst, ctl, counters);
                     Ok(false)
@@ -312,6 +312,35 @@ fn extract_unguarded(
         ),
         Locator::NeedsVolume => Err(super::E_VOLUME_MISSING),
         Locator::Missing | Locator::Folder => Err(E_DAMAGED),
+    };
+    // RAR checks its password apart from the data: its damage is damage.
+    let maybe_password = entry.encrypted && index.format != Format::Rar;
+    result.map_err(|hr| damage_or_password(hr, maybe_password))
+}
+
+/// Damaged data of an encrypted entry may be a wrong password: ZipCrypto's check passes one
+/// wrong password in 256, and 7z cannot tell the two apart.
+fn damage_or_password(hr: i32, encrypted: bool) -> i32 {
+    match hr {
+        E_DAMAGED if encrypted => super::E_WRONG_PASSWORD_OR_DAMAGED,
+        other => other,
+    }
+}
+
+/// Entry `i` of a zip, decrypted with `password` if it is encrypted.
+fn open_zip<'a, R: Read + Seek>(
+    za: &'a mut zip::ZipArchive<R>,
+    i: usize,
+    password: Option<&super::Password>,
+) -> Result<zip::read::ZipFile<'a, R>, i32> {
+    let encrypted = za.by_index_raw(i).map_err(|e| map_zip_err(&e))?.encrypted();
+    match (encrypted, password) {
+        (false, _) => za.by_index(i).map_err(|e| map_zip_err(&e)),
+        (true, None) => Err(super::E_PASSWORD_REQUIRED),
+        (true, Some(p)) => za.by_index_decrypt(i, p.bytes()).map_err(|e| match e {
+            zip::result::ZipError::InvalidPassword => super::E_WRONG_PASSWORD,
+            e => map_zip_err(&e),
+        }),
     }
 }
 
@@ -328,14 +357,11 @@ pub(crate) fn check_unchanged(index: &ArchiveIndex) -> Result<(), i32> {
 /// HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND): no such entry in the archive.
 const E_NOT_FOUND: i32 = 0x8007_0002_u32 as i32;
 
-/// Refuses entries that are never written: folders, links, encrypted data (except RAR,
-/// where the password decides).
-fn check_extractable(entry: &IndexEntry, format: Format) -> Result<(), i32> {
+/// Refuses entries that are never written: folders and links. Encrypted data is up to the
+/// password.
+fn check_extractable(entry: &IndexEntry) -> Result<(), i32> {
     if matches!(entry.link.as_deref(), Some(LinkKind::Symlink(_))) {
         return Err(E_LINK_NOT_COPIED);
-    }
-    if entry.encrypted && format != Format::Rar {
-        return Err(E_ENCRYPTED);
     }
     if entry.entry.is_dir() || entry.locator == Locator::Missing {
         return Err(E_DAMAGED);
@@ -361,6 +387,7 @@ fn os_path(path: &WPath) -> String {
 /// stops after the last wanted entry or when `stop` says so.
 fn for_each_7z(
     archive: &WPath,
+    password: Option<&super::Password>,
     wanted: &dyn Fn(&Locator) -> Option<usize>,
     stop: &dyn Fn() -> bool,
     f: &mut dyn FnMut(usize, &mut dyn Read) -> Result<bool, i32>,
@@ -369,15 +396,18 @@ fn for_each_7z(
     let file = super::open_pass(archive).map_err(|e| io_hr(&e))?;
     #[cfg(test)]
     STREAM_OPENS.with(|n| n.set(n.get() + 1));
-    let mut reader = sevenz_rust2::ArchiveReader::new(file, sevenz_rust2::Password::empty())
-        .map_err(|e| sevenz_reader::map_err(&e))?;
-    let (items, block_of, base) = {
+    let mut reader = sevenz_rust2::ArchiveReader::new(file, sevenz_reader::password_of(password))
+        .map_err(|e| sevenz_reader::map_err(&e, password))?;
+    let (items, encrypted, block_of, base) = {
         let a = reader.archive();
         let items: Vec<Option<usize>> = (0..a.files.len())
             .map(|i| wanted(&Locator::SevenZ(i)))
             .collect();
         (
             items,
+            (0..a.files.len())
+                .map(|i| a.is_file_encrypted(i))
+                .collect::<Vec<_>>(),
             a.stream_map.file_block_index.clone(),
             a.files.as_ptr() as usize,
         )
@@ -423,12 +453,12 @@ fn for_each_7z(
                 Ok(true) if remaining > 0 => Ok(EntryDecision::Continue),
                 Ok(_) => Ok(EntryDecision::Stop),
                 Err(hr) => {
-                    failure = Some(hr);
+                    failure = Some(damage_or_password(hr, encrypted[i]));
                     Ok(EntryDecision::Stop)
                 }
             }
         })
-        .map_err(|e| sevenz_reader::map_err(&e))?;
+        .map_err(|e| sevenz_reader::map_err(&e, password))?;
     failure.map_or(Ok(()), Err)
 }
 
@@ -689,7 +719,7 @@ fn pass_unguarded(
                 f,
             )
         }
-        Format::SevenZ => for_each_7z(archive, wanted, stop, f),
+        Format::SevenZ => for_each_7z(archive, password, wanted, stop, f),
         Format::Zip => {
             let file = super::open_pass(archive).map_err(|e| io_hr(&e))?;
             let mut za = zip::ZipArchive::new(file).map_err(|_| E_DAMAGED)?;
@@ -700,8 +730,10 @@ fn pass_unguarded(
                 let Some(item) = wanted(&Locator::Zip(i)) else {
                     continue;
                 };
-                let mut entry = za.by_index(i).map_err(|e| map_zip_err(&e))?;
-                if !f(item, &mut entry)? {
+                let mut entry = open_zip(&mut za, i, password)?;
+                let encrypted = entry.encrypted();
+                let go_on = f(item, &mut entry).map_err(|hr| damage_or_password(hr, encrypted))?;
+                if !go_on {
                     break;
                 }
             }
@@ -1677,30 +1709,189 @@ mod tests {
         assert!(!dst.exists());
     }
 
-    #[test]
-    fn encrypted_entry_is_refused() {
-        let ix = crate::archive::index::from_raw(
-            crate::archive::Format::Zip,
-            vec![crate::archive::index::RawEntry {
-                name: "s.txt".into(),
-                kind: crate::archive::index::RawKind::File,
-                size: 1,
-                mtime: 0,
-                attrs: 0,
-                locator: Locator::Zip(0),
-                encrypted: true,
-            }],
-        );
-        let t = TempDir::new("x-enc");
-        let dst = t.file("s.txt");
-        let r = extract_entry(
-            &wpath(&t.file("none.zip")),
-            &ix,
-            &w("s.txt"),
+    // ----- passwords of zip and 7z ----------------------------------------------------
+
+    use crate::archive::{E_PASSWORD_REQUIRED, E_WRONG_PASSWORD, E_WRONG_PASSWORD_OR_DAMAGED};
+
+    /// A zip with an AES entry, a ZipCrypto entry (both "secret") and a plain one.
+    fn encrypted_zip(t: &TempDir) -> std::path::PathBuf {
+        use zip::unstable::write::FileOptionsExt;
+        use zip::write::SimpleFileOptions;
+        let p = t.file("enc.zip");
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&p).unwrap());
+        let aes = SimpleFileOptions::default().with_aes_encryption(zip::AesMode::Aes256, "secret");
+        z.start_file("aes.txt", aes).unwrap();
+        z.write_all(b"aes data").unwrap();
+        let old = SimpleFileOptions::default()
+            .with_deprecated_encryption(b"secret")
+            .unwrap();
+        z.start_file("old.txt", old).unwrap();
+        z.write_all(&b"zipcrypto data ".repeat(40)).unwrap();
+        z.start_file("plain.txt", SimpleFileOptions::default())
+            .unwrap();
+        z.write_all(b"plain data").unwrap();
+        z.finish().unwrap();
+        p
+    }
+
+    /// A 7z of two files in one solid block, encrypted with "secret"; its names too if
+    /// `names`.
+    fn encrypted_7z(t: &TempDir, names: bool) -> std::path::PathBuf {
+        use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
+        let p = t.file(if names { "names.7z" } else { "data.7z" });
+        let mut a = sevenz_rust2::ArchiveWriter::create(&p).unwrap();
+        a.set_content_methods(vec![
+            AesEncoderOptions::new("secret".into()).into(),
+            Lzma2Options::default().into(),
+        ]);
+        a.set_encrypt_header(names);
+        for (name, data) in [("a.txt", "first"), ("b.txt", "second")] {
+            let entry = sevenz_rust2::ArchiveEntry::new_file(name);
+            a.push_archive_entry(entry, Some(std::io::Cursor::new(data.as_bytes().to_vec())))
+                .unwrap();
+        }
+        a.finish().unwrap();
+        p
+    }
+
+    fn index_with(p: &std::path::Path, pw: Option<&str>) -> Result<ArchiveIndex, i32> {
+        let pw = pw.map(crate::archive::Password::new);
+        build_index(&wpath(p), pw.as_ref(), &AtomicBool::new(false))
+    }
+
+    /// Extracts `inner` with `pw`; the text it got.
+    fn open_with(
+        p: &std::path::Path,
+        ix: &ArchiveIndex,
+        inner: &str,
+        pw: Option<&str>,
+    ) -> Result<String, i32> {
+        let dst = p.with_extension(format!("{}-{}.out", inner, pw.unwrap_or("none")));
+        let pw = pw.map(crate::archive::Password::new);
+        extract_entry_with(
+            &wpath(p),
+            ix,
+            &w(inner),
             &wpath(&dst),
             &Control::default(),
             &Counters::default(),
+            &ZipPool::default(),
+            pw.as_ref(),
+        )?;
+        let text = std::fs::read_to_string(&dst).unwrap();
+        assert!(!dst.with_extension("").exists());
+        Ok(text)
+    }
+
+    #[test]
+    fn zip_entries_open_with_their_password() {
+        let t = TempDir::new("x-zip-pw");
+        let p = encrypted_zip(&t);
+        let ix = index_with(&p, None).unwrap();
+        assert!(!ix.headers_encrypted, "a zip's names are never encrypted");
+        let enc = |n: &str| ix.get(&w(n)).unwrap().encrypted;
+        assert!(enc("aes.txt") && enc("old.txt") && !enc("plain.txt"));
+        for inner in ["aes.txt", "old.txt"] {
+            assert_eq!(open_with(&p, &ix, inner, None), Err(E_PASSWORD_REQUIRED));
+        }
+        assert_eq!(
+            open_with(&p, &ix, "aes.txt", Some("wrong")),
+            Err(E_WRONG_PASSWORD)
         );
-        assert_eq!(r, Err(crate::archive::E_ENCRYPTED));
+        assert!(matches!(
+            open_with(&p, &ix, "old.txt", Some("wrong")),
+            Err(E_WRONG_PASSWORD | E_WRONG_PASSWORD_OR_DAMAGED)
+        ));
+        assert_eq!(
+            open_with(&p, &ix, "aes.txt", Some("secret")).unwrap(),
+            "aes data"
+        );
+        assert!(
+            open_with(&p, &ix, "old.txt", Some("secret"))
+                .unwrap()
+                .starts_with("zipcrypto")
+        );
+        assert_eq!(
+            open_with(&p, &ix, "plain.txt", Some("x")).unwrap(),
+            "plain data"
+        );
+    }
+
+    #[test]
+    fn a_7z_with_encrypted_data_lists_and_asks_when_opened() {
+        let t = TempDir::new("x-7z-pw");
+        let p = encrypted_7z(&t, false);
+        let ix = index_with(&p, None).unwrap();
+        assert!(!ix.headers_encrypted);
+        assert!(ix.get(&w("b.txt")).unwrap().encrypted);
+        assert_eq!(open_with(&p, &ix, "b.txt", None), Err(E_PASSWORD_REQUIRED));
+        assert_eq!(
+            open_with(&p, &ix, "b.txt", Some("wrong")),
+            Err(E_WRONG_PASSWORD_OR_DAMAGED)
+        );
+        // The second of a solid block: the first is decoded on the way.
+        assert_eq!(
+            open_with(&p, &ix, "b.txt", Some("secret")).unwrap(),
+            "second"
+        );
+        // Listed with the password too, the index is the same.
+        let again = index_with(&p, Some("secret")).unwrap();
+        assert!(!again.headers_encrypted);
+    }
+
+    #[test]
+    fn a_7z_with_encrypted_names_asks_before_it_lists() {
+        let t = TempDir::new("x-7z-names");
+        let p = encrypted_7z(&t, true);
+        assert_eq!(index_with(&p, None).err(), Some(E_PASSWORD_REQUIRED));
+        assert_eq!(
+            index_with(&p, Some("wrong")).err(),
+            Some(E_WRONG_PASSWORD_OR_DAMAGED)
+        );
+        let ix = index_with(&p, Some("secret")).unwrap();
+        assert!(ix.headers_encrypted);
+        assert_eq!(
+            open_with(&p, &ix, "a.txt", Some("secret")).unwrap(),
+            "first"
+        );
+    }
+
+    #[test]
+    fn one_pass_over_encrypted_entries_uses_the_password() {
+        let t = TempDir::new("x-pass-pw");
+        for p in [encrypted_zip(&t), encrypted_7z(&t, false)] {
+            let ix = index_with(&p, None).unwrap();
+            let first = ix
+                .get(&w(if ix.format == crate::archive::Format::Zip {
+                    "aes.txt"
+                } else {
+                    "a.txt"
+                }))
+                .unwrap()
+                .locator;
+            let run = |pw: Option<&str>| {
+                let pw = pw.map(crate::archive::Password::new);
+                let mut got = String::new();
+                for_each_in_order(
+                    &wpath(&p),
+                    &ix,
+                    &|l| (*l == first).then_some(0),
+                    &|| false,
+                    &|| false,
+                    pw.as_ref(),
+                    &mut |_, r| {
+                        r.read_to_string(&mut got).map_err(|_| E_DAMAGED)?;
+                        Ok(false)
+                    },
+                )
+                .map(|()| got)
+            };
+            assert_eq!(run(None).err(), Some(E_PASSWORD_REQUIRED), "{p:?}");
+            assert!(
+                run(Some("secret")).unwrap().contains("data")
+                    || ix.format != crate::archive::Format::Zip
+            );
+            assert!(!run(Some("secret")).unwrap().is_empty(), "{p:?}");
+        }
     }
 }

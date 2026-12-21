@@ -1,7 +1,10 @@
 //! Catalogue reader for 7z archives.
 
 use super::index::{Locator, RawEntry, RawKind};
-use super::{E_DAMAGED, E_ENCRYPTED, E_TOO_LARGE, Format, io_hr, open_read};
+use super::{
+    E_DAMAGED, E_PASSWORD_REQUIRED, E_TOO_LARGE, E_WRONG_PASSWORD_OR_DAMAGED, Password, io_hr,
+    open_read,
+};
 use crate::copy::file::E_ABORTED;
 use crate::path::WPath;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,22 +14,39 @@ const UNIX_EXTENSION: u32 = 0x8000;
 const S_IFMT: u32 = 0o170000;
 const S_IFLNK: u32 = 0o120000;
 
-/// Maps a 7z error: a missing password means an encrypted header.
-pub(crate) fn map_err(e: &sevenz_rust2::Error) -> i32 {
-    match e {
-        sevenz_rust2::Error::PasswordRequired | sevenz_rust2::Error::MaybeBadPassword(_) => {
-            E_ENCRYPTED
-        }
+/// Maps a 7z error. 7z cannot tell a wrong password from damage: with a password given,
+/// what may be either is said as both.
+pub(crate) fn map_err(e: &sevenz_rust2::Error, password: Option<&Password>) -> i32 {
+    match (e, password) {
+        (sevenz_rust2::Error::PasswordRequired, _) => E_PASSWORD_REQUIRED,
+        (sevenz_rust2::Error::MaybeBadPassword(_), None) => E_PASSWORD_REQUIRED,
+        (sevenz_rust2::Error::MaybeBadPassword(_), Some(_)) => E_WRONG_PASSWORD_OR_DAMAGED,
         _ => E_DAMAGED,
     }
 }
 
+/// The archive's password as the 7z decoder takes it (UTF-16 of the text).
+pub(crate) fn password_of(password: Option<&Password>) -> sevenz_rust2::Password {
+    match password {
+        Some(p) => sevenz_rust2::Password::from(String::from_utf8_lossy(p.bytes()).as_ref()),
+        None => sevenz_rust2::Password::empty(),
+    }
+}
+
+/// The entries, and whether the names are encrypted (then they were read with `password`).
 pub(crate) fn read_7z(
     path: &WPath,
-    _format: Format,
+    password: Option<&Password>,
     cancel: &AtomicBool,
-) -> Result<Vec<RawEntry>, i32> {
-    read_7z_within(path, cancel, MAX_HEADER_KB)
+) -> Result<(Vec<RawEntry>, bool), i32> {
+    // Without a password first: names that are not encrypted are listed the same with
+    // or without one, and the index then says that a password is not needed to list.
+    match read_7z_within(path, None, cancel, MAX_HEADER_KB) {
+        Err(E_PASSWORD_REQUIRED) if password.is_some() => {
+            read_7z_within(path, password, cancel, MAX_HEADER_KB).map(|r| (r, true))
+        }
+        other => other.map(|r| (r, false)),
+    }
 }
 
 /// The most memory (KB) reading a 7z header may take (its bytes, and the decoder of a
@@ -38,18 +58,19 @@ const MAX_HEADER_KB: usize = 256 << 10;
 /// `read_7z` with a limit (KB) on the memory its header may take; `E_TOO_LARGE` past it.
 pub(crate) fn read_7z_within(
     path: &WPath,
+    password: Option<&Password>,
     cancel: &AtomicBool,
     memory_limit_kb: usize,
 ) -> Result<Vec<RawEntry>, i32> {
     let mut file = std::io::BufReader::new(open_read(path).map_err(|e| io_hr(&e))?);
     let archive = sevenz_rust2::Archive::read_with_memory_limit(
         &mut file,
-        &sevenz_rust2::Password::empty(),
+        &password_of(password),
         memory_limit_kb,
     )
     .map_err(|e| match e {
         sevenz_rust2::Error::MaxMemLimited { .. } => E_TOO_LARGE,
-        e => map_err(&e),
+        e => map_err(&e, password),
     })?;
     let mut out = Vec::with_capacity(archive.files.len());
     for (i, f) in archive.files.iter().enumerate() {
@@ -79,7 +100,7 @@ pub(crate) fn read_7z_within(
             mtime: u64::from(f.last_modified_date),
             attrs: a & 0x27,
             locator: Locator::SevenZ(i),
-            encrypted: false,
+            encrypted: archive.is_file_encrypted(i),
         });
     }
     Ok(out)
@@ -97,13 +118,13 @@ mod tests {
         make_7z(&p);
         let no = AtomicBool::new(false);
         assert_eq!(
-            read_7z_within(&wpath(&p), &no, 0).err(),
+            read_7z_within(&wpath(&p), None, &no, 0).err(),
             Some(E_TOO_LARGE),
             "its header is more than 0 KB"
         );
         // The limit covers the header's decoder (its dictionary) too.
         assert_eq!(
-            read_7z_within(&wpath(&p), &no, 64 << 10).map(|r| r.len()),
+            read_7z_within(&wpath(&p), None, &no, 64 << 10).map(|r| r.len()),
             Ok(5)
         );
     }

@@ -95,7 +95,7 @@ pub fn error_text(hr: i32) -> Option<&'static str> {
     Some(match hr {
         E_NOT_ARCHIVE => "Not an archive, or a format that is not supported",
         E_UNSUPPORTED => "The archive uses a compression method that is not supported",
-        E_ENCRYPTED => "Encrypted archives are not supported yet",
+        E_ENCRYPTED => "This kind of encryption is not supported",
         E_DAMAGED => "The archive is damaged",
         E_READ_ONLY => "Archives are read-only",
         E_CHANGED => "The archive changed on disk; open it again",

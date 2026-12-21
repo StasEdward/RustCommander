@@ -70,7 +70,11 @@ RAR archives, the files of SSH servers, and consoles.
   missing the rest still works. Password-protected RAR archives ask for the password (names
   encrypted: when you enter; only files encrypted: on Enter/F3/F4/F5); it is kept in memory
   while a tab shows the archive and never saved. Ctrl+PgDn opens a RAR self-extractor
-  (`.exe`). Passwords for zip and 7z are not supported yet.
+  (`.exe`).
+- **Encrypted zip and 7z** open the same way: zip entries encrypted with AES or ZipCrypto
+  ask for the password on Enter/F3/F4/F5, a 7z with encrypted names asks when you enter it,
+  one with encrypted data only when you open or extract a file. As for RAR, the password is
+  kept in memory while a tab shows the archive and never saved.
 - **Other file operations through the Windows shell** (`IFileOperation`): rename, delete to
   the Recycle Bin, new folder. Rename happens in place (Shift+F6, or click the name of a
   file, then once more after a pause): Enter or clicking elsewhere applies it, Esc cancels.
@@ -357,14 +361,14 @@ Done:
 - Command line, menu bar, drive bar, button bar.
 - Files on SSH servers; consoles in the panels' tabs.
 - Dark theme.
-- Browsing zip, 7z, tar and RAR archives, RAR volume sets and passwords.
+- Browsing zip, 7z, tar and RAR archives, RAR volume sets, passwords of RAR, zip and 7z.
 - Writing into zip archives: copy, move, new folder, rename, delete, F4 save-back.
 - Folder compare and synchronization; file compare (text and hex).
 
 Planned or not done yet:
 - NTFS MFT/USN-based instant search index.
 - Configurable fonts, colors and hotkeys.
-- Passwords for zip and 7z; writing into 7z and tar; packing new archives.
+- Writing into 7z and tar; packing new archives.
 - FTP, multi-rename, checksums.
 
 ## Code signing policy
