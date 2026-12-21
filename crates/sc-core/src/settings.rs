@@ -46,6 +46,170 @@ impl ThemeMode {
     }
 }
 
+/// A font the user chose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontSpec {
+    pub name: String,
+    /// In points.
+    pub size: u32,
+    pub bold: bool,
+    pub italic: bool,
+}
+
+impl FontSpec {
+    /// Windows keeps a font's name in 32 UTF-16 units, the terminator included.
+    const MAX_NAME: usize = 31;
+    /// Sizes that leave the lists usable.
+    const SIZES: std::ops::RangeInclusive<u32> = 6..=72;
+
+    /// `Segoe UI,11` or `Cascadia Mono,10,bold,italic`; None for anything else. Read from
+    /// the end: a comma may be part of the name.
+    pub fn parse(text: &str) -> Option<FontSpec> {
+        let (mut bold, mut italic) = (false, false);
+        let mut rest = text;
+        loop {
+            let (before, last) = rest.rsplit_once(',')?;
+            let last = last.trim();
+            if last.eq_ignore_ascii_case("bold") {
+                bold = true;
+            } else if last.eq_ignore_ascii_case("italic") {
+                italic = true;
+            } else {
+                let size = last.parse().ok()?;
+                let name = before.trim();
+                let usable = !name.is_empty()
+                    && name.encode_utf16().count() <= Self::MAX_NAME
+                    && Self::SIZES.contains(&size);
+                return usable.then(|| FontSpec {
+                    name: name.to_string(),
+                    size,
+                    bold,
+                    italic,
+                });
+            }
+            rest = before;
+        }
+    }
+
+    pub fn to_ini(&self) -> String {
+        let bold = if self.bold { ",bold" } else { "" };
+        let italic = if self.italic { ",italic" } else { "" };
+        format!("{},{}{bold}{italic}", self.name, self.size)
+    }
+}
+
+/// The fonts the user chose; None: the default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Fonts {
+    /// The file lists.
+    pub list: Option<FontSpec>,
+    /// The viewer, the file compare window and the consoles.
+    pub mono: Option<FontSpec>,
+}
+
+/// The colors of a theme by their names in the file, in the order of the palette.
+pub const COLOR_NAMES: [&str; 23] = [
+    "WindowBg",
+    "PanelBg",
+    "Splitter",
+    "StatusBg",
+    "Text",
+    "TextDim",
+    "ListBg",
+    "ListText",
+    "Marked",
+    "HiddenMark",
+    "ActiveBg",
+    "ActiveText",
+    "CmpOnly",
+    "CmpNewer",
+    "CmpDiffers",
+    "DiffRemoved",
+    "DiffAdded",
+    "DiffChanged",
+    "DiffGap",
+    "ScrollTrack",
+    "ScrollThumb",
+    "ScrollThumbHot",
+    "ScrollThumbPressed",
+];
+
+/// Colors set for one theme: names of [`COLOR_NAMES`], in that order, with 0xRRGGBB.
+pub type ColorSet = Vec<(&'static str, u32)>;
+
+/// The colors the user set, for each theme; what is not here is the built-in one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Colors {
+    pub light: ColorSet,
+    pub dark: ColorSet,
+}
+
+impl Colors {
+    pub fn of(&self, dark: bool) -> &ColorSet {
+        if dark { &self.dark } else { &self.light }
+    }
+
+    pub fn of_mut(&mut self, dark: bool) -> &mut ColorSet {
+        if dark {
+            &mut self.dark
+        } else {
+            &mut self.light
+        }
+    }
+}
+
+/// `#101418` as 0x101418.
+pub fn parse_color(text: &str) -> Option<u32> {
+    let digits = text.trim().strip_prefix('#')?;
+    // from_str_radix alone would take a sign.
+    let hex = digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit());
+    hex.then(|| u32::from_str_radix(digits, 16).ok()).flatten()
+}
+
+/// 0x101418 as `#101418`.
+pub fn color_text(rgb: u32) -> String {
+    format!("#{rgb:06X}")
+}
+
+/// Sets the color `name` in `set`; a name that is not one of [`COLOR_NAMES`] is ignored.
+pub fn set_color(set: &mut ColorSet, name: &str, rgb: u32) {
+    let place = |name: &str| COLOR_NAMES.iter().position(|n| *n == name);
+    let Some(at) = place(name) else {
+        return;
+    };
+    match set.binary_search_by_key(&Some(at), |c| place(c.0)) {
+        Ok(i) => set[i].1 = rgb,
+        Err(i) => set.insert(i, (COLOR_NAMES[at], rgb)),
+    }
+}
+
+fn read_colors(ini: &Ini, section: &str) -> ColorSet {
+    COLOR_NAMES
+        .iter()
+        .filter_map(|&name| Some((name, parse_color(ini.get(section, name)?)?)))
+        .collect()
+}
+
+/// The fonts and colors that are set. A section with nothing in it is not in the file.
+fn write_look(ini: &mut Ini, fonts: &Fonts, colors: &Colors) {
+    for section in [SEC_FONTS, SEC_COLORS_LIGHT, SEC_COLORS_DARK] {
+        ini.remove_section(section);
+    }
+    for (key, font) in [(KEY_FONT_LIST, &fonts.list), (KEY_FONT_MONO, &fonts.mono)] {
+        if let Some(font) = font {
+            ini.set(SEC_FONTS, key, &font.to_ini());
+        }
+    }
+    for (section, set) in [
+        (SEC_COLORS_LIGHT, &colors.light),
+        (SEC_COLORS_DARK, &colors.dark),
+    ] {
+        for (name, rgb) in set {
+            ini.set(section, name, &color_text(*rgb));
+        }
+    }
+}
+
 /// One saved tab: what to show again after a restart.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TabSession {
@@ -161,6 +325,9 @@ pub struct Settings {
     pub viewer: Option<WindowPlacement>,
     /// Looking for new releases (`[Update]`).
     pub update: UpdateSettings,
+    /// Fonts and theme colors the user chose (`[Fonts]`, `[Colors.Light]`, `[Colors.Dark]`).
+    pub fonts: Fonts,
+    pub colors: Colors,
 }
 
 /// Default F4 editor: present on every Windows 10/11.
@@ -188,6 +355,8 @@ impl Default for Settings {
             window: None,
             viewer: None,
             update: UpdateSettings::default(),
+            fonts: Fonts::default(),
+            colors: Colors::default(),
         }
     }
 }
@@ -195,6 +364,11 @@ impl Default for Settings {
 const SEC_THEME: &str = "Theme";
 const KEY_MODE: &str = "Mode";
 const KEY_UNDOC: &str = "UndocumentedDarkMode";
+const SEC_FONTS: &str = "Fonts";
+const KEY_FONT_LIST: &str = "List";
+const KEY_FONT_MONO: &str = "Mono";
+const SEC_COLORS_LIGHT: &str = "Colors.Light";
+const SEC_COLORS_DARK: &str = "Colors.Dark";
 const SEC_PANELS: &str = "Panels";
 const KEY_LEFT: &str = "LeftPath";
 const KEY_RIGHT: &str = "RightPath";
@@ -497,6 +671,14 @@ impl Settings {
             window: read_window(ini, SEC_WINDOW),
             viewer: read_window(ini, SEC_VIEWER),
             update: read_update(ini),
+            fonts: Fonts {
+                list: ini.get(SEC_FONTS, KEY_FONT_LIST).and_then(FontSpec::parse),
+                mono: ini.get(SEC_FONTS, KEY_FONT_MONO).and_then(FontSpec::parse),
+            },
+            colors: Colors {
+                light: read_colors(ini, SEC_COLORS_LIGHT),
+                dark: read_colors(ini, SEC_COLORS_DARK),
+            },
         }
     }
 
@@ -548,6 +730,7 @@ impl Settings {
             write_window(ini, SEC_VIEWER, p);
         }
         write_update(ini, &self.update);
+        write_look(ini, &self.fonts, &self.colors);
     }
 
     /// Loads settings. A missing file gives defaults and is created with them.
@@ -760,6 +943,116 @@ fn parse_bool(s: &str) -> Option<bool> {
 mod tests {
     use super::*;
     use crate::sort::SortKey;
+
+    #[test]
+    fn a_font_is_read_and_written_back() {
+        let f = FontSpec::parse("Cascadia Mono, 10 , Bold,italic").unwrap();
+        assert_eq!(
+            f,
+            FontSpec {
+                name: "Cascadia Mono".into(),
+                size: 10,
+                bold: true,
+                italic: true
+            }
+        );
+        assert_eq!(f.to_ini(), "Cascadia Mono,10,bold,italic");
+        assert_eq!(
+            FontSpec::parse("Segoe UI,11").unwrap().to_ini(),
+            "Segoe UI,11"
+        );
+        // A comma may be part of a font's name.
+        assert_eq!(FontSpec::parse("Odd, Sans,11").unwrap().name, "Odd, Sans");
+    }
+
+    #[test]
+    fn a_font_line_that_cannot_be_used_is_no_font() {
+        for bad in [
+            "",
+            "Segoe UI",
+            ",11",
+            "Segoe UI,0",
+            "Segoe UI,5",
+            "Segoe UI,73",
+            "Segoe UI,x",
+            "Segoe UI,11,heavy",
+            "A name of thirty-two characters!,11",
+        ] {
+            assert_eq!(FontSpec::parse(bad), None, "{bad:?}");
+        }
+        assert!(FontSpec::parse("A name of thirty-one characters,6").is_some());
+        assert!(FontSpec::parse("X,72").is_some());
+    }
+
+    #[test]
+    fn colors_are_six_hex_digits_after_a_hash() {
+        assert_eq!(parse_color("#101418"), Some(0x101418));
+        assert_eq!(parse_color(" #FFd75f "), Some(0xFFD75F));
+        for bad in [
+            "", "#12", "101418", "#10141G", "#1014188", "red", "#+10141", "#ééé",
+        ] {
+            assert_eq!(parse_color(bad), None, "{bad:?}");
+        }
+        assert_eq!(color_text(0x101418), "#101418");
+        assert_eq!(color_text(0x00000A), "#00000A");
+    }
+
+    #[test]
+    fn fonts_and_colors_come_from_the_file_and_go_back() {
+        let ini = Ini::parse(
+            "[Fonts]\nList=Segoe UI,11\nMono=nonsense\n[Colors.Dark]\nMarked=#FFD75F\n\
+             ListBg=#101418\nNoSuchColor=#000000\nText=#12\n",
+        );
+        let s = Settings::from_ini(&ini);
+        assert_eq!(s.fonts.list, FontSpec::parse("Segoe UI,11"));
+        assert_eq!(
+            s.fonts.mono, None,
+            "a line that cannot be used: the default"
+        );
+        // In the palette's order, whatever the file's.
+        assert_eq!(
+            s.colors.dark,
+            vec![("ListBg", 0x101418), ("Marked", 0xFFD75F)]
+        );
+        assert!(s.colors.light.is_empty());
+        let mut out = Ini::new();
+        s.write_to(&mut out);
+        let out = Ini::parse(&out.to_string());
+        assert_eq!(out.get("Fonts", "List"), Some("Segoe UI,11"));
+        assert_eq!(out.get("Fonts", "Mono"), None);
+        assert_eq!(out.get("Colors.Dark", "ListBg"), Some("#101418"));
+        assert_eq!(Settings::from_ini(&out).colors, s.colors);
+    }
+
+    #[test]
+    fn defaults_write_none_of_the_new_sections() {
+        let mut ini =
+            Ini::parse("[Fonts]\nList=Segoe UI,11\n[Colors.Light]\nMarked=#FF0000\n[Mine]\nx=1\n");
+        Settings::default().write_to(&mut ini); // the user pressed Default
+        let text = ini.to_string();
+        for gone in [
+            "[Fonts]",
+            "[Colors.Light]",
+            "[Colors.Dark]",
+            "Marked",
+            "List=",
+        ] {
+            assert!(!text.contains(gone), "{gone} in:\n{text}");
+        }
+        assert_eq!(ini.get("Mine", "x"), Some("1"), "the sections after stay");
+        assert_eq!(ini.get(SEC_THEME, KEY_MODE), Some("system"));
+    }
+
+    #[test]
+    fn a_color_is_set_in_the_palettes_order_and_only_if_it_is_one() {
+        let mut set = ColorSet::new();
+        set_color(&mut set, "Marked", 1);
+        set_color(&mut set, "ListBg", 2);
+        set_color(&mut set, "Marked", 3);
+        set_color(&mut set, "Nope", 4);
+        assert_eq!(set, vec![("ListBg", 2), ("Marked", 3)]);
+        assert_eq!(COLOR_NAMES.len(), 23);
+    }
 
     #[test]
     fn defaults_on_empty_or_invalid() {
