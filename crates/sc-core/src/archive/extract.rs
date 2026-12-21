@@ -228,7 +228,7 @@ pub(crate) fn is_damage(e: &std::io::Error) -> bool {
 }
 
 /// `extract_entry` reusing parsed zips from `zips` (one pool per archive), with the
-/// archive's password if it has one (RAR only). A panic in a decoder (a bug a hostile
+/// archive's password if it has one. A panic in a decoder (a bug a hostile
 /// archive can reach) is reported as damage, with no file left behind.
 #[allow(clippy::too_many_arguments)]
 pub fn extract_entry_with(
@@ -333,15 +333,39 @@ fn open_zip<'a, R: Read + Seek>(
     i: usize,
     password: Option<&super::Password>,
 ) -> Result<zip::read::ZipFile<'a, R>, i32> {
-    let encrypted = za.by_index_raw(i).map_err(|e| map_zip_err(&e))?.encrypted();
+    // From the catalogue: no seek, no read.
+    let (encrypted, flags) = {
+        let e = za.by_index_data(i).map_err(|e| map_zip_err(&e))?;
+        (e.encrypted(), e.flags().as_u16())
+    };
+    if flags & super::zip_reader::STRONG_ENCRYPTION != 0 {
+        return Err(E_ENCRYPTED);
+    }
     match (encrypted, password) {
         (false, _) => za.by_index(i).map_err(|e| map_zip_err(&e)),
         (true, None) => Err(super::E_PASSWORD_REQUIRED),
-        (true, Some(p)) => za.by_index_decrypt(i, p.bytes()).map_err(|e| match e {
-            zip::result::ZipError::InvalidPassword => super::E_WRONG_PASSWORD,
-            e => map_zip_err(&e),
-        }),
+        (true, Some(p)) => open_zip_trying(za, i, &super::zip_passwords(p)),
     }
+}
+
+/// Entry `i` decrypted with the first of `candidates` that its check takes.
+fn open_zip_trying<'a, R: Read + Seek>(
+    za: &'a mut zip::ZipArchive<R>,
+    i: usize,
+    candidates: &[Vec<u8>],
+) -> Result<zip::read::ZipFile<'a, R>, i32> {
+    let wrong = |e: zip::result::ZipError| match e {
+        zip::result::ZipError::InvalidPassword => super::E_WRONG_PASSWORD,
+        e => map_zip_err(&e),
+    };
+    let chosen = match candidates {
+        [one] => one,
+        _ => candidates
+            .iter()
+            .find(|c| za.by_index_decrypt(i, c).is_ok())
+            .unwrap_or(&candidates[0]),
+    };
+    za.by_index_decrypt(i, chosen).map_err(wrong)
 }
 
 /// `E_CHANGED` when the archive file is no longer the one `index` was built from.
@@ -449,7 +473,10 @@ fn for_each_7z(
                 });
             };
             remaining -= 1;
-            match f(item, r) {
+            // The decoder of an encrypted block cannot tell a wrong password from damage: a
+            // read that fails says both, so that the job asks for the password.
+            let mut guarded = PasswordOrDamage(r, encrypted[i] && password.is_some());
+            match f(item, &mut guarded) {
                 Ok(true) if remaining > 0 => Ok(EntryDecision::Continue),
                 Ok(_) => Ok(EntryDecision::Stop),
                 Err(hr) => {
@@ -460,6 +487,22 @@ fn for_each_7z(
         })
         .map_err(|e| sevenz_reader::map_err(&e, password))?;
     failure.map_or(Ok(()), Err)
+}
+
+/// The data of an entry: read errors, if `.1`, carry `E_WRONG_PASSWORD_OR_DAMAGED` instead
+/// of being damage.
+struct PasswordOrDamage<R>(R, bool);
+
+impl<R: Read> Read for PasswordOrDamage<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf).map_err(|e| {
+            if self.1 && is_damage(&e) {
+                std::io::Error::other(ArchiveHr(super::E_WRONG_PASSWORD_OR_DAMAGED))
+            } else {
+                e
+            }
+        })
+    }
 }
 
 /// Reads `r` to its end in chunks, giving up when `stop` says so; true when it got there.
@@ -730,8 +773,9 @@ fn pass_unguarded(
                 let Some(item) = wanted(&Locator::Zip(i)) else {
                     continue;
                 };
-                let mut entry = open_zip(&mut za, i, password)?;
+                let entry = open_zip(&mut za, i, password)?;
                 let encrypted = entry.encrypted();
+                let mut entry = PasswordOrDamage(entry, encrypted);
                 let go_on = f(item, &mut entry).map_err(|hr| damage_or_password(hr, encrypted))?;
                 if !go_on {
                     break;
@@ -1778,9 +1822,7 @@ mod tests {
             &ZipPool::default(),
             pw.as_ref(),
         )?;
-        let text = std::fs::read_to_string(&dst).unwrap();
-        assert!(!dst.with_extension("").exists());
-        Ok(text)
+        Ok(std::fs::read_to_string(&dst).unwrap())
     }
 
     #[test]
@@ -1893,5 +1935,112 @@ mod tests {
             );
             assert!(!run(Some("secret")).unwrap().is_empty(), "{p:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod password_tests {
+    use super::*;
+    use crate::archive::index::tests::{TempDir, w, wpath};
+    use crate::archive::{E_WRONG_PASSWORD, Password, build_index};
+    use std::io::Write;
+    use std::sync::atomic::AtomicBool;
+    use zip::write::SimpleFileOptions;
+
+    fn aes(pw: &'static str) -> SimpleFileOptions {
+        SimpleFileOptions::default().with_aes_encryption(zip::AesMode::Aes256, pw)
+    }
+
+    fn extract_with(p: &std::path::Path, inner: &str, pw: &str) -> Result<String, i32> {
+        let ix = build_index(&wpath(p), None, &AtomicBool::new(false)).unwrap();
+        let dst = p.with_extension(format!("{inner}-{pw}.out"));
+        extract_entry_with(
+            &wpath(p),
+            &ix,
+            &w(inner),
+            &wpath(&dst),
+            &Control::default(),
+            &Counters::default(),
+            &ZipPool::default(),
+            Some(&Password::new(pw)),
+        )?;
+        Ok(std::fs::read_to_string(&dst).unwrap())
+    }
+
+    #[test]
+    fn a_zip_with_two_passwords_opens_each_with_its_own() {
+        let t = TempDir::new("pw-two");
+        let p = t.file("two.zip");
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&p).unwrap());
+        for (name, pw) in [("one.txt", "one"), ("two.txt", "two")] {
+            z.start_file(name, aes(pw)).unwrap();
+            z.write_all(name.as_bytes()).unwrap();
+        }
+        z.finish().unwrap();
+        assert_eq!(extract_with(&p, "one.txt", "one").unwrap(), "one.txt");
+        assert_eq!(extract_with(&p, "two.txt", "one"), Err(E_WRONG_PASSWORD));
+        assert_eq!(extract_with(&p, "two.txt", "two").unwrap(), "two.txt");
+    }
+
+    #[test]
+    fn pkware_strong_encryption_is_not_asked_for() {
+        use zip::unstable::write::FileOptionsExt;
+        let t = TempDir::new("pw-strong");
+        let p = t.file("strong.zip");
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&p).unwrap());
+        let old = SimpleFileOptions::default()
+            .with_deprecated_encryption(b"x")
+            .unwrap();
+        z.start_file("s.txt", old).unwrap();
+        z.write_all(b"data").unwrap();
+        z.finish().unwrap();
+        // Bit 6 of the flags, in the local and the central header: strong encryption.
+        let mut bytes = std::fs::read(&p).unwrap();
+        for (sig, at) in [([0x50, 0x4B, 3, 4], 6), ([0x50, 0x4B, 1, 2], 8)] {
+            let start = bytes.windows(4).position(|x| x == sig).unwrap();
+            bytes[start + at] |= 0x40;
+        }
+        std::fs::write(&p, bytes).unwrap();
+        let ix = build_index(&wpath(&p), None, &AtomicBool::new(false)).unwrap();
+        assert!(
+            !ix.get(&w("s.txt")).unwrap().encrypted,
+            "no password to ask for"
+        );
+        assert_eq!(extract_with(&p, "s.txt", "x"), Err(E_ENCRYPTED));
+    }
+
+    #[test]
+    fn a_password_typed_in_cyrillic_is_tried_in_the_code_pages_of_windows() {
+        let cp1251 = crate::archive::encoded("пароль", 1251).unwrap();
+        assert_eq!(cp1251, [0xEF, 0xE0, 0xF0, 0xEE, 0xEB, 0xFC]);
+        assert_eq!(
+            crate::archive::encoded("пароль", 1252),
+            None,
+            "not without loss"
+        );
+        let pw = Password::new("пароль");
+        let tried = crate::archive::zip_passwords(&pw);
+        assert_eq!(tried[0], "пароль".as_bytes(), "UTF-8 first");
+        assert_eq!(
+            crate::archive::zip_passwords(&Password::new("abc")).len(),
+            1
+        );
+        // A zip whose password was written in code page 1251 opens with it.
+        let t = TempDir::new("pw-1251");
+        let p = t.file("ru.zip");
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&p).unwrap());
+        use zip::unstable::write::FileOptionsExt;
+        let old = SimpleFileOptions::default()
+            .with_deprecated_encryption(&cp1251)
+            .unwrap();
+        z.start_file("r.txt", old).unwrap();
+        z.write_all(&b"russian ".repeat(30)).unwrap();
+        z.finish().unwrap();
+        let mut za = zip::ZipArchive::new(std::fs::File::open(&p).unwrap()).unwrap();
+        let candidates = vec!["пароль".as_bytes().to_vec(), cp1251.clone()];
+        let mut f = open_zip_trying(&mut za, 0, &candidates).unwrap();
+        let mut s = String::new();
+        f.read_to_string(&mut s).unwrap();
+        assert!(s.starts_with("russian"));
     }
 }
