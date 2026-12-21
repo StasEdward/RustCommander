@@ -812,6 +812,8 @@ mod tests {
                     bg: color,
                     text: color,
                     edit_bg: color,
+                    sel_bg: color,
+                    sel_text: color,
                 },
                 highlight: color,
                 highlight_text: color,

@@ -980,6 +980,7 @@ pub fn run() -> Result<()> {
     let (cmp_tx, cmp_rx) = channel();
     let (info_tx, info_rx) = channel();
     let (job_tx, job_rx) = channel();
+    let theme = Theme::styled(is_dark, system_dpi, &settings.fonts, &settings.colors);
     let state = Box::new(MainWindow {
         hwnd: Cell::new(HWND::default()),
         settings: RefCell::new(settings),
@@ -988,7 +989,7 @@ pub fn run() -> Result<()> {
         saver: std::cell::OnceCell::new(),
         save_failure: Arc::new(std::sync::Mutex::new(None)),
         dark,
-        theme: RefCell::new(Theme::new(is_dark, system_dpi)),
+        theme: RefCell::new(theme),
         dpi_awareness_v2: is_per_monitor_v2(),
         comctl_version: comctl_version(),
         panels: [Panel::new(), Panel::new()],
@@ -1122,7 +1123,7 @@ pub fn run() -> Result<()> {
         // The window may have been placed on a monitor whose DPI differs from the system DPI.
         // A restored frame keeps its saved pixel size; only the default size is rescaled.
         if dpi != old_dpi {
-            app.set_theme(Theme::new(is_dark, dpi));
+            app.set_theme(app.make_theme(is_dark, dpi));
         }
         if dpi != old_dpi && saved_window.is_none() {
             let (w, h) = window_size_for_client(INITIAL_SIZE, dpi);
@@ -1669,6 +1670,17 @@ impl MainWindow {
         g
     }
 
+    /// A theme with the fonts and colors the user chose.
+    fn make_theme(&self, is_dark: bool, dpi: u32) -> Theme {
+        let s = self.settings.borrow();
+        Theme::styled(is_dark, dpi, &s.fonts, &s.colors)
+    }
+
+    /// The DPI the fixed columns of the lists are sized by (see `Theme::column_dpi`).
+    fn column_dpi(&self) -> u32 {
+        self.theme.borrow().column_dpi
+    }
+
     fn dpi(&self) -> u32 {
         self.theme.borrow().dpi
     }
@@ -1768,7 +1780,7 @@ impl MainWindow {
             WM_DPICHANGED => {
                 let dpi = loword(wparam.0);
                 let is_dark = self.theme.borrow().is_dark;
-                self.set_theme(Theme::new(is_dark, dpi));
+                self.set_theme(self.make_theme(is_dark, dpi));
                 // SAFETY: lparam points to the suggested window RECT for this message.
                 let rc = unsafe { *(lparam.0 as *const RECT) };
                 // SAFETY: valid HWND. Re-entrant WM_SIZE recomputes the layout.
@@ -1813,7 +1825,7 @@ impl MainWindow {
                 let dpi = unsafe { GetDpiForWindow(hwnd) };
                 let is_dark = effective_dark(self.settings.borrow().theme_mode);
                 self.dark.set_app_dark(is_dark);
-                self.set_theme(Theme::new(is_dark, dpi));
+                self.set_theme(self.make_theme(is_dark, dpi));
                 self.dark.apply_to_window(hwnd, is_dark);
                 self.apply_caption(is_dark);
                 // SAFETY: valid HWND.
@@ -2029,7 +2041,7 @@ impl MainWindow {
                     SetTextColor(hdc, theme.palette.list_text);
                     SetBkColor(hdc, theme.palette.list_bg);
                 }
-                LRESULT(theme.brushes.panel_bg.0 as isize)
+                LRESULT(theme.brushes.list_bg.0 as isize)
             }
             WM_LBUTTONUP => {
                 self.on_mouse_up(point_from_lparam(lparam));
@@ -2255,7 +2267,7 @@ impl MainWindow {
         }
         let hwnd = self.hwnd();
         self.dark.set_app_dark(is_dark);
-        self.set_theme(Theme::new(is_dark, dpi));
+        self.set_theme(self.make_theme(is_dark, dpi));
         self.dark.apply_to_window(hwnd, is_dark);
         self.apply_caption(is_dark);
         // SAFETY: valid HWND.
@@ -2406,11 +2418,17 @@ impl MainWindow {
         !self.dark.undoc_active() && self.theme.try_borrow().is_ok_and(|t| t.is_dark)
     }
 
-    /// Whether the app paints the cursor row of the lists and the lines between their
-    /// columns itself: with the dark theme wherever Windows does not paint them dark
-    /// (before Windows 11, or with the undocumented dark mode turned off).
-    fn own_rows(&self) -> bool {
+    /// Whether the app paints the lines between the columns of the lists itself: with the
+    /// dark theme wherever Windows does not paint them dark (before Windows 11, or with the
+    /// undocumented dark mode turned off).
+    fn own_lines(&self) -> bool {
         !self.dark.dark_list_rows() && self.theme.try_borrow().is_ok_and(|t| t.is_dark)
+    }
+
+    /// Whether the app paints the cursor row itself: there, and wherever the user has
+    /// chosen its colors or those of the list, which Windows would not use for it.
+    fn own_rows(&self) -> bool {
+        self.own_lines() || self.theme.try_borrow().is_ok_and(|t| t.own_list)
     }
 
     /// Places the list of panel `idx` in the panel's list area.
@@ -2432,7 +2450,8 @@ impl MainWindow {
                 true,
             );
         }
-        listview::fit_columns(list, self.dpi(), self.ext_after_name());
+        let column_dpi = self.theme.borrow().column_dpi;
+        listview::fit_columns(list, column_dpi, self.ext_after_name());
         self.sync_list_bars(idx);
     }
 
@@ -5834,7 +5853,9 @@ impl MainWindow {
             dark: t.is_dark,
             bg: t.palette.status_bg,
             text: t.palette.text,
-            edit_bg: t.palette.list_bg,
+            edit_bg: t.palette.panel_bg,
+            sel_bg: t.palette.active_bg,
+            sel_text: t.palette.active_text,
         }
     }
 
@@ -6454,7 +6475,7 @@ impl MainWindow {
             right: corners[1].x,
             bottom: corners[1].y,
         };
-        let font = self.theme.borrow().font;
+        let font = self.theme.borrow().list_font;
         match inline_edit::create(
             self.hwnd(),
             rc,
@@ -7905,7 +7926,7 @@ impl MainWindow {
                 // The right end of the Name header stands for the hidden Ext column.
                 if column == COL_NAME
                     && self.ext_after_name()
-                    && listview::ext_zone_clicked(self.panels[idx].list(), self.dpi())
+                    && listview::ext_zone_clicked(self.panels[idx].list(), self.column_dpi())
                 {
                     column = COL_EXT;
                 }
@@ -8016,7 +8037,7 @@ impl MainWindow {
         let cd = unsafe { &mut *(lparam.0 as *mut NMLVCUSTOMDRAW) };
         let stage = cd.nmcd.dwDrawStage;
         if stage == CDDS_PREPAINT {
-            let after = if self.own_rows() {
+            let after = if self.own_lines() {
                 CDRF_NOTIFYPOSTPAINT
             } else {
                 0
@@ -8025,7 +8046,7 @@ impl MainWindow {
         }
         // The lines between the columns, where Windows draws none on a dark list.
         if stage == CDDS_POSTPAINT {
-            if self.own_rows()
+            if self.own_lines()
                 && let Ok(theme) = self.theme.try_borrow()
             {
                 let list = cd.nmcd.hdr.hwndFrom;
@@ -8061,7 +8082,7 @@ impl MainWindow {
                 cd.clrText = match st.model.row(row) {
                     _ if st.model.is_marked(row) => pal.marked,
                     _ if cmp.is_some() => cmp.unwrap_or(pal.list_text),
-                    Some(Row::Entry(_, e)) if e.is_hidden() => pal.text_dim,
+                    Some(Row::Entry(_, e)) if e.is_hidden() => pal.list_dim,
                     _ => pal.list_text,
                 };
                 cd.clrTextBk = if self.drop_hover.get() == Some((idx, row)) {
@@ -8080,7 +8101,7 @@ impl MainWindow {
                     let (brush, color) = if focused {
                         (theme.brushes.active_bg, pal.active_bg)
                     } else {
-                        (theme.brushes.splitter, pal.splitter)
+                        (theme.brushes.idle_bg, pal.idle_bg)
                     };
                     if focused && cd.clrText == pal.list_text {
                         cd.clrText = pal.active_text;
@@ -8147,7 +8168,7 @@ impl MainWindow {
                     cd.hdr.hwndFrom,
                     cd.hdc,
                     cd.uItemState,
-                    theme.dpi,
+                    theme.column_dpi,
                     dark.then_some(theme.palette.text),
                 );
             }
@@ -8359,7 +8380,7 @@ fn rects_touch(a: &RECT, b: &RECT) -> bool {
 fn footer_text(st: &TabState, theme: &Theme) -> (String, COLORREF) {
     let pal = &theme.palette;
     if let Some(err) = &st.error {
-        return (err.clone(), pal.marked);
+        return (err.clone(), pal.error);
     }
     if let Some(pending) = &st.pending {
         return (format!("Loading {}...", pending.path), pal.text_dim);
@@ -8446,7 +8467,7 @@ fn cmp_color(state: Option<CmpState>, pal: &crate::theme::Palette) -> Option<COL
         CmpState::OnlyHere => Some(pal.cmp_only),
         CmpState::Newer => Some(pal.cmp_newer),
         CmpState::Differs => Some(pal.cmp_differs),
-        CmpState::Older => Some(pal.text_dim),
+        CmpState::Older => Some(pal.list_dim),
         CmpState::Same | CmpState::Pending => None,
     }
 }

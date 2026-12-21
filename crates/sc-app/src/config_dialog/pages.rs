@@ -2,12 +2,9 @@
 //! knows it only through its `Page` entry. A new page is a new entry here (and, for a new
 //! section, one in `SECTIONS`).
 
-use super::{Section, Values, editor_from};
+use super::{Section, Values, color_page, editor_from, font_page};
 use crate::copy_dialog::text_of;
-use crate::dialog::{
-    BUTTON, COMBO, EDIT, SS_NOTIFY, STATIC, TemplateItem, item_hwnd, set_item_text,
-};
-use sc_core::settings::ThemeMode;
+use crate::dialog::{BUTTON, EDIT, SS_NOTIFY, STATIC, TemplateItem, item_hwnd, set_item_text};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Controls::{
     BST_CHECKED, BST_UNCHECKED, CheckDlgButton, IsDlgButtonChecked,
@@ -36,6 +33,9 @@ impl Kind {
     }
 }
 
+/// A page's own message handler: `Some` with the answer if it has handled the message.
+type Handler = fn(HWND, u32, WPARAM, LPARAM) -> Option<isize>;
+
 /// One page: all the frame knows about it.
 pub(super) struct Page {
     /// The section whose page this is.
@@ -52,9 +52,12 @@ pub(super) struct Page {
     pub checks: &'static [(i32, i32)],
     /// The controls that take a dark theme.
     pub themed: &'static [(i32, Kind)],
+    /// The page's own handling of a message, before that of all pages. `Some`: handled, with
+    /// the answer. After a WM_COMMAND the frame looks for changed values in any case.
+    pub message: Option<Handler>,
 }
 
-pub(super) const PAGES: [Page; 5] = [
+pub(super) const PAGES: [Page; 6] = [
     Page {
         section: Section::Layout,
         items: layout_items,
@@ -63,6 +66,7 @@ pub(super) const PAGES: [Page; 5] = [
         store: |p, v| v.show_button_bar = checked(p, ID_BAR),
         checks: &[(ID_BAR, ID_L_BAR)],
         themed: &[(ID_BAR, Kind::Button)],
+        message: None,
     },
     Page {
         section: Section::Display,
@@ -82,15 +86,37 @@ pub(super) const PAGES: [Page; 5] = [
             (ID_SPECIAL, Kind::Button),
             (ID_EXT_AFTER, Kind::Button),
         ],
+        message: None,
+    },
+    Page {
+        section: Section::Font,
+        items: font_page::items,
+        init: font_page::init,
+        load: font_page::load,
+        store: font_page::store,
+        checks: &[],
+        themed: &[
+            (font_page::BUTTONS[0], Kind::Button),
+            (font_page::BUTTONS[1], Kind::Button),
+            (font_page::BUTTONS[2], Kind::Button),
+            (font_page::BUTTONS[3], Kind::Button),
+        ],
+        message: Some(font_page::message),
     },
     Page {
         section: Section::Color,
-        items: color_items,
-        init: color_init,
-        load: color_load,
-        store: color_store,
-        checks: &[(ID_UNDOC, ID_L_UNDOC)],
-        themed: &[(ID_THEME, Kind::Field), (ID_UNDOC, Kind::Button)],
+        items: color_page::items,
+        init: color_page::init,
+        load: color_page::load,
+        store: color_page::store,
+        checks: &[(color_page::ID_UNDOC, color_page::ID_L_UNDOC)],
+        themed: &[
+            (color_page::ID_THEME, Kind::Field),
+            (color_page::ID_UNDOC, Kind::Button),
+            (color_page::ID_WHOSE, Kind::Field),
+            (color_page::ID_DEFAULTS, Kind::Button),
+        ],
+        message: Some(color_page::message),
     },
     Page {
         section: Section::EditView,
@@ -103,6 +129,7 @@ pub(super) const PAGES: [Page; 5] = [
         store: |p, v| v.editor = editor_from(&text_of(item_hwnd(p, ID_EDITOR))),
         checks: &[],
         themed: &[(ID_EDITOR, Kind::Field)],
+        message: None,
     },
     Page {
         section: Section::Updates,
@@ -112,6 +139,7 @@ pub(super) const PAGES: [Page; 5] = [
         store: |p, v| v.check_updates = checked(p, ID_UPDATES),
         checks: &[(ID_UPDATES, ID_L_UPDATES)],
         themed: &[(ID_UPDATES, Kind::Button)],
+        message: None,
     },
 ];
 
@@ -124,12 +152,6 @@ const ID_SYSTEM: i32 = 721;
 const ID_SPECIAL: i32 = 722;
 const ID_EXT_AFTER: i32 = 723;
 const LABEL: i32 = 5;
-// Color
-const ID_THEME: i32 = 730;
-const ID_UNDOC: i32 = 731;
-const ID_L_THEME: i32 = 735;
-const ID_L_UNDOC: i32 = 736;
-const ID_N_UNDOC: i32 = 737;
 // Edit/View
 const ID_EDITOR: i32 = 740;
 const ID_L_EDITOR: i32 = 745;
@@ -138,20 +160,13 @@ const ID_N_EDITOR: i32 = 746;
 const ID_UPDATES: i32 = 750;
 const ID_L_UPDATES: i32 = 755;
 
-/// The theme modes in the order of the combo box.
-const MODES: [(ThemeMode, &str); 3] = [
-    (ThemeMode::System, "Same as Windows"),
-    (ThemeMode::Light, "Light"),
-    (ThemeMode::Dark, "Dark"),
-];
-
 /// The first row of a page and the distance to the next, in dialog units.
-const TOP: i16 = 7;
-const ROW: i16 = 14;
+pub(super) const TOP: i16 = 7;
+pub(super) const ROW: i16 = 14;
 
 /// A check box and its label on the row at `y`. The label is a control of its own: the text
 /// of a themed check box cannot be given our colour.
-fn check_row(y: i16, id: i32, label: i32) -> [TemplateItem; 2] {
+pub(super) fn check_row(y: i16, id: i32, label: i32) -> [TemplateItem; 2] {
     [
         (
             BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
@@ -164,12 +179,12 @@ fn check_row(y: i16, id: i32, label: i32) -> [TemplateItem; 2] {
 }
 
 /// The label of a field on the row at `y`; the field itself starts at x 50.
-fn field_label(y: i16, id: i32) -> TemplateItem {
+pub(super) fn field_label(y: i16, id: i32) -> TemplateItem {
     (0, [7, y + 2, 40, 10], id, STATIC)
 }
 
 /// A note of up to two lines at `y`.
-fn note(y: i16, id: i32) -> TemplateItem {
+pub(super) fn note(y: i16, id: i32) -> TemplateItem {
     (0, [7, y, 256, 18], id, STATIC)
 }
 
@@ -216,55 +231,6 @@ fn display_store(p: HWND, v: &mut Values) {
     v.ext_after_name = checked(p, ID_EXT_AFTER);
 }
 
-fn color_items() -> Vec<TemplateItem> {
-    let mut items = vec![
-        field_label(TOP, ID_L_THEME),
-        (
-            CBS_DROPDOWNLIST as u32 | WS_TABSTOP.0 | WS_VSCROLL.0,
-            [50, TOP, 100, 60],
-            ID_THEME,
-            COMBO,
-        ),
-    ];
-    items.extend(check_row(TOP + 19, ID_UNDOC, ID_L_UNDOC));
-    items.push(note(TOP + 37, ID_N_UNDOC));
-    items
-}
-
-fn color_init(p: HWND) {
-    set_item_text(p, ID_L_THEME, "Theme:");
-    set_item_text(
-        p,
-        ID_L_UNDOC,
-        "Dark menus and scroll bars (undocumented API)",
-    );
-    set_item_text(
-        p,
-        ID_N_UNDOC,
-        "The dark menus option takes effect after a restart.",
-    );
-    let combo = item_hwnd(p, ID_THEME);
-    for (_, name) in MODES {
-        let w: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
-        send(combo, CB_ADDSTRING, 0, w.as_ptr() as isize);
-    }
-}
-
-fn color_load(p: HWND, v: &Values) {
-    let at = MODES.iter().position(|m| m.0 == v.theme_mode).unwrap_or(0);
-    send(item_hwnd(p, ID_THEME), CB_SETCURSEL, at, 0);
-    set_check(p, ID_UNDOC, v.undocumented_dark_mode);
-}
-
-fn color_store(p: HWND, v: &mut Values) {
-    let at = send(item_hwnd(p, ID_THEME), CB_GETCURSEL, 0, 0);
-    // Nothing chosen (CB_ERR): the mode stays.
-    if let Some(mode) = usize::try_from(at).ok().and_then(|at| MODES.get(at)) {
-        v.theme_mode = mode.0;
-    }
-    v.undocumented_dark_mode = checked(p, ID_UNDOC);
-}
-
 fn edit_view_items() -> Vec<TemplateItem> {
     vec![
         field_label(TOP, ID_L_EDITOR),
@@ -282,12 +248,12 @@ fn updates_items() -> Vec<TemplateItem> {
     check_row(TOP, ID_UPDATES, ID_L_UPDATES).to_vec()
 }
 
-fn send(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize {
+pub(super) fn send(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize {
     // SAFETY: plain values, or pointers to locals that outlive the call.
     unsafe { SendMessageW(hwnd, msg, Some(WPARAM(wparam)), Some(LPARAM(lparam))).0 }
 }
 
-fn set_check(page: HWND, id: i32, on: bool) {
+pub(super) fn set_check(page: HWND, id: i32, on: bool) {
     // SAFETY: valid dialog HWND; a control that is not there is not checked.
     unsafe {
         let _ = CheckDlgButton(page, id, if on { BST_CHECKED } else { BST_UNCHECKED });

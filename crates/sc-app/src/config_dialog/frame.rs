@@ -1,4 +1,4 @@
-//! The frame of the configuration window: the list of sections on the left, the title strip
+//! The frame of the configuration window: the li~~ of sections on the left, the title strip
 //! and the page of the chosen section on the right, OK / Cancel / Apply below. The pages are
 //! child dialogs (`pages`); the frame shows one, asks all of them for their values and never
 //! looks at their controls.
@@ -11,7 +11,6 @@ use crate::dialog::{
     BUTTON, DialogColors, LISTBOX, STATIC, TemplateItem, child_template, item_hwnd, set_item_text,
     template,
 };
-use crate::theme::{DARK, LIGHT};
 use crate::util::scale;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -51,6 +50,9 @@ struct State<'a> {
     bg_brush: HBRUSH,
     edit_brush: HBRUSH,
     applied: Applied,
+    /// The values the pages were last loaded with, and in it what the user has changed
+    /// since of those that are on no control (see [`draft`]).
+    draft: Values,
     /// Tells the main window to apply values; gives back the colours to show in from then on.
     apply: *mut (dyn FnMut(&Values) -> DialogColors + 'a),
     /// The pages' windows, in the order of `PAGES`.
@@ -77,6 +79,7 @@ pub fn show(
         colors,
         bg_brush: brush(colors.bg),
         edit_brush: brush(colors.edit_bg),
+        draft: values.clone(),
         applied: Applied(values),
         apply,
         pages: [HWND::default(); PAGES.len()],
@@ -144,6 +147,23 @@ fn with<'a, R>(frame: HWND, f: impl FnOnce(&mut State<'a>) -> R) -> R {
     unsafe { f(&mut *(GetWindowLongPtrW(frame, GWLP_USERDATA) as *mut State<'a>)) }
 }
 
+/// The frame of a page.
+fn frame_of(page: HWND) -> HWND {
+    // SAFETY: valid HWND of a page, a child of the frame.
+    unsafe { GetParent(page) }.unwrap_or_default()
+}
+
+/// Values that are on no control: a page reads and changes them here in its `init`, `load`,
+/// `store` and `message`. `f` makes no calls that send messages.
+pub(super) fn draft<R>(page: HWND, f: impl FnOnce(&mut Values) -> R) -> R {
+    with(frame_of(page), |st| f(&mut st.draft))
+}
+
+/// The colours the window is shown in now.
+pub(super) fn colors(page: HWND) -> DialogColors {
+    with(frame_of(page), |st| st.colors)
+}
+
 fn has_state(frame: HWND) -> bool {
     // SAFETY: valid HWND, or none: then there is no state.
     unsafe { GetWindowLongPtrW(frame, GWLP_USERDATA) != 0 }
@@ -205,18 +225,21 @@ unsafe fn page_proc_unguarded(page: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         unsafe { SetWindowLongPtrW(page, GWLP_USERDATA, lparam.0 + 1) };
         return 0; // the focus stays where the frame put it
     }
-    // SAFETY: valid HWNDs.
-    let (at, frame) = unsafe {
-        (
-            GetWindowLongPtrW(page, GWLP_USERDATA),
-            GetParent(page).unwrap_or_default(),
-        )
-    };
+    // SAFETY: valid HWND.
+    let at = unsafe { GetWindowLongPtrW(page, GWLP_USERDATA) };
+    let frame = frame_of(page);
     let Some(entry) = usize::try_from(at - 1).ok().and_then(|at| PAGES.get(at)) else {
         return 0;
     };
     if !has_state(frame) {
         return 0;
+    }
+    if let Some(answer) = entry.message.and_then(|f| f(page, msg, wparam, lparam)) {
+        if msg == WM_COMMAND {
+            // SAFETY: valid HWND.
+            unsafe { SendMessageW(frame, WM_CHANGED, None, None) };
+        }
+        return answer;
     }
     match msg {
         WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT
@@ -388,9 +411,8 @@ fn select(dlg: HWND, section: Section) {
 /// dark theme, and has no indent.
 fn draw_row(dlg: HWND, d: &DRAWITEMSTRUCT) {
     let colors = with(dlg, |st| st.colors);
-    let palette = if colors.dark { DARK } else { LIGHT };
     let (bg, fg) = if d.itemState.0 & ODS_SELECTED.0 != 0 {
-        (palette.active_bg, palette.active_text)
+        (colors.sel_bg, colors.sel_text)
     } else {
         (colors.edit_bg, colors.text)
     };
@@ -494,6 +516,7 @@ fn apply_now(dlg: HWND, closing: bool) {
     // The controls show what was applied (an emptied editor field: the default editor).
     let pages = with(dlg, |st| {
         st.filling = true;
+        st.draft = values.clone();
         st.pages
     });
     for (page, hwnd) in PAGES.iter().zip(pages) {

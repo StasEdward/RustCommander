@@ -262,7 +262,7 @@ pub fn apply_theme(theme: &Theme, dark: &DarkMode) {
         dark: theme.is_dark,
         bg: p.status_bg,
         text: p.text,
-        edit_bg: p.list_bg,
+        edit_bg: p.panel_bg,
     };
     st.colors.set(colors);
     // SAFETY: CreateSolidBrush has no preconditions; old brushes are no longer selected
