@@ -1,6 +1,8 @@
 //! The configuration window: what it edits, what a change of it makes the main window redo,
 //! and its sections. The window itself is in `frame`, its pages in `pages`.
 
+mod color_page;
+mod font_page;
 mod frame;
 mod pages;
 
@@ -71,6 +73,7 @@ pub enum Section {
     #[default]
     Layout,
     Display,
+    Font,
     Color,
     Operation,
     EditView,
@@ -78,9 +81,10 @@ pub enum Section {
 }
 
 /// The sections in the order of the list.
-pub const SECTIONS: [Section; 6] = [
+pub const SECTIONS: [Section; 7] = [
     Section::Layout,
     Section::Display,
+    Section::Font,
     Section::Color,
     Section::Operation,
     Section::EditView,
@@ -92,6 +96,7 @@ impl Section {
         match self {
             Section::Layout => "Layout",
             Section::Display => "Display",
+            Section::Font => "Font",
             Section::Color => "Color",
             Section::Operation => "Operation",
             Section::EditView => "Edit/View",
@@ -102,7 +107,7 @@ impl Section {
     /// How deep the section is in the list: 1 under the section above it, else 0.
     pub fn indent(self) -> i32 {
         match self {
-            Section::Color | Section::EditView => 1,
+            Section::Font | Section::Color | Section::EditView => 1,
             _ => 0,
         }
     }
@@ -234,6 +239,7 @@ mod tests {
             [
                 "Layout",
                 "Display",
+                "Font",
                 "Color",
                 "Operation",
                 "Edit/View",
@@ -241,7 +247,7 @@ mod tests {
             ]
         );
         let indents: Vec<_> = SECTIONS.iter().map(|s| s.indent()).collect();
-        assert_eq!(indents, [0, 0, 1, 0, 1, 0]);
+        assert_eq!(indents, [0, 0, 1, 1, 0, 1, 0]);
         assert_eq!(Section::default(), Section::Layout);
     }
 
@@ -256,7 +262,7 @@ mod tests {
             let shown = PAGES.iter().filter(|p| p.section == s.page()).count();
             assert_eq!(shown, 1, "{s:?}");
         }
-        assert_eq!(PAGES.len(), 5);
+        assert_eq!(PAGES.len(), 6);
     }
 
     #[test]
@@ -271,6 +277,23 @@ mod tests {
     }
 
     #[test]
+    fn a_page_names_only_controls_it_has() {
+        for p in PAGES {
+            let mut ids: Vec<i32> = (p.items)().iter().map(|i| i.2).collect();
+            for (check, label) in p.checks {
+                assert!(ids.contains(check) && ids.contains(label), "{check}");
+            }
+            for (id, _) in p.themed {
+                assert!(ids.contains(id), "{id}");
+            }
+            let count = ids.len();
+            ids.sort();
+            ids.dedup();
+            assert_eq!(ids.len(), count, "{:?}: an id twice", p.section);
+        }
+    }
+
+    #[test]
     fn every_value_is_on_a_page() {
         // Each id the smoke test drives belongs to one page.
         let ids = |s: Section| -> Vec<i32> {
@@ -282,6 +305,12 @@ mod tests {
             assert!(ids(Section::Display).contains(&id), "{id}");
         }
         for id in [730, 731] {
+            assert!(ids(Section::Color).contains(&id), "{id}");
+        }
+        for id in [761, 762, 764, 765] {
+            assert!(ids(Section::Font).contains(&id), "{id}");
+        }
+        for id in [732, 733].into_iter().chain(770..=778) {
             assert!(ids(Section::Color).contains(&id), "{id}");
         }
         assert!(ids(Section::EditView).contains(&740));

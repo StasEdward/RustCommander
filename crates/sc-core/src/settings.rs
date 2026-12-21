@@ -60,7 +60,7 @@ impl FontSpec {
     /// Windows keeps a font's name in 32 UTF-16 units, the terminator included.
     const MAX_NAME: usize = 31;
     /// Sizes that leave the lists usable.
-    const SIZES: std::ops::RangeInclusive<u32> = 6..=72;
+    pub const SIZES: std::ops::RangeInclusive<u32> = 6..=72;
 
     /// `Segoe UI,11` or `Cascadia Mono,10,bold,italic`; None for anything else. Read from
     /// the end: a comma may be part of the name.
