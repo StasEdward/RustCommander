@@ -9,10 +9,10 @@ use crate::theme::Theme;
 use crate::util::scale;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    COLOR_BTNTEXT, CreateSolidBrush, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
+    BitBlt, COLOR_BTNTEXT, CreateSolidBrush, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
     DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, ExcludeClipRect, FillRect, GetSysColor,
-    HBRUSH, HDC, HGDIOBJ, InvalidateRect, RestoreDC, SaveDC, ScreenToClient, SelectObject,
-    SetBkMode, SetTextColor, TRANSPARENT,
+    HBRUSH, HDC, HGDIOBJ, InvalidateRect, MapWindowPoints, RestoreDC, SRCCOPY, SaveDC,
+    ScreenToClient, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -573,8 +573,8 @@ const LABEL_TEXT_MARGIN: i32 = 2;
 /// CDRF_SKIPDEFAULT.
 ///
 /// The list's own painting of a selected row is in the system's selection colors, which
-/// are light. Where Windows has no dark list (see `header_own_draw`) it cannot be talked
-/// out of them in a way every version takes, so the row is not left to it at all.
+/// are light. Where Windows has no dark list (`DarkMode::dark_list_rows`) it cannot be
+/// talked out of them in a way every version takes, so the row is not left to it at all.
 pub fn draw_selected_row(cd: &NMLVCUSTOMDRAW, background: HBRUSH, color: COLORREF) {
     let list = cd.nmcd.hdr.hwndFrom;
     let hdc = cd.nmcd.hdc;
@@ -689,6 +689,116 @@ pub fn draw_selected_row(cd: &NMLVCUSTOMDRAW, background: HBRUSH, color: COLORRE
     }
 }
 
+/// The lines between the columns of a list: one pixel wide at the right end of every
+/// header item that has a width, where a header has its divider, from `top` to `bottom`.
+/// `items`: the header items, in the coordinates the lines are wanted in.
+fn column_lines(items: &[RECT], top: i32, bottom: i32) -> Vec<RECT> {
+    let wide = items.iter().filter(|rc| rc.right > rc.left);
+    wide.map(|rc| RECT {
+        left: rc.right - 1,
+        top,
+        right: rc.right,
+        bottom,
+    })
+    .collect()
+}
+
+/// Draws the lines between the columns of a list, from its header down to its bottom,
+/// leaving out its selected row. For CDDS_POSTPAINT of a dark list whose Windows draws no
+/// such lines (`DarkMode::dark_list_rows`); the dark list of Windows 11 has its own.
+pub fn draw_column_lines(list: HWND, hdc: HDC, brush: HBRUSH) {
+    let hdr = header(list);
+    let count = send(hdr, HDM_GETITEMCOUNT, 0, 0).max(0) as usize;
+    let mut client = RECT::default();
+    let mut place = RECT::default();
+    // SAFETY: valid HWNDs and out RECTs; a RECT is two POINTs. `hdc` is the list's paint
+    // DC, given to its custom draw; its state is saved and restored around the drawing.
+    // The caller's brush outlives this call.
+    unsafe {
+        if GetClientRect(list, &mut client).is_err() || GetWindowRect(hdr, &mut place).is_err() {
+            return;
+        }
+        // The header in the list's coordinates: it moves with the horizontal scrolling.
+        let corners = std::slice::from_raw_parts_mut(&mut place as *mut RECT as *mut POINT, 2);
+        MapWindowPoints(None, Some(list), corners);
+        let items: Vec<RECT> = (0..count)
+            .filter_map(|i| {
+                let mut rc = RECT::default();
+                (send(hdr, HDM_GETITEMRECT, i, &mut rc as *mut _ as isize) != 0).then_some(rc)
+            })
+            .map(|rc| RECT {
+                left: rc.left + place.left,
+                right: rc.right + place.left,
+                ..rc
+            })
+            .collect();
+        let saved = SaveDC(hdc);
+        let mut row = -1;
+        loop {
+            row = send(list, LVM_GETNEXTITEM, row as usize, LVNI_SELECTED as isize);
+            if row < 0 {
+                break;
+            }
+            let mut rc = RECT {
+                left: LVIR_BOUNDS as i32,
+                ..Default::default()
+            };
+            if send(
+                list,
+                LVM_GETITEMRECT,
+                row as usize,
+                &mut rc as *mut _ as isize,
+            ) != 0
+            {
+                ExcludeClipRect(hdc, client.left, rc.top, client.right, rc.bottom);
+            }
+        }
+        for line in column_lines(&items, place.bottom.max(client.top), client.bottom) {
+            FillRect(hdc, &line, brush);
+        }
+        let _ = RestoreDC(hdc, saved);
+    }
+}
+
+/// Moves the divider at the right end of a header item Windows has painted one pixel to
+/// the left, for CDDS_ITEMPOSTPAINT of that item. The dark list of Windows 11 draws the
+/// lines between its columns one pixel left of where its header has its dividers
+/// (`DarkMode::dark_list_rows`); this puts the two in one line.
+pub fn align_header_divider(cd: &NMCUSTOMDRAW) {
+    let rc = cd.rc;
+    if rc.right - rc.left < 4 {
+        return; // no room for a divider, its new place and background to take from
+    }
+    let height = rc.bottom - rc.top;
+    // SAFETY: `cd.hdc` is the header's paint DC for this item, given to its custom draw;
+    // source and destination are inside the item just painted.
+    unsafe {
+        let hdc = cd.hdc;
+        let _ = BitBlt(
+            hdc,
+            rc.right - 2,
+            rc.top,
+            1,
+            height,
+            Some(hdc),
+            rc.right - 1,
+            rc.top,
+            SRCCOPY,
+        );
+        let _ = BitBlt(
+            hdc,
+            rc.right - 1,
+            rc.top,
+            1,
+            height,
+            Some(hdc),
+            rc.right - 3,
+            rc.top,
+            SRCCOPY,
+        );
+    }
+}
+
 fn set_colors(hwnd: HWND, theme: &Theme) {
     let p = &theme.palette;
     send(hwnd, LVM_SETBKCOLOR, 0, p.list_bg.0 as isize);
@@ -710,9 +820,8 @@ pub fn apply_theme(hwnd: HWND, theme: &Theme, dark: &DarkMode) {
             let _ = SetWindowTheme(hwnd, w!("DarkMode_Explorer"), PCWSTR::null());
             let _ = SetWindowTheme(hdr, w!("DarkMode_ItemsView"), PCWSTR::null());
         } else if theme.is_dark {
-            // No dark style to ask for: the list's owner paints the selected row itself
-            // (`own_selected_row`), which the "Explorer" style paints over, and that
-            // style's light highlight under the mouse has no place on a dark list.
+            // No dark style to ask for, and the light highlight the "Explorer" style
+            // puts under the mouse has no place on a dark list.
             let _ = SetWindowTheme(hwnd, PCWSTR::null(), PCWSTR::null());
             let _ = SetWindowTheme(hdr, PCWSTR::null(), PCWSTR::null());
         } else {
@@ -974,6 +1083,9 @@ mod tests {
         /// The color the test's window has `draw_selected_row` paint the selected row
         /// on. None: the row is left to the list.
         static OWN: Cell<Option<u32>> = const { Cell::new(None) };
+        /// The color the test's window has `draw_column_lines` draw the lines between
+        /// the columns in. None: no lines.
+        static LINES: Cell<Option<u32>> = const { Cell::new(None) };
     }
 
     fn cell_text(column: i32) -> &'static str {
@@ -1010,7 +1122,15 @@ mod tests {
             } else if code == NM_CUSTOMDRAW {
                 let cd = &mut *(lparam.0 as *mut NMLVCUSTOMDRAW);
                 if cd.nmcd.dwDrawStage == CDDS_PREPAINT {
-                    return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
+                    let after = LINES.get().map_or(0, |_| CDRF_NOTIFYPOSTPAINT);
+                    return LRESULT((CDRF_NOTIFYITEMDRAW | after) as isize);
+                }
+                if cd.nmcd.dwDrawStage == CDDS_POSTPAINT
+                    && let Some(color) = LINES.get()
+                {
+                    let brush = CreateSolidBrush(COLORREF(color));
+                    draw_column_lines(cd.nmcd.hdr.hwndFrom, cd.nmcd.hdc, brush);
+                    let _ = DeleteObject(HGDIOBJ(brush.0));
                 }
                 if cd.nmcd.dwDrawStage == CDDS_ITEMPREPAINT {
                     cd.clrText = COLORREF(TEXT);
@@ -1152,6 +1272,36 @@ mod tests {
         assert!(on_color > own.len() / 2, "{on_color} of {}", own.len());
         assert!(own.iter().all(|c| *c != LIST_BG && *c != 0x00F0_F0F0));
         assert!(own.contains(&TEXT));
+    }
+
+    #[test]
+    fn a_line_stands_at_the_right_end_of_every_column_that_has_a_width() {
+        let item = |left, right| RECT {
+            left,
+            top: 0,
+            right,
+            bottom: 22,
+        };
+        // The second column has no width (Ext while extensions follow the name).
+        let items = [item(-30, 120), item(120, 120), item(120, 200)];
+        let lines = column_lines(&items, 22, 300);
+        let at: Vec<_> = lines.iter().map(|l| (l.left, l.right)).collect();
+        assert_eq!(at, [(119, 120), (199, 200)]);
+        assert!(lines.iter().all(|l| l.top == 22 && l.bottom == 300));
+    }
+
+    #[test]
+    fn the_lines_between_the_columns_cross_every_row_but_the_selected_one() {
+        const LINE: u32 = 0x0030_5070;
+        LINES.set(Some(LINE));
+        let (plain, width) = painted_row(false, None);
+        let (cursor, _) = painted_row(true, Some(ROW_BG));
+        LINES.set(None);
+        let height = plain.len() / width;
+        let lines = |row: &[u32]| row.iter().filter(|c| **c == LINE).count();
+        // One pixel wide, the whole height of the row, one for each of the columns.
+        assert_eq!(lines(&plain), COLUMNS.len() * height);
+        assert_eq!(lines(&cursor), 0);
     }
 
     #[test]

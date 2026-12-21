@@ -87,7 +87,7 @@ use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::UI::Controls::{
-    CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_NOTIFYITEMDRAW,
+    CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_POSTPAINT, CDDS_PREPAINT, CDRF_NOTIFYITEMDRAW,
     CDRF_NOTIFYPOSTPAINT, CDRF_SKIPDEFAULT, HDN_BEGINTRACKA, HDN_BEGINTRACKW, HDN_DIVIDERDBLCLICKA,
     HDN_DIVIDERDBLCLICKW, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS,
     ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVIF_IMAGE,
@@ -2392,6 +2392,13 @@ impl MainWindow {
     /// undocumented dark mode turned off).
     fn own_dark(&self) -> bool {
         !self.dark.undoc_active() && self.theme.try_borrow().is_ok_and(|t| t.is_dark)
+    }
+
+    /// Whether the app paints the cursor row of the lists and the lines between their
+    /// columns itself: with the dark theme wherever Windows does not paint them dark
+    /// (before Windows 11, or with the undocumented dark mode turned off).
+    fn own_rows(&self) -> bool {
+        !self.dark.dark_list_rows() && self.theme.try_borrow().is_ok_and(|t| t.is_dark)
     }
 
     /// Places the list of panel `idx` in the panel's list area.
@@ -8047,7 +8054,22 @@ impl MainWindow {
         let cd = unsafe { &mut *(lparam.0 as *mut NMLVCUSTOMDRAW) };
         let stage = cd.nmcd.dwDrawStage;
         if stage == CDDS_PREPAINT {
-            return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
+            let after = if self.own_rows() {
+                CDRF_NOTIFYPOSTPAINT
+            } else {
+                0
+            };
+            return LRESULT((CDRF_NOTIFYITEMDRAW | after) as isize);
+        }
+        // The lines between the columns, where Windows draws none on a dark list.
+        if stage == CDDS_POSTPAINT {
+            if self.own_rows()
+                && let Ok(theme) = self.theme.try_borrow()
+            {
+                let list = cd.nmcd.hdr.hwndFrom;
+                listview::draw_column_lines(list, cd.nmcd.hdc, theme.brushes.splitter);
+            }
+            return LRESULT(CDRF_DEFAULT);
         }
         // The "!" of a hidden or system entry, over its icon once the row is painted.
         if stage == CDDS_ITEMPOSTPAINT {
@@ -8086,10 +8108,11 @@ impl MainWindow {
                     pal.list_bg
                 };
                 hidden = matches!(st.model.row(row), Some(Row::Entry(_, e)) if e.is_hidden());
-                // Where Windows has no dark list, its cursor row would be bright blue, or
-                // nearly white in the panel without the keyboard: the row is painted
-                // here instead, in the colors of the theme.
-                if self.own_dark() && listview::is_selected(list, row) {
+                // Where Windows has no dark list (and the dark mode of Windows 10 has
+                // none), its cursor row would be bright blue, or nearly white in the
+                // panel without the keyboard: the row is painted here instead, in the
+                // colors of the theme.
+                if self.own_rows() && listview::is_selected(list, row) {
                     // SAFETY: no preconditions.
                     let focused = unsafe { GetFocus() } == list;
                     let (brush, color) = if focused {
@@ -8138,6 +8161,8 @@ impl MainWindow {
             return None;
         }
         let on_name = ext_zone && cd.dwItemSpec == COL_NAME;
+        // The dark list of Windows 11 has its column lines a pixel left of these dividers.
+        let align = dark && self.dark.dark_list_rows();
         if cd.dwDrawStage == CDDS_PREPAINT {
             return Some(LRESULT(CDRF_NOTIFYITEMDRAW as isize));
         }
@@ -8148,20 +8173,25 @@ impl MainWindow {
                     SetTextColor(cd.hdc, theme.palette.text);
                 }
             }
-            return Some(LRESULT(if on_name {
+            return Some(LRESULT(if on_name || align {
                 CDRF_NOTIFYPOSTPAINT as isize
             } else {
                 CDRF_DEFAULT
             }));
         }
-        if cd.dwDrawStage == CDDS_ITEMPOSTPAINT && on_name {
-            listview::draw_ext_zone(
-                cd.hdr.hwndFrom,
-                cd.hdc,
-                cd.uItemState,
-                theme.dpi,
-                dark.then_some(theme.palette.text),
-            );
+        if cd.dwDrawStage == CDDS_ITEMPOSTPAINT && (on_name || align) {
+            if on_name {
+                listview::draw_ext_zone(
+                    cd.hdr.hwndFrom,
+                    cd.hdc,
+                    cd.uItemState,
+                    theme.dpi,
+                    dark.then_some(theme.palette.text),
+                );
+            }
+            if align {
+                listview::align_header_divider(cd);
+            }
             return Some(LRESULT(CDRF_DEFAULT));
         }
         None

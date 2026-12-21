@@ -24,6 +24,8 @@ const BUILD_1809: u32 = 17763;
 const BUILD_1903: u32 = 18362;
 /// Insider build where DWMWA_USE_IMMERSIVE_DARK_MODE moved to 20 (shipped in 20H1).
 const BUILD_ATTR20: u32 = 18985;
+/// Windows 11: the "DarkMode_Explorer" style has a list of its own (`dark_list_rows`).
+const BUILD_WIN11: u32 = 22000;
 /// First build on which the undocumented uxtheme ordinals have not been checked. They are
 /// known to have the signatures declared below from 1903 up to Windows 11 25H2 (26200);
 /// 24H2 and 25H2 and their Insider flights share one code base, numbered 26xxx. Ordinals
@@ -36,6 +38,12 @@ const BUILD_UNVERIFIED: u32 = 27000;
 /// checked. Elsewhere the app stays light where uxtheme draws (menus, scrollbars).
 fn undoc_supported(build: u32) -> bool {
     (BUILD_1903..BUILD_UNVERIFIED).contains(&build)
+}
+
+/// True if the "DarkMode_Explorer" style of Windows build `build` paints the rows of a
+/// list dark (`DarkMode::dark_list_rows`).
+fn list_rows_dark(build: u32) -> bool {
+    build >= BUILD_WIN11
 }
 
 /// Environment variable with a Windows build to act as, for example `14393` (Windows
@@ -145,6 +153,16 @@ impl DarkMode {
     /// True when the undocumented uxtheme exports are loaded and allowed.
     pub fn undoc_active(&self) -> bool {
         self.uxtheme.is_some()
+    }
+
+    /// Whether Windows paints the rows of a dark list in dark colors itself: its selected
+    /// row, and lines between its columns. The "DarkMode_Explorer" style does on Windows
+    /// 11 (seen on 25H2). On Windows 10 (seen on a build with the undocumented dark mode)
+    /// that style only makes the scroll bars dark: the selected row stays in the light
+    /// system colors, and there are no lines. Where this is false, the owner of a dark
+    /// list paints both (`listview::draw_selected_row`, `listview::draw_column_lines`).
+    pub fn dark_list_rows(&self) -> bool {
+        self.undoc_active() && list_rows_dark(self.build)
     }
 
     /// Per-window dark flag for child controls (scrollbars, header). No-op without uxtheme.
@@ -318,6 +336,14 @@ mod tests {
         assert_eq!(acted_build(14393, Some("26200")), 14393);
         assert_eq!(acted_build(26200, Some("")), 26200);
         assert_eq!(acted_build(26200, Some("old")), 26200);
+    }
+
+    #[test]
+    fn only_windows_11_paints_the_rows_of_a_dark_list_itself() {
+        assert!(!list_rows_dark(BUILD_1903));
+        assert!(!list_rows_dark(19045), "Windows 10 22H2");
+        assert!(list_rows_dark(22000), "Windows 11 21H2");
+        assert!(list_rows_dark(26200), "Windows 11 25H2");
     }
 
     #[test]

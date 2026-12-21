@@ -169,7 +169,9 @@ RAR archives, the files of SSH servers, and consoles.
 - **Dark and light theme.** Follows Windows or can be set by hand. Dark menus, scroll bars and
   title bar use undocumented uxtheme functions where available. Where they are not (before
   Windows 10 1903, such as Windows Server 2016), the panels paint their own dark column
-  headers, scroll bars and cursor row, and the menu bar is dark too. Where Windows cannot
+  headers and scroll bars, and the menu bar is dark too. Before Windows 11 the panels also
+  paint their cursor row and the lines between their columns, which Windows 10 leaves light
+  or out even in its dark mode. Where Windows cannot
   make the title bar dark either (before Windows 10 1809), the main window paints its own
   title bar and borders; the popup menus stay light there. To see on a newer Windows what
   an older one gets, start the app with `RUSTCOMMANDER_AS_BUILD` set to that build
