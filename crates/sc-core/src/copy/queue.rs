@@ -154,6 +154,7 @@ mod tests {
             source_archive: None,
             password: None,
             target_archive: None,
+            pack: None,
             archive_edit: None,
             remote: None,
             target: Target::Into(wp(into)),

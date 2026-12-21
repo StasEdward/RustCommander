@@ -2882,6 +2882,7 @@ impl MainWindow {
             password: None,
             target_archive: None,
             remote: None,
+            pack: None,
             archive_edit: Some(sc_core::copy::ArchiveEdit {
                 archive: loc.archive.clone(),
                 changes,
@@ -3191,6 +3192,7 @@ impl MainWindow {
                 source_archive: None,
                 password: None,
                 target_archive: None,
+                pack: None,
                 archive_edit: None,
                 remote: None,
                 target: Target::Mirror {
@@ -6063,6 +6065,7 @@ impl MainWindow {
             source_archive: in_archive.map(|l| l.archive),
             password,
             target_archive,
+            pack: None,
             archive_edit: None,
             remote: connection,
             target,

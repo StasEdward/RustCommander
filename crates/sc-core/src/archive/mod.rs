@@ -6,6 +6,7 @@ pub mod extract;
 pub mod gate;
 pub mod index;
 pub mod names;
+pub mod pack;
 mod rar_extract;
 mod rar_reader;
 mod sevenz_reader;
