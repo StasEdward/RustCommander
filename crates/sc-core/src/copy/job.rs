@@ -2867,6 +2867,53 @@ mod tests {
         }
     }
 
+    /// The user's report: "Overwrite all older" answered to the first question, and the
+    /// copy "did not start". `dst_time` is the targets' time against the sources' `T`.
+    fn overwrite_all_older_with_targets_at(name: &str, dst_time: u64) -> (Tmp, Outcome) {
+        const T: u64 = 132_000_000_000_000_000;
+        let t = Tmp::new(name);
+        let mut srcs = Vec::new();
+        for n in ["a.txt", "b.txt", "c.txt"] {
+            t.file(&format!("src\\{n}"), b"new");
+            t.file(&format!("dst\\{n}"), b"old");
+            assert!(set_mtime(&t.w(&format!("src\\{n}")), T));
+            assert!(set_mtime(&t.w(&format!("dst\\{n}")), T + dst_time - 100));
+            srcs.push(t.w(&format!("src\\{n}")));
+        }
+        let out = run(spec(srcs, t.w("dst"), OverwriteMode::Ask), |h, ev| {
+            if let JobEvent::Conflict(_) = ev {
+                std::thread::sleep(Duration::from_millis(200));
+                h.answer_conflict(ConflictAnswer::OverwriteAllOlder);
+            }
+        });
+        (t, out)
+    }
+
+    #[test]
+    fn overwrite_all_older_replaces_the_older_targets() {
+        // Targets 100 ticks older than the sources.
+        let (t, out) = overwrite_all_older_with_targets_at("allolder", 0);
+        assert_eq!(out.conflicts.len(), 1, "{:?}", out.conflicts);
+        assert_eq!(out.summary.state, JobState::Done);
+        assert_eq!(out.summary.files_copied, 3);
+        for n in ["a.txt", "b.txt", "c.txt"] {
+            assert_eq!(std::fs::read(t.path(&format!("dst\\{n}"))).unwrap(), b"new");
+        }
+    }
+
+    #[test]
+    fn overwrite_all_older_leaves_targets_of_the_same_time() {
+        // Targets of exactly the sources' time: what a second copy of the same files meets.
+        let (t, out) = overwrite_all_older_with_targets_at("allolder_same", 100);
+        assert_eq!(out.conflicts.len(), 1, "{:?}", out.conflicts);
+        assert_eq!(out.summary.state, JobState::Done);
+        assert_eq!(out.summary.files_copied, 0);
+        assert_eq!(out.summary.skipped.len(), 3);
+        for n in ["a.txt", "b.txt", "c.txt"] {
+            assert_eq!(std::fs::read(t.path(&format!("dst\\{n}"))).unwrap(), b"old");
+        }
+    }
+
     #[test]
     fn overwrite_keeps_old_on_failure() {
         let t = Tmp::new("keepold");

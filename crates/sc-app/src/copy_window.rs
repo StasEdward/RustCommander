@@ -275,12 +275,12 @@ impl Speed {
     }
 }
 
-/// Whether the window stays open with a summary when the job is over.
+/// Whether the window stays open with a summary when the job is over: when something went
+/// another way than the user was told. Files they chose to skip (by an answer, or by
+/// "Overwrite all older" meeting targets that are not older) do not keep it: they are in
+/// the summary only when it is shown for another reason.
 pub(crate) fn needs_summary(s: &Summary) -> bool {
-    s.state == JobState::Failed
-        || !s.skipped.is_empty()
-        || !s.failed.is_empty()
-        || !s.links_not_copied.is_empty()
+    s.state == JobState::Failed || !s.failed.is_empty() || !s.links_not_copied.is_empty()
 }
 
 fn plural(n: u64, one: &str, many: &str) -> String {
@@ -1802,8 +1802,12 @@ mod tests {
         s.windows_copy.push(wp(r"C:\a"));
         assert!(!needs_summary(&s), "Windows copy alone closes the window");
         assert!(needs_summary(&summary(JobState::Failed)));
+        // What the user chose to skip (a conflict answered with Skip, "Overwrite all older"
+        // meeting targets that are not older) they know of: it does not keep the window.
+        let mut s = summary(JobState::Done);
+        s.skipped.push(wp(r"C:\a"));
+        assert!(!needs_summary(&s), "skipped by the user's own answer alone");
         for f in [
-            |s: &mut Summary| s.skipped.push(wp(r"C:\a")),
             |s: &mut Summary| s.failed.push((wp(r"C:\a"), 5)),
             |s: &mut Summary| s.links_not_copied.push(wp(r"C:\a")),
         ] {
