@@ -171,7 +171,6 @@ pub fn defaults() -> &'static Defaults {
 }
 
 /// A command as the user reads it.
-#[allow(dead_code)] // until the Hotkeys page is there
 pub fn label(name: &str) -> String {
     match internal(name) {
         Some(M(cmd)) => menu::label(cmd),
@@ -185,7 +184,6 @@ pub fn label(name: &str) -> String {
     }
 }
 
-#[allow(dead_code)] // until the Hotkeys page is there
 fn list_label(cmd: ListCmd) -> &'static str {
     match cmd {
         ListCmd::NewFile => "New File",

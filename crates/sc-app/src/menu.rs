@@ -302,7 +302,6 @@ fn plain(text: &str) -> String {
 }
 
 /// A command as its menu item names it.
-#[allow(dead_code)] // until the Hotkeys page is there
 pub fn label(cmd: Cmd) -> String {
     let mut items = MENUS.iter().flat_map(|m| m.1);
     let text = items.find_map(|it| match it {

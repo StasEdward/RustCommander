@@ -7523,7 +7523,6 @@ impl MainWindow {
     }
 
     /// Takes the keys over from the settings: the panels, the menus and the bottom row.
-    #[allow(dead_code)] // until the Hotkeys page is there
     fn hotkeys_changed(&self) {
         let map = Keymap::new(commands::defaults(), &self.settings.borrow().hotkeys);
         // SAFETY: valid HWND.
