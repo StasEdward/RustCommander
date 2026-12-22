@@ -426,6 +426,20 @@ mod tests {
         assert!(leftovers(&t.0).is_empty(), "{:?}", leftovers(&t.0));
     }
 
+    /// The processor time this thread has used in user mode: other tests running at the same
+    /// time, a slow disk or a virus scanner do not count.
+    fn cpu_time() -> std::time::Duration {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let mut t = [FILETIME::default(); 4];
+        let [created, ended, kernel, user] = &mut t;
+        // SAFETY: the pseudo handle of this thread is always valid, and the four pointers
+        // are to live FILETIMEs.
+        unsafe { GetThreadTimes(GetCurrentThread(), created, ended, kernel, user) }.unwrap();
+        let ticks = u64::from(user.dwHighDateTime) << 32 | u64::from(user.dwLowDateTime);
+        std::time::Duration::from_nanos(ticks * 100)
+    }
+
     #[test]
     fn many_changes_to_a_large_archive_do_not_compare_every_pair() {
         let t = TempDir::new("zw-many");
@@ -455,9 +469,9 @@ mod tests {
             from: format!("d{d}"),
             to: format!("copy{d}"),
         }));
-        let started = std::time::Instant::now();
+        let started = cpu_time();
         go(&z, &changes).unwrap();
-        let took = started.elapsed();
+        let took = cpu_time() - started;
         let names = names(&z);
         // d0, d2 and d4 hold even numbers only, all deleted; d1 and d3 are copied whole.
         assert_eq!(names.len(), n / 2 + 2 * (n / 50));
