@@ -24,6 +24,63 @@ enum Choice {
     Servers,
 }
 
+/// What waits for the devices of the ADB server.
+pub(super) enum AdbRequest {
+    /// The menu of the `adb` button.
+    Menu,
+    /// A console in the folder `path` of the device `key`.
+    Console { key: String, path: Vec<u8> },
+}
+
+/// The devices (or why there are none) for the request of panel `idx`.
+pub(super) struct AdbAnswer {
+    idx: usize,
+    request: AdbRequest,
+    devices: std::result::Result<Vec<adb::Device>, String>,
+}
+
+/// How long `adb start-server` may take.
+const ADB_START_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The devices the ADB server knows. Starts the server (with adb.exe) if it does not run,
+/// and gives up on that after `ADB_START_WAIT`. Blocks: not for the UI thread.
+fn fetch_devices(exe: Option<String>) -> std::result::Result<Vec<adb::Device>, String> {
+    if let Ok(found) = adb::devices() {
+        return Ok(found);
+    }
+    let Some(exe) = exe else {
+        return Err(
+            "adb.exe not found: install the Android platform-tools, or give its path in Options"
+                .into(),
+        );
+    };
+    let mut command = std::process::Command::new(exe);
+    command
+        .arg("start-server")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW.0);
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("adb.exe cannot be started: {e}"))?;
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if started.elapsed() < ADB_START_WAIT => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("adb.exe did not start the server in time".into());
+            }
+        }
+    }
+    adb::devices().map_err(|e| e.to_string())
+}
+
 /// What the menu of the `adb` button offers.
 #[derive(Clone)]
 enum AdbChoice {
@@ -347,10 +404,13 @@ impl MainWindow {
             return;
         };
         if server.adb {
-            match self.device_of(&server.host) {
-                Ok(device) => self.adb_console(idx, &device, Some(&path)),
-                Err(why) => self.set_error(idx, why),
-            }
+            self.adb_ask(
+                idx,
+                AdbRequest::Console {
+                    key: server.host,
+                    path,
+                },
+            );
             return;
         }
         self.ssh_console(idx, &server, Some(&path));
@@ -363,44 +423,69 @@ impl MainWindow {
         programs::adb(&self.settings.borrow().adb)
     }
 
-    /// The devices the ADB server knows. Starts the server (with adb.exe) if it does not run.
-    fn adb_devices(&self) -> std::result::Result<Vec<adb::Device>, String> {
-        if let Ok(found) = adb::devices() {
-            return Ok(found);
+    /// Asks the ADB server for its devices on a thread (it may have to be started, and that
+    /// takes seconds); `on_adb_answer` goes on when they are known.
+    fn adb_ask(&self, idx: usize, request: AdbRequest) {
+        if self.adb_busy.replace(true) {
+            return;
         }
-        let Some(exe) = self.adb_exe() else {
-            return Err(
-                "adb.exe not found: install the Android platform-tools, or give its path in Options"
-                    .into(),
-            );
-        };
-        let mut command = std::process::Command::new(exe);
-        command
-            .arg("start-server")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW.0);
-        command
-            .status()
-            .map_err(|e| format!("adb.exe cannot be started: {e}"))?;
-        adb::devices().map_err(|e| e.to_string())
+        let exe = self.adb_exe();
+        let tx = self.adb_tx.clone();
+        let hwnd_raw = self.hwnd().0 as isize;
+        let spawned = std::thread::Builder::new()
+            .name("sc-adb".into())
+            .spawn(move || {
+                let devices = fetch_devices(exe);
+                let _ = tx.send(AdbAnswer {
+                    idx,
+                    request,
+                    devices,
+                });
+                post(hwnd_raw, WM_APP_ADB, 0, 0);
+            });
+        if spawned.is_err() {
+            self.adb_busy.set(false);
+            self.set_error(idx, "Cannot start a thread for adb".into());
+        }
     }
 
-    /// The device that a key (or serial) names, among those connected now.
-    fn device_of(&self, key: &str) -> std::result::Result<adb::Device, String> {
-        self.adb_devices()?
-            .into_iter()
-            .find(|d| d.key() == key || d.serial == key)
-            .ok_or_else(|| "The device is not connected".to_string())
+    /// The devices are known (or why not): shows the menu or opens the console.
+    pub(super) fn on_adb_answer(&self, answer: AdbAnswer) {
+        self.adb_busy.set(false);
+        let AdbAnswer {
+            idx,
+            request,
+            devices,
+        } = answer;
+        if idx >= PANELS {
+            return;
+        }
+        match request {
+            AdbRequest::Menu => match devices {
+                Ok(d) => self.adb_menu(idx, d, None),
+                Err(why) => self.adb_menu(idx, Vec::new(), Some(why)),
+            },
+            AdbRequest::Console { key, path } => {
+                let found = devices.and_then(|d| {
+                    d.into_iter()
+                        .find(|d| d.key() == key || d.serial == key)
+                        .ok_or_else(|| "The device is not connected".to_string())
+                });
+                match found {
+                    Ok(device) => self.adb_console(idx, &device, Some(&path)),
+                    Err(why) => self.set_error(idx, why),
+                }
+            }
+        }
+    }
+
+    /// The `adb` button of panel `idx` was pressed.
+    pub(super) fn adb_button(&self, idx: usize) {
+        self.adb_ask(idx, AdbRequest::Menu);
     }
 
     /// The menu of the `adb` button of panel `idx`: the devices, each with what to open.
-    pub(super) fn adb_menu(&self, idx: usize) {
-        let (devices, problem) = match self.adb_devices() {
-            Ok(d) => (d, None),
-            Err(why) => (Vec::new(), Some(why)),
-        };
+    fn adb_menu(&self, idx: usize, devices: Vec<adb::Device>, problem: Option<String>) {
         let mut choices: Vec<AdbChoice> = Vec::new();
         let r = self.panels[idx].rects.get().drivebar;
         let button = {

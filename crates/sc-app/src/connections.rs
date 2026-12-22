@@ -61,7 +61,7 @@ impl Connections {
     pub fn existing(&self, key: &str) -> Option<Sftp> {
         let slot = self.slot(key);
         let slot = slot.try_lock().ok()?;
-        slot.as_ref().filter(|s| s.alive()).cloned()
+        slot.as_ref().filter(|s| s.seems_alive()).cloned()
     }
 }
 

@@ -782,6 +782,15 @@ impl Sftp {
         either!(self, c => c.alive())
     }
 
+    /// As `alive`, but never waits for the network: an ADB link is taken for standing (its
+    /// next request tells otherwise). For the UI thread.
+    pub fn seems_alive(&self) -> bool {
+        match self {
+            Sftp::Ssh(c) => c.alive(),
+            Sftp::Adb(_) => true,
+        }
+    }
+
     /// The full path of `path`, links followed (`.`: where the server starts, the home).
     pub fn real_path(&self, path: &[u8]) -> Result<Vec<u8>> {
         either!(self, c => c.real_path(path))
