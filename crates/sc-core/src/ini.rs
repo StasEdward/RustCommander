@@ -140,6 +140,13 @@ impl Ini {
         Some(v.as_str())
     }
 
+    /// The keys and values of a section, in the order of the file.
+    pub fn entries(&self, section: &str) -> Vec<(&str, &str)> {
+        let sec = self.index.get(&fold(section)).map(|&i| &self.sections[i]);
+        let entries = sec.into_iter().flat_map(|s| &s.entries);
+        entries.map(|(k, v)| (k.as_str(), v.as_str())).collect()
+    }
+
     pub fn set(&mut self, section: &str, key: &str, value: &str) {
         let sec = self.section_mut(section);
         match sec.index.get(&fold(key)) {
