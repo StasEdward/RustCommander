@@ -38,6 +38,8 @@ mod edit_session;
 #[cfg(windows)]
 mod filecompare;
 #[cfg(windows)]
+mod hotkeys_dialog;
+#[cfg(windows)]
 mod icons;
 #[cfg(windows)]
 mod inline_edit;

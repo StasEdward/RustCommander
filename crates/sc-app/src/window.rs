@@ -548,14 +548,15 @@ impl TabState {
         }
     }
 
-    /// The title as the tab control gets it: a console's tab has room for a ×.
+    /// The title as the tab control gets it, with room for the ×.
     fn strip_title(&self) -> String {
-        let room = if self.terminal.is_some() {
-            tabs::CLOSE_ROOM
-        } else {
-            ""
-        };
-        self.title() + room
+        self.title() + tabs::CLOSE_ROOM
+    }
+
+    /// Whether the tab has a ×, as one of `count` in its panel. The last one with files
+    /// has none: it stays (`close_tab`).
+    fn closes(&self, count: usize) -> bool {
+        self.terminal.is_some() || count > 1
     }
 
     /// Name of the entry under `row`, if it is a real entry (not "..").
@@ -1594,7 +1595,7 @@ unsafe fn tab_subclass_unguarded(
                 app.paint_tab_strip(id, hwnd);
                 return LRESULT(0);
             }
-            // The × of a console's tab: a press and a release on it close the tab.
+            // The × of a tab: a press and a release on it close the tab.
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 let hit = app.tab_close_at(id, point_from_lparam(lparam));
                 app.panels[id].close_press.set(hit);
@@ -5154,6 +5155,17 @@ impl MainWindow {
         }
     }
 
+    /// Help > Hotkeys: the table of the keys as they are now.
+    fn show_hotkeys(&self) {
+        let theme = {
+            let (is_dark, dpi) = (self.theme.borrow().is_dark, self.dpi());
+            self.make_theme(is_dark, dpi)
+        };
+        let map = self.keymap.borrow().clone();
+        // No borrow is held: the dialog's modal loop re-enters our window procedure.
+        crate::hotkeys_dialog::show(self.hwnd(), &self.dark, &theme, &map);
+    }
+
     fn show_about(&self) {
         let text = wide(&format!(
             "Rust Commander {}\r\n\r\n{}",
@@ -5238,7 +5250,7 @@ impl MainWindow {
             .set_hide_attrs(self.settings.borrow().hide_attrs());
         tab.model.reset(feed.root, feed.entries);
         tab.feed = Some(feed.title);
-        let title = tab.title();
+        let title = tab.strip_title();
         panel.tabs.borrow_mut().insert(at, tab);
         tabs::insert(panel.tab_strip.get(), at, &title);
         self.park_active_tab(idx);
@@ -5479,7 +5491,7 @@ impl MainWindow {
         let mut tab = TabState::new();
         tab.model = PanelModel::new(sort);
         tab.lazy = Some((path, NavOpts::default()));
-        let title = tab.title();
+        let title = tab.strip_title();
         panel.tabs.borrow_mut().insert(at, tab);
         tabs::insert(panel.tab_strip.get(), at, &title);
         self.park_active_tab(idx);
@@ -5488,7 +5500,7 @@ impl MainWindow {
         self.refocus(idx);
     }
 
-    /// Ctrl+W / middle click / the × of a console / Ctrl+Shift+W there: closes a tab (the last one stays).
+    /// Ctrl+W / middle click / the × / Ctrl+Shift+W in a console: closes a tab (the last one stays).
     fn close_tab(&self, idx: usize, tab: usize) {
         let panel = &self.panels[idx];
         if tab >= panel.tab_count() || !self.ask_close_console(idx, tab) {
@@ -5625,7 +5637,7 @@ impl MainWindow {
                 states.push(tab);
             }
             let active = session.active.min(states.len() - 1);
-            let titles: Vec<String> = states.iter().map(|t| t.title()).collect();
+            let titles: Vec<String> = states.iter().map(TabState::strip_title).collect();
             *panel.tabs.borrow_mut() = states;
             panel.active_tab.set(active);
             let strip = panel.tab_strip.get();
@@ -5710,7 +5722,10 @@ impl MainWindow {
         let panel = &self.panels[idx];
         let strip = panel.tab_strip.get();
         let tab = tabs::hit_test(strip, pt)?;
-        let console = panel.tabs.try_borrow().ok()?.get(tab)?.terminal.is_some();
+        let closes = {
+            let tabs = panel.tabs.try_borrow().ok()?;
+            tabs.get(tab)?.closes(tabs.len())
+        };
         let mut client = RECT::default();
         // SAFETY: valid HWND and out pointer.
         unsafe { GetClientRect(strip, &mut client) }.ok()?;
@@ -5720,7 +5735,7 @@ impl MainWindow {
             ..tabs::item_rect(strip, tab)?
         };
         let x = tabs::close_rect(r, scale(TAB_CLOSE_SIZE, self.dpi()));
-        (console && contains(&x, pt)).then_some(tab)
+        (closes && contains(&x, pt)).then_some(tab)
     }
 
     /// The mouse moved over the tab strip of panel `idx`.
@@ -5755,9 +5770,9 @@ impl MainWindow {
         };
         // Each title, and whether its tab has a ×.
         let titles: Vec<(String, bool)> = match panel.tabs.try_borrow() {
-            Ok(t) => t
+            Ok(tabs) => tabs
                 .iter()
-                .map(|t| (t.title(), t.terminal.is_some()))
+                .map(|t| (t.title(), t.closes(tabs.len())))
                 .collect(),
             Err(_) => return,
         };
@@ -7702,6 +7717,7 @@ impl MainWindow {
             Cmd::SaveSettings => {
                 self.save_settings_soon(); // a failure is shown when it is known
             }
+            Cmd::Hotkeys => self.show_hotkeys(),
             Cmd::About => self.show_about(),
             Cmd::CheckUpdates => self.check_for_updates(true),
             Cmd::CompareFolders => self.toggle_compare(idx),

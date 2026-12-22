@@ -827,37 +827,14 @@ unsafe extern "system" fn list_proc(
     // SAFETY: `state` is the State of `show`, which outlives the list; the rest goes on as
     // Windows gave it. The guard is for the same reason as in `dlg_proc`.
     crate::crash::guard(LRESULT(0), || unsafe {
+        let st = &*(state as *const State);
         if msg == WM_NOTIFY
-            && (*(lparam.0 as *const NMHDR)).hwndFrom == listview::header(list)
-            && (*(lparam.0 as *const NMHDR)).code == NM_CUSTOMDRAW
-            && let Some(answer) = draw_header(
-                &*(state as *const State),
-                &*(lparam.0 as *const NMCUSTOMDRAW),
-            )
+            && let Some(answer) = listview::dialog_header_draw(list, lparam, st.theme, st.dark)
         {
             return answer;
         }
         DefSubclassProc(list, msg, wparam, lparam)
     })
-}
-
-/// The dark header theme of Windows leaves black text; without one all is painted here.
-fn draw_header(st: &State, cd: &NMCUSTOMDRAW) -> Option<LRESULT> {
-    if !st.theme.is_dark {
-        return None;
-    }
-    if !st.dark.undoc_active() {
-        return Some(listview::header_own_draw(cd, st.theme, false));
-    }
-    match cd.dwDrawStage {
-        CDDS_PREPAINT => Some(LRESULT(CDRF_NOTIFYITEMDRAW as isize)),
-        CDDS_ITEMPREPAINT => {
-            // SAFETY: the header's paint DC for this item.
-            unsafe { SetTextColor(cd.hdc, st.theme.palette.text) };
-            Some(LRESULT(CDRF_DODEFAULT as isize))
-        }
-        _ => None,
-    }
 }
 
 fn notify(dlg: HWND, st: &State, lparam: LPARAM) -> isize {
