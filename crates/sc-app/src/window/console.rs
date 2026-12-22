@@ -9,7 +9,10 @@ use super::*;
 use crate::server_dialog;
 use crate::terminal::conpty::{self, Spec};
 use crate::terminal::{Note, Terminal};
+use sc_core::adb;
 use sc_core::remote::{self, Server};
+use std::os::windows::process::CommandExt;
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 /// What the menu of the `ssh` button offers.
 #[derive(Clone)]
@@ -19,6 +22,85 @@ enum Choice {
     PowerShell,
     Cmd,
     Servers,
+}
+
+/// What waits for the devices of the ADB server.
+pub(super) enum AdbRequest {
+    /// The menu of the `adb` button.
+    Menu,
+    /// A console in the folder `path` of the device `key`.
+    Console { key: String, path: Vec<u8> },
+}
+
+/// The devices (or why there are none) for the request of panel `idx`.
+pub(super) struct AdbAnswer {
+    idx: usize,
+    request: AdbRequest,
+    devices: std::result::Result<Vec<adb::Device>, String>,
+}
+
+/// How long `adb start-server` may take.
+const ADB_START_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The devices the ADB server knows. Starts the server (with adb.exe) if it does not run,
+/// and gives up on that after `ADB_START_WAIT`. Blocks: not for the UI thread.
+fn fetch_devices(exe: Option<String>) -> std::result::Result<Vec<adb::Device>, String> {
+    if let Ok(found) = adb::devices() {
+        return Ok(found);
+    }
+    let Some(exe) = exe else {
+        return Err(
+            "adb.exe not found: install the Android platform-tools, or give its path in Options"
+                .into(),
+        );
+    };
+    let mut command = std::process::Command::new(exe);
+    command
+        .arg("start-server")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW.0);
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("adb.exe cannot be started: {e}"))?;
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if started.elapsed() < ADB_START_WAIT => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("adb.exe did not start the server in time".into());
+            }
+        }
+    }
+    adb::devices().map_err(|e| e.to_string())
+}
+
+/// What the menu of the `adb` button offers.
+#[derive(Clone)]
+enum AdbChoice {
+    /// The shared storage (`/sdcard`).
+    Files(adb::Device),
+    /// The whole file system, from `/`.
+    Root(adb::Device),
+    Console(adb::Device),
+    Settings,
+}
+
+/// The `Server` that stands for a device: its key is its name, so that the places of its
+/// files can find it again (see `MainWindow::server_of`).
+pub(super) fn device_server(key: &str) -> Server {
+    Server {
+        name: key.to_string(),
+        host: key.to_string(),
+        adb: true,
+        ..Server::default()
+    }
 }
 
 impl MainWindow {
@@ -321,7 +403,203 @@ impl MainWindow {
             self.set_error(idx, "This server is not in the list any more".into());
             return;
         };
+        if server.adb {
+            self.adb_ask(
+                idx,
+                AdbRequest::Console {
+                    key: server.host,
+                    path,
+                },
+            );
+            return;
+        }
         self.ssh_console(idx, &server, Some(&path));
+    }
+
+    // ----- the adb button ------------------------------------------------------------------
+
+    /// The adb.exe to use, as Options and the machine have it.
+    fn adb_exe(&self) -> Option<String> {
+        programs::adb(&self.settings.borrow().adb)
+    }
+
+    /// Asks the ADB server for its devices on a thread (it may have to be started, and that
+    /// takes seconds); `on_adb_answer` goes on when they are known.
+    fn adb_ask(&self, idx: usize, request: AdbRequest) {
+        if self.adb_busy.replace(true) {
+            return;
+        }
+        let exe = self.adb_exe();
+        let tx = self.adb_tx.clone();
+        let hwnd_raw = self.hwnd().0 as isize;
+        let spawned = std::thread::Builder::new()
+            .name("sc-adb".into())
+            .spawn(move || {
+                let devices = fetch_devices(exe);
+                let _ = tx.send(AdbAnswer {
+                    idx,
+                    request,
+                    devices,
+                });
+                post(hwnd_raw, WM_APP_ADB, 0, 0);
+            });
+        if spawned.is_err() {
+            self.adb_busy.set(false);
+            self.set_error(idx, "Cannot start a thread for adb".into());
+        }
+    }
+
+    /// The devices are known (or why not): shows the menu or opens the console.
+    pub(super) fn on_adb_answer(&self, answer: AdbAnswer) {
+        self.adb_busy.set(false);
+        let AdbAnswer {
+            idx,
+            request,
+            devices,
+        } = answer;
+        if idx >= PANELS {
+            return;
+        }
+        match request {
+            AdbRequest::Menu => match devices {
+                Ok(d) => self.adb_menu(idx, d, None),
+                Err(why) => self.adb_menu(idx, Vec::new(), Some(why)),
+            },
+            AdbRequest::Console { key, path } => {
+                let found = devices.and_then(|d| {
+                    d.into_iter()
+                        .find(|d| d.key() == key || d.serial == key)
+                        .ok_or_else(|| "The device is not connected".to_string())
+                });
+                match found {
+                    Ok(device) => self.adb_console(idx, &device, Some(&path)),
+                    Err(why) => self.set_error(idx, why),
+                }
+            }
+        }
+    }
+
+    /// The `adb` button of panel `idx` was pressed.
+    pub(super) fn adb_button(&self, idx: usize) {
+        self.adb_ask(idx, AdbRequest::Menu);
+    }
+
+    /// The menu of the `adb` button of panel `idx`: the devices, each with what to open.
+    fn adb_menu(&self, idx: usize, devices: Vec<adb::Device>, problem: Option<String>) {
+        let mut choices: Vec<AdbChoice> = Vec::new();
+        let r = self.panels[idx].rects.get().drivebar;
+        let button = {
+            let drives = self.drives.borrow();
+            drivebar::layout(r, &drives, self.dpi())
+                .into_iter()
+                .find(|(slot, _)| *slot == DriveSlot::Adb)
+                .map_or(r, |(_, rc)| rc)
+        };
+        let mut pt = POINT {
+            x: button.left,
+            y: button.bottom,
+        };
+        // SAFETY: the menu is created, shown and destroyed here; it copies the labels.
+        // TrackPopupMenu re-enters wndproc: no borrow is held.
+        let picked = unsafe {
+            let _ = ClientToScreen(self.hwnd(), &mut pt);
+            let Ok(menu) = CreatePopupMenu() else {
+                return;
+            };
+            let mut add = |to: HMENU, label: &str, flags: MENU_ITEM_FLAGS, choice: AdbChoice| {
+                choices.push(choice);
+                let label = wide(label);
+                let _ = AppendMenuW(to, flags, choices.len(), PCWSTR(label.as_ptr()));
+            };
+            for device in &devices {
+                let Ok(sub) = CreatePopupMenu() else {
+                    continue;
+                };
+                let on = if device.is_ready() {
+                    MF_STRING
+                } else {
+                    MF_STRING | MF_GRAYED
+                };
+                add(
+                    sub,
+                    "&Files (storage)",
+                    on,
+                    AdbChoice::Files(device.clone()),
+                );
+                add(sub, "File &system (/)", on, AdbChoice::Root(device.clone()));
+                add(sub, "&Console", on, AdbChoice::Console(device.clone()));
+                let label = wide(&device.label().replace('&', "&&"));
+                let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(label.as_ptr()));
+            }
+            if devices.is_empty() {
+                let text = problem.as_deref().unwrap_or(
+                    "No devices: connect one, turn on USB debugging and allow this computer",
+                );
+                let text = wide(&text.replace('&', "&&"));
+                let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(text.as_ptr()));
+            }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            add(menu, "Options...", MF_STRING, AdbChoice::Settings);
+            let picked = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+                pt.x,
+                pt.y,
+                None,
+                self.hwnd(),
+                None,
+            );
+            let _ = DestroyMenu(menu);
+            picked.0 as usize
+        };
+        let choice = picked
+            .checked_sub(1)
+            .and_then(|i| choices.into_iter().nth(i));
+        match choice {
+            Some(AdbChoice::Files(d)) => self.open_server(idx, device_server(&d.key())),
+            Some(AdbChoice::Root(d)) => {
+                self.open_server_at(idx, device_server(&d.key()), Some(b"/"))
+            }
+            Some(AdbChoice::Console(d)) => self.adb_console(idx, &d, None),
+            Some(AdbChoice::Settings) => self.show_settings(),
+            None => self.activate(idx),
+        }
+    }
+
+    /// A shell of the device in a new tab of panel `idx`, in its folder `path` if given.
+    fn adb_console(&self, idx: usize, device: &adb::Device, path: Option<&[u8]>) {
+        let Some(exe) = self.adb_exe() else {
+            self.set_error(idx, "adb.exe not found: give its path in Options".into());
+            return;
+        };
+        let mut args = vec!["-s".to_string(), device.serial.clone(), "shell".to_string()];
+        if let Some(path) = path {
+            // A terminal, though a command is given; the shell stays after the `cd`.
+            args.push("-t".into());
+            let dir = adb::shell_quote(&String::from_utf8_lossy(path));
+            args.push(format!("cd {dir} && exec sh"));
+        }
+        let spec = Spec {
+            command_line: remote::command_line(&exe, &args),
+            dir: std::env::var("USERPROFILE").ok(),
+            env: vec![("TERM".into(), "xterm-256color".into())],
+        };
+        if conpty::available() {
+            let name = if device.model.is_empty() {
+                &device.serial
+            } else {
+                &device.model
+            };
+            self.open_console(idx, spec, &name.replace('_', " "));
+        } else {
+            let args = spec
+                .command_line
+                .strip_prefix(&format!("\"{exe}\" "))
+                .unwrap_or_default()
+                .to_string();
+            let dir = spec.dir.and_then(|d| WPath::parse(&d));
+            run_program(exe, args, dir);
+        }
     }
 
     /// A console on `server` in a new tab of panel `idx`, in its folder `path` if given.

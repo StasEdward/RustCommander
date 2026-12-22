@@ -152,6 +152,10 @@ impl MainWindow {
     /// The server a place is on, among those the user has.
     pub(super) fn server_of(&self, place: &WPath) -> Option<Server> {
         let (key, _) = split_place(place)?;
+        // A device is found again by its key; whether it is connected is for the connection.
+        if key.starts_with("adb-") {
+            return Some(super::console::device_server(&key));
+        }
         self.servers()
             .into_iter()
             .find(|s| server_key(s.label()) == key)
@@ -182,6 +186,12 @@ impl MainWindow {
 
     /// Shows the files of `server` in a new tab of panel `idx`, once it is connected.
     pub(super) fn open_server(&self, idx: usize, server: Server) {
+        self.open_server_at(idx, server, None);
+    }
+
+    /// Like `open_server`, in the folder `start` of the server instead of its home.
+    pub(super) fn open_server_at(&self, idx: usize, server: Server, start: Option<&[u8]>) {
+        let start = start.map(<[u8]>::to_vec);
         let label = server.label().to_string();
         self.set_error(idx, format!("Connecting to {label}..."));
         self.activate(idx);
@@ -193,7 +203,10 @@ impl MainWindow {
             .spawn(move || {
                 let key = server_key(server.label());
                 let home = connections.get(&server).and_then(|sftp| {
-                    let home = sftp.real_path(b".").map_err(|e| e.to_string())?;
+                    let home = match &start {
+                        Some(at) => at.clone(),
+                        None => sftp.real_path(b".").map_err(|e| e.to_string())?,
+                    };
                     Ok(place(&key, &home))
                 });
                 let _ = tx.send(Done::Connected {
