@@ -266,7 +266,8 @@ ones; `smoke_server.ps1` also needs a test SSH server, as its first lines explai
 
 ## Releases
 
-Every push to `main` (normally a merged pull request) runs the
+Every push to `main` (normally a merged pull request), unless it changes only the product page in
+`site/`, runs the
 [Build and release](.github/workflows/release.yml) workflow: clippy, tests, a static-CRT release
 build, then a new tag and a GitHub Release with `RustCommander-vX.Y.Z-windows-x64.zip`
 (exe, README, LICENSE) and its SHA-256 checksum. Download builds from the
