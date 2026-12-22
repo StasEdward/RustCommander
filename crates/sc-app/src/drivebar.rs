@@ -31,6 +31,7 @@ pub const INFOBAR_HEIGHT: i32 = 22;
 pub const DRIVE_BUTTON_WIDTH: i32 = 40;
 pub const NET_BUTTON_WIDTH: i32 = 40;
 pub const SSH_BUTTON_WIDTH: i32 = 50;
+pub const ADB_BUTTON_WIDTH: i32 = 50;
 pub const INFO_BUTTON_WIDTH: i32 = 24;
 const ICON_SIZE: i32 = 16;
 
@@ -70,6 +71,8 @@ pub enum DriveSlot {
     Network,
     /// Servers and consoles: opens a menu. No context menu.
     Ssh,
+    /// Android devices (files and consoles through ADB): opens a menu. No context menu.
+    Adb,
 }
 
 /// Button cells of a drive bar: drives first, then the network and ssh buttons. Cells that
@@ -84,6 +87,7 @@ pub fn layout(bar: RECT, drives: &[Drive], dpi: u32) -> Vec<(DriveSlot, RECT)> {
         .chain([
             (DriveSlot::Network, s(NET_BUTTON_WIDTH)),
             (DriveSlot::Ssh, s(SSH_BUTTON_WIDTH)),
+            (DriveSlot::Adb, s(ADB_BUTTON_WIDTH)),
         ]);
     for (slot, w) in slots {
         if x + w > bar.right {
@@ -211,6 +215,7 @@ pub fn paint_drive_bar(
                 }
                 DriveSlot::Network => (SIID_MYNETWORK, "\\".to_string()),
                 DriveSlot::Ssh => (SIID_SERVER, "ssh".to_string()),
+                DriveSlot::Adb => (SIID_DRIVEREMOVE, "adb".to_string()),
             };
             let x = rc.left + s(3);
             let y = rc.top + (rc.bottom - rc.top - icon) / 2;
@@ -359,7 +364,7 @@ mod tests {
     }
 
     #[test]
-    fn layout_clips_and_ends_with_ssh() {
+    fn layout_clips_and_ends_with_adb() {
         let drives: Vec<Drive> = "CDEFG"
             .chars()
             .map(|letter| Drive { letter, kind: 3 })
@@ -371,9 +376,10 @@ mod tests {
             bottom: 26,
         };
         let cells = layout(bar, &drives, 96);
-        assert_eq!(cells.len(), 7);
+        assert_eq!(cells.len(), 8);
         assert_eq!(cells[5].0, DriveSlot::Network);
         assert_eq!(cells[6].0, DriveSlot::Ssh);
+        assert_eq!(cells[7].0, DriveSlot::Adb);
         let narrow = RECT { right: 90, ..bar };
         assert_eq!(layout(narrow, &drives, 96).len(), 2);
     }

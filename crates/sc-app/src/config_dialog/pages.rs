@@ -123,12 +123,28 @@ pub(super) const PAGES: [Page; 6] = [
         items: edit_view_items,
         init: |p| {
             set_item_text(p, ID_L_EDITOR, "F4 editor:");
-            set_item_text(p, ID_N_EDITOR, "The editor gets the file path in quotes.");
+            set_item_text(
+                p,
+                ID_N_EDITOR,
+                "builtin: the editor of the program. Or a program, which gets the file path in quotes.",
+            );
+            set_item_text(p, ID_L_ADB, "adb.exe:");
+            set_item_text(
+                p,
+                ID_N_ADB,
+                "For the adb button. Empty: found on the PATH or in the Android SDK.",
+            );
         },
-        load: |p, v| set_item_text(p, ID_EDITOR, &v.editor),
-        store: |p, v| v.editor = editor_from(&text_of(item_hwnd(p, ID_EDITOR))),
+        load: |p, v| {
+            set_item_text(p, ID_EDITOR, &v.editor);
+            set_item_text(p, ID_ADB, &v.adb);
+        },
+        store: |p, v| {
+            v.editor = editor_from(&text_of(item_hwnd(p, ID_EDITOR)));
+            v.adb = text_of(item_hwnd(p, ID_ADB)).trim().to_string();
+        },
         checks: &[],
-        themed: &[(ID_EDITOR, Kind::Field)],
+        themed: &[(ID_EDITOR, Kind::Field), (ID_ADB, Kind::Field)],
         message: None,
     },
     Page {
@@ -154,6 +170,9 @@ const ID_EXT_AFTER: i32 = 723;
 const LABEL: i32 = 5;
 // Edit/View
 const ID_EDITOR: i32 = 740;
+const ID_ADB: i32 = 741;
+const ID_L_ADB: i32 = 747;
+const ID_N_ADB: i32 = 748;
 const ID_L_EDITOR: i32 = 745;
 const ID_N_EDITOR: i32 = 746;
 // Updates
@@ -241,6 +260,14 @@ fn edit_view_items() -> Vec<TemplateItem> {
             EDIT,
         ),
         note(TOP + 19, ID_N_EDITOR),
+        field_label(TOP + 44, ID_L_ADB),
+        (
+            ES_AUTOHSCROLL as u32 | WS_BORDER.0 | WS_TABSTOP.0,
+            [50, TOP + 44, 213, 12],
+            ID_ADB,
+            EDIT,
+        ),
+        note(TOP + 63, ID_N_ADB),
     ]
 }
 

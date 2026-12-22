@@ -537,14 +537,9 @@ impl TabState {
         }
     }
 
-    /// The title as the tab control gets it: a console's tab has room for a ×.
+    /// The title as the tab control gets it: every tab has room for a ×.
     fn strip_title(&self) -> String {
-        let room = if self.terminal.is_some() {
-            tabs::CLOSE_ROOM
-        } else {
-            ""
-        };
-        self.title() + room
+        self.title() + tabs::CLOSE_ROOM
     }
 
     /// Name of the entry under `row`, if it is a real entry (not "..").
@@ -1170,7 +1165,10 @@ pub fn run() -> Result<()> {
     unsafe {
         // GetMessageW returns -1 on error; treat it like WM_QUIT.
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            if search::is_dialog_message(&msg) || copy_window::is_dialog_message(&msg) {
+            if search::is_dialog_message(&msg)
+                || copy_window::is_dialog_message(&msg)
+                || crate::editor::is_dialog_message(&msg)
+            {
                 continue;
             }
             let _ = TranslateMessage(&msg);
@@ -2671,8 +2669,10 @@ impl MainWindow {
 
     fn current_slot(&self, idx: usize) -> Option<DriveSlot> {
         let st = self.panels[idx].try_st()?;
-        if st.shown_path()?.is_remote() {
-            return Some(DriveSlot::Ssh);
+        if let Some(place) = st.shown_path().filter(|p| p.is_remote()) {
+            let adb =
+                sc_core::remote::split_place(place).is_some_and(|(key, _)| key.starts_with("adb-"));
+            return Some(if adb { DriveSlot::Adb } else { DriveSlot::Ssh });
         }
         let root = st.shown_path()?.root().to_string();
         if root.starts_with(r"\\") {
@@ -2716,6 +2716,10 @@ impl MainWindow {
             DriveSlot::Network => self.go(idx, WPath::network()),
             DriveSlot::Ssh => {
                 self.ssh_menu(idx);
+                return;
+            }
+            DriveSlot::Adb => {
+                self.adb_menu(idx);
                 return;
             }
             DriveSlot::Drive(letter) => {
@@ -3272,7 +3276,7 @@ impl MainWindow {
             state: EditState::Editing,
         });
         let hwnd_raw = self.hwnd().0 as isize;
-        edit_session::launch(editor.to_string(), path, dir, move |exit| {
+        self.launch_editor(editor, path, dir, move |exit| {
             post(hwnd_raw, WM_APP_EDIT_DONE, id as usize, exit as isize);
         });
         true
@@ -3873,11 +3877,7 @@ impl MainWindow {
                     shell_open(path.clone(), dir.unwrap_or_else(|| path.clone()))
                 }
                 OpenKind::View => {
-                    let result = {
-                        let theme = self.theme.borrow();
-                        viewer::open(self.hwnd(), &path, &theme, &self.dark)
-                    };
-                    if let Err(msg) = result {
+                    if let Err(msg) = self.view_file(&path) {
                         self.set_error(idx, format!("Cannot view {shown}: {msg}"));
                     }
                 }
@@ -3887,7 +3887,7 @@ impl MainWindow {
                         continue;
                     }
                     if !self.edit_from_zip(idx, &editor, &path, dir.clone(), &done.inner) {
-                        run_program(editor, format!("\"{path}\""), dir);
+                        self.run_editor(editor, &path, dir);
                         self.set_error(idx, "Edited copy is not saved into the archive".into());
                     }
                 }
@@ -4837,7 +4837,7 @@ impl MainWindow {
             let st = self.panels[i].st();
             st.archive.is_none() && st.feed.is_none()
         };
-        let hint = "Compare: mark two files, or put the cursor on a file in each panel";
+        let hint = "Compare: mark two files, or mark one and put the cursor on the other, or put the cursor on a file in each panel";
         if !on_disk(idx) {
             self.set_error(idx, "Compare works with files on disk".into());
             return;
@@ -4862,6 +4862,11 @@ impl MainWindow {
         let pair = if marked_any {
             match marked.as_slice() {
                 [a, b] => Some((a.clone(), b.clone())),
+                // One marked, and the cursor on another file of the same folder.
+                [a] => self
+                    .cursor_entry(idx)
+                    .filter(|(p, dir, _)| !dir && p != a)
+                    .map(|(p, _, _)| (a.clone(), p)),
                 _ => None,
             }
         } else {
@@ -4922,11 +4927,7 @@ impl MainWindow {
             self.calc_dir_sizes(idx, Some(vec![name]));
             return;
         }
-        let result = {
-            let theme = self.theme.borrow();
-            viewer::open(self.hwnd(), &path, &theme, &self.dark)
-        };
-        if let Err(msg) = result {
+        if let Err(msg) = self.view_file(&path) {
             self.set_error(idx, format!("Cannot view {path}: {msg}"));
         }
     }
@@ -4950,11 +4951,92 @@ impl MainWindow {
         self.open_in_editor(&path);
     }
 
-    /// Opens the file at `path` in the configured editor (Notepad by default).
+    /// Opens the file at `path` in the configured editor (the built-in one by default).
     fn open_in_editor(&self, path: &WPath) {
         let editor = self.settings.borrow().editor.clone();
         let dir = path.parent().map(|(d, _)| d);
+        self.run_editor(editor, path, dir);
+    }
+
+    /// F3: the built-in viewer with the colors of the language for a text file; the
+    /// memory-mapped viewer (hex, very large files, Markdown rendered) for the rest.
+    pub(super) fn view_file(&self, path: &WPath) -> std::result::Result<(), String> {
+        let theme = self.theme.borrow();
+        let lower = path.to_string().to_ascii_lowercase();
+        let markdown = lower.ends_with(".md") || lower.ends_with(".markdown");
+        if !markdown {
+            match crate::editor::open(self.hwnd(), path, crate::editor::Mode::View, &theme, None) {
+                Ok(()) => return Ok(()),
+                Err(crate::editor::Refusal::Unsuitable) => {}
+                Err(crate::editor::Refusal::Failed(why)) => return Err(why),
+            }
+        }
+        viewer::open(self.hwnd(), path, &theme, &self.dark)
+    }
+
+    /// Starts `editor` on `path` with nothing to wait for: the built-in editor, or the
+    /// program (which the built-in one also falls back to for what it cannot take).
+    pub(super) fn run_editor(&self, editor: String, path: &WPath, dir: Option<WPath>) {
+        if sc_core::settings::is_builtin_editor(&editor) {
+            let theme = self.theme.borrow();
+            match crate::editor::open(self.hwnd(), path, crate::editor::Mode::Edit, &theme, None) {
+                Ok(()) => return,
+                Err(crate::editor::Refusal::Unsuitable) => {}
+                Err(crate::editor::Refusal::Failed(why)) => {
+                    drop(theme);
+                    self.set_error(self.active.get(), format!("Cannot edit {path}: {why}"));
+                    return;
+                }
+            }
+            drop(theme);
+            run_program(
+                sc_core::settings::FALLBACK_EDITOR.to_string(),
+                format!("\"{path}\""),
+                dir,
+            );
+            return;
+        }
         run_program(editor, format!("\"{path}\""), dir);
+    }
+
+    /// Starts `editor` on the temporary copy `path` of a file of an archive or a server,
+    /// and calls `done` when it has ended (the user closed the window, or the program
+    /// ended: see `edit_session`).
+    pub(super) fn launch_editor(
+        &self,
+        editor: &str,
+        path: &WPath,
+        dir: Option<WPath>,
+        done: impl FnOnce(Exit) + Send + 'static,
+    ) {
+        if !sc_core::settings::is_builtin_editor(editor) {
+            edit_session::launch(editor.to_string(), path, dir, done);
+            return;
+        }
+        // Handed to the window; taken back if the window is refused.
+        let done = std::rc::Rc::new(RefCell::new(Some(done)));
+        let theirs = done.clone();
+        let on_close: Box<dyn FnOnce()> = Box::new(move || {
+            if let Some(done) = theirs.borrow_mut().take() {
+                done(Exit::Later);
+            }
+        });
+        let opened = {
+            let theme = self.theme.borrow();
+            crate::editor::open(
+                self.hwnd(),
+                path,
+                crate::editor::Mode::Edit,
+                &theme,
+                Some(on_close),
+            )
+        };
+        if opened.is_err() {
+            let fallback = sc_core::settings::FALLBACK_EDITOR.to_string();
+            if let Some(done) = done.borrow_mut().take() {
+                edit_session::launch(fallback, path, dir, done);
+            }
+        }
     }
 
     /// Shift+F4: asks for a file name and opens that file of the panel's folder in the
@@ -5142,6 +5224,13 @@ impl MainWindow {
                 self.invalidate_chrome(idx);
             }
         }
+    }
+
+    /// Help > Keyboard Shortcuts: the table of hotkeys.
+    fn show_hotkeys(&self) {
+        let colors = self.dialog_colors();
+        // No borrow is held: the dialog's modal loop re-enters our window procedure.
+        crate::hotkeys_dialog::show(self.hwnd(), &self.dark, colors);
     }
 
     fn show_about(&self) {
@@ -5700,7 +5789,10 @@ impl MainWindow {
         let panel = &self.panels[idx];
         let strip = panel.tab_strip.get();
         let tab = tabs::hit_test(strip, pt)?;
-        let console = panel.tabs.try_borrow().ok()?.get(tab)?.terminal.is_some();
+        let tabs_ = panel.tabs.try_borrow().ok()?;
+        // A × on every tab, but the last one of a files tab cannot be closed.
+        let closes = tabs_.get(tab)?.terminal.is_some() || tabs_.len() > 1;
+        drop(tabs_);
         let mut client = RECT::default();
         // SAFETY: valid HWND and out pointer.
         unsafe { GetClientRect(strip, &mut client) }.ok()?;
@@ -5710,7 +5802,7 @@ impl MainWindow {
             ..tabs::item_rect(strip, tab)?
         };
         let x = tabs::close_rect(r, scale(TAB_CLOSE_SIZE, self.dpi()));
-        (console && contains(&x, pt)).then_some(tab)
+        (closes && contains(&x, pt)).then_some(tab)
     }
 
     /// The mouse moved over the tab strip of panel `idx`.
@@ -5745,10 +5837,12 @@ impl MainWindow {
         };
         // Each title, and whether its tab has a ×.
         let titles: Vec<(String, bool)> = match panel.tabs.try_borrow() {
-            Ok(t) => t
-                .iter()
-                .map(|t| (t.title(), t.terminal.is_some()))
-                .collect(),
+            Ok(t) => {
+                let several = t.len() > 1;
+                t.iter()
+                    .map(|t| (t.title(), t.terminal.is_some() || several))
+                    .collect()
+            }
             Err(_) => return,
         };
         let active = panel.active_tab.get();
@@ -7600,6 +7694,7 @@ impl MainWindow {
                 self.save_settings_soon(); // a failure is shown when it is known
             }
             Cmd::About => self.show_about(),
+            Cmd::Hotkeys => self.show_hotkeys(),
             Cmd::CheckUpdates => self.check_for_updates(true),
             Cmd::CompareFolders => self.toggle_compare(idx),
             Cmd::SyncFolders => self.start_sync(idx),
@@ -9123,7 +9218,7 @@ fn drive_menu_path(slot: DriveSlot) -> Option<Vec<u16>> {
                 .encode_utf16()
                 .collect(),
         ),
-        DriveSlot::Network | DriveSlot::Ssh => None,
+        DriveSlot::Network | DriveSlot::Ssh | DriveSlot::Adb => None,
     }
 }
 

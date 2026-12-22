@@ -2,6 +2,7 @@
 //!
 //! Nothing in this crate creates windows, so everything here is unit-testable.
 
+pub mod adb;
 pub mod archive;
 pub mod buttonbar;
 pub mod command;
@@ -12,6 +13,7 @@ pub mod dirsize;
 pub mod entry;
 pub mod filediff;
 pub mod filename;
+pub mod firmware;
 pub mod format;
 pub mod ini;
 pub mod listing;

@@ -300,6 +300,9 @@ pub struct Settings {
     pub right_tabs: PanelSession,
     /// External editor for F4 (program name or full path; the file is passed quoted).
     pub editor: String,
+    /// Full path of adb.exe for the `adb` button; empty: found on the PATH or in the
+    /// Android SDK.
+    pub adb: String,
     /// Command line history, most recent first.
     pub cmd_history: Vec<String>,
     /// F5/F6 target history, most recent first, at most [`MAX_COPY_HISTORY`] entries.
@@ -330,8 +333,20 @@ pub struct Settings {
     pub colors: Colors,
 }
 
-/// Default F4 editor: present on every Windows 10/11.
-pub const DEFAULT_EDITOR: &str = "notepad.exe";
+/// The value of the editor setting that means the editor of the program itself.
+pub const BUILTIN_EDITOR: &str = "builtin";
+
+/// Default F4 editor: the one of the program.
+pub const DEFAULT_EDITOR: &str = BUILTIN_EDITOR;
+
+/// The editor that does not need a program of the system: used where the built-in one
+/// cannot take a file (binary, very large).
+pub const FALLBACK_EDITOR: &str = "notepad.exe";
+
+/// The setting names the built-in editor.
+pub fn is_builtin_editor(editor: &str) -> bool {
+    editor.trim().eq_ignore_ascii_case(BUILTIN_EDITOR)
+}
 
 impl Default for Settings {
     fn default() -> Self {
@@ -343,6 +358,7 @@ impl Default for Settings {
             left_tabs: PanelSession::default(),
             right_tabs: PanelSession::default(),
             editor: DEFAULT_EDITOR.to_string(),
+            adb: String::new(),
             cmd_history: Vec::new(),
             copy_history: Vec::new(),
             show_hidden: true,
@@ -378,6 +394,7 @@ const KEY_SPECIAL_ICONS: &str = "SpecialFolderIcons";
 const KEY_EXT_AFTER_NAME: &str = "ExtAfterName";
 const SEC_TOOLS: &str = "Tools";
 const KEY_EDITOR: &str = "Editor";
+const KEY_ADB: &str = "Adb";
 const SEC_CMD_HISTORY: &str = "CommandHistory";
 const SEC_COPY_HISTORY: &str = "CopyHistory";
 const SEC_WINDOW: &str = "Window";
@@ -643,9 +660,15 @@ impl Settings {
             editor: ini
                 .get(SEC_TOOLS, KEY_EDITOR)
                 .map(str::trim)
-                .filter(|e| !e.is_empty())
+                // Plain `notepad.exe` was the old default, not a choice: it moves to the
+                // editor of the program (a full path to Notepad stays as it is).
+                .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case(FALLBACK_EDITOR))
                 .unwrap_or(DEFAULT_EDITOR)
                 .to_string(),
+            adb: ini
+                .get(SEC_TOOLS, KEY_ADB)
+                .map(|a| a.trim().to_string())
+                .unwrap_or_default(),
             cmd_history: read_cmd_history(ini),
             copy_history: read_copy_history(ini),
             show_hidden,
@@ -717,6 +740,9 @@ impl Settings {
             if self.ext_after_name { "1" } else { "0" },
         );
         ini.set(SEC_TOOLS, KEY_EDITOR, &self.editor);
+        if !self.adb.is_empty() {
+            ini.set(SEC_TOOLS, KEY_ADB, &self.adb);
+        }
         write_cmd_history(ini, &self.cmd_history);
         write_copy_history(ini, &self.copy_history);
         buttonbar::write(ini, &self.buttons, self.show_button_bar);
@@ -1062,6 +1088,16 @@ mod tests {
     }
 
     #[test]
+    fn adb_path_roundtrip_and_default_is_empty() {
+        let mut s = Settings::default();
+        assert!(s.adb.is_empty());
+        s.adb = r"C:\platform-tools\adb.exe".into();
+        let mut ini = Ini::new();
+        s.write_to(&mut ini);
+        assert_eq!(Settings::from_ini(&ini).adb, s.adb);
+    }
+
+    #[test]
     fn editor_roundtrip_and_blank_default() {
         let mut s = Settings::default();
         assert_eq!(s.editor, DEFAULT_EDITOR);
@@ -1069,6 +1105,8 @@ mod tests {
         let mut ini = Ini::new();
         s.write_to(&mut ini);
         assert_eq!(Settings::from_ini(&ini).editor, s.editor);
+        let old = Ini::parse("[Tools]\nEditor=notepad.exe\n");
+        assert_eq!(Settings::from_ini(&old).editor, DEFAULT_EDITOR);
         let blank = Ini::parse("[Tools]\nEditor=  \n");
         assert_eq!(Settings::from_ini(&blank).editor, DEFAULT_EDITOR);
     }

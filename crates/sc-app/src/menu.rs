@@ -71,9 +71,10 @@ pub enum Cmd {
     CopyToClipboard,
     PasteFromClipboard,
     Pack,
+    Hotkeys,
 }
 
-const ALL: [Cmd; 44] = [
+const ALL: [Cmd; 45] = [
     Cmd::Attributes,
     Cmd::Properties,
     Cmd::CalcSpace,
@@ -118,6 +119,7 @@ const ALL: [Cmd; 44] = [
     Cmd::CopyToClipboard,
     Cmd::PasteFromClipboard,
     Cmd::Pack,
+    Cmd::Hotkeys,
 ];
 
 impl Cmd {
@@ -224,6 +226,7 @@ const MENUS: &[(&str, &[Item])] = &[
     (
         "&Help",
         &[
+            C(Cmd::Hotkeys, "&Keyboard Shortcuts..."),
             C(Cmd::CheckUpdates, "Check for &Updates..."),
             C(Cmd::About, "&About\tF1"),
         ],
@@ -322,6 +325,7 @@ fn cmd_name(cmd: Cmd) -> &'static str {
         Cmd::CutToClipboard => "cm_CutToClipboard",
         Cmd::CopyToClipboard => "cm_CopyToClipboard",
         Cmd::PasteFromClipboard => "cm_PasteFromClipboard",
+        Cmd::Hotkeys => "cm_ShowHotkeys",
     }
 }
 

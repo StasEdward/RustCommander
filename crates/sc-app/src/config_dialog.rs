@@ -16,6 +16,7 @@ pub struct Values {
     pub theme_mode: ThemeMode,
     pub undocumented_dark_mode: bool,
     pub editor: String,
+    pub adb: String,
     pub show_hidden: bool,
     pub show_system: bool,
     pub special_folder_icons: bool,
@@ -147,6 +148,7 @@ mod tests {
             theme_mode: ThemeMode::System,
             undocumented_dark_mode: true,
             editor: "notepad.exe".into(),
+            adb: String::new(),
             show_hidden: false,
             show_system: false,
             special_folder_icons: false,
@@ -215,8 +217,9 @@ mod tests {
         assert_eq!(with(|v| v.fonts.list = FontSpec::parse("Arial,12")), look);
         assert_eq!(with(|v| v.colors.dark = vec![("Marked", 1)]), look);
         // Saved, nothing to redraw.
-        let saved_only: [fn(&mut Values); 3] = [
+        let saved_only: [fn(&mut Values); 4] = [
             |v| v.editor = "x".into(),
+            |v| v.adb = "x".into(),
             |v| v.undocumented_dark_mode = false,
             |v| v.check_updates = false,
         ];
