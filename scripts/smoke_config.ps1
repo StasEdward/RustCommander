@@ -134,7 +134,7 @@ try {
   Check 'the bar is there' ([W.U]::IsWindowVisible($bar)) 'True'
 
   Cmd $main 1028; $d = Dialog 'Configuration'; $list = Item $d 700
-  Check 'seven sections' ([int][W.U]::SendMessageW($list, 0x018B, [IntPtr]0, [IntPtr]0)) 7
+  Check 'eight sections' ([int][W.U]::SendMessageW($list, 0x018B, [IntPtr]0, [IntPtr]0)) 8
   Check 'it opens on Layout' (Section $d) 'Layout'
   Check 'Apply waits for a change' (CanApply $d) 'False'
   Check 'the focus is on the list' ([W.U]::Focus($d) -eq $list) 'True'
@@ -149,8 +149,9 @@ try {
   Check 'that page has the editor field' ((Item (Page $d) 740) -ne [IntPtr]::Zero) 'True'
   Shot $d 'operation'
   Key $list 0x28; Check 'Down: on to Edit/View' "$(Row $d) $(Section $d)" '5 Edit/View'
+  Key $list 0x28; Check 'Down: Hotkeys' (Section $d) 'Hotkeys'; Shot $d 'hotkeys'
   Key $list 0x28; Check 'Down: Updates' (Section $d) 'Updates'; Shot $d 'updates'
-  Key $list 0x26; Key $list 0x26; Check 'Up twice: the heading again, no bounce' "$(Row $d) $(Section $d)" '4 Edit/View'
+  Key $list 0x26; Key $list 0x26; Key $list 0x26; Check 'Up three times: the heading again, no bounce' "$(Row $d) $(Section $d)" '4 Edit/View'
   Key $list 0x26; Check 'Up: Color' (Section $d) 'Color'
   Key $list 0x24; Check 'Home: Layout' (Section $d) 'Layout'
 
@@ -206,7 +207,7 @@ try {
   Cmd $main 1028; $d = Dialog 'Configuration'; $list = Item $d 700
   Check 'it opens on the section it was closed on' "$(Row $d) $(Section $d)" '5 Edit/View'
   Check 'Enter kept the editor' (Field (Page $d) 740) 'write.exe'
-  Key $list 0x28; $pg = Page $d
+  Key $list 0x28; Key $list 0x28; $pg = Page $d
   Check 'updates are off' (Checked $pg 750) 'False'
   Label $pg 755; Check 'checked' (Checked $pg 750) 'True'
   # Esc typed in a control of a page is the frame's Cancel.

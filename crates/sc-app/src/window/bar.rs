@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::bar_icons::{self, ICON_SIZE, Loaded, OwnedIcon};
-use crate::menu::Internal;
+use crate::commands;
 use sc_core::buttonbar::{
     self, Action, BarButton, MAX_BUTTONS, Params, ShowMode, expand, expand_env, move_button,
     program_and_args,
@@ -675,13 +675,12 @@ impl MainWindow {
         let command = match button.action() {
             Action::Separator => return,
             Action::Internal(name) => {
-                match menu::internal(name) {
-                    Some(Internal::Menu(cmd)) => {
+                match commands::internal(name) {
+                    Some(what) => {
                         // The action works on the panel, so the panel has the focus.
                         self.activate(idx);
-                        self.on_menu(cmd);
+                        self.run_internal(idx, what);
                     }
-                    Some(Internal::Key(action)) => self.bar_action(action),
                     None => self.set_error(idx, format!("Unknown command: {name}")),
                 }
                 return;
@@ -923,7 +922,7 @@ impl MainWindow {
                 return;
             }
         };
-        let known = |c: &str| menu::internal(c).is_some();
+        let known = |c: &str| commands::internal(c).is_some();
         let import =
             buttonbar::import_tc(&text, tc.dir.as_deref(), &programs::is_file_path, &known);
         let found = import.buttons.len();

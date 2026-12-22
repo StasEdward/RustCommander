@@ -2,7 +2,7 @@
 //! knows it only through its `Page` entry. A new page is a new entry here (and, for a new
 //! section, one in `SECTIONS`).
 
-use super::{Section, Values, color_page, editor_from, font_page};
+use super::{Section, Values, color_page, editor_from, font_page, hotkey_page};
 use crate::copy_dialog::text_of;
 use crate::dialog::{BUTTON, EDIT, SS_NOTIFY, STATIC, TemplateItem, item_hwnd, set_item_text};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -57,7 +57,7 @@ pub(super) struct Page {
     pub message: Option<Handler>,
 }
 
-pub(super) const PAGES: [Page; 6] = [
+pub(super) const PAGES: [Page; 7] = [
     Page {
         section: Section::Layout,
         items: layout_items,
@@ -146,6 +146,23 @@ pub(super) const PAGES: [Page; 6] = [
         checks: &[],
         themed: &[(ID_EDITOR, Kind::Field), (ID_ADB, Kind::Field)],
         message: None,
+    },
+    Page {
+        section: Section::Hotkeys,
+        items: hotkey_page::items,
+        init: hotkey_page::init,
+        load: hotkey_page::load,
+        store: hotkey_page::store,
+        checks: &[],
+        themed: &[
+            (hotkey_page::ID_FIND, Kind::Field),
+            (hotkey_page::ID_COMMANDS, Kind::Button),
+            (hotkey_page::ID_KEY, Kind::Field),
+            (hotkey_page::ID_ASSIGN, Kind::Button),
+            (hotkey_page::ID_REMOVE, Kind::Button),
+            (hotkey_page::ID_DEFAULTS, Kind::Button),
+        ],
+        message: Some(hotkey_page::message),
     },
     Page {
         section: Section::Updates,
