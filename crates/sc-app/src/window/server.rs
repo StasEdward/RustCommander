@@ -520,7 +520,7 @@ impl MainWindow {
             state: EditState::Editing,
         });
         let hwnd_raw = self.hwnd().0 as isize;
-        edit_session::launch(editor.to_string(), temp, dir, move |exit| {
+        self.launch_editor(editor, temp, dir, move |exit| {
             post(hwnd_raw, WM_APP_EDIT_DONE, id as usize, exit as isize);
         });
         true

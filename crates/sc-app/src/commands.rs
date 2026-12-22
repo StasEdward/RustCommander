@@ -3,8 +3,8 @@
 
 use crate::cmdbar::{BUTTONS, BarAction};
 use crate::menu::{self, Cmd};
-use sc_core::hotkeys::Defaults;
-use std::sync::LazyLock;
+use sc_core::hotkeys::{Chord, Defaults, Found, Hotkeys, Keymap};
+use std::sync::{LazyLock, RwLock};
 
 /// Actions of a panel that are in no menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +40,7 @@ use Internal::{Key as K, List as L, Menu as M};
 /// Each command with its name (Total Commander's where it has the command, so that buttons
 /// imported from it work as they are) and its default keys, in the order of the Hotkeys page.
 /// Quit has no key here: Alt+F4 is Windows' own.
-const TABLE: [(Internal, &str, &str); 68] = [
+const TABLE: [(Internal, &str, &str); 69] = [
     (K(BarAction::View), "cm_List", "F3"),
     (K(BarAction::Edit), "cm_Edit", "F4"),
     (L(ListCmd::NewFile), "cm_EditNewFile", "Shift+F4"),
@@ -145,6 +145,7 @@ const TABLE: [(Internal, &str, &str); 68] = [
     (M(Cmd::SaveSettings), "cm_ConfigSaveSettings", ""),
     (M(Cmd::CheckUpdates), "cm_CheckForUpdates", ""),
     (M(Cmd::About), "cm_About", "F1"),
+    (M(Cmd::Hotkeys), "cm_ShowHotkeys", ""),
 ];
 
 /// The command `name` says (`cm_SearchFor`), in any case.
@@ -171,8 +172,126 @@ pub fn defaults() -> &'static Defaults {
     &LIST
 }
 
+// ----- the commands of the editors ----------------------------------------------------------
+//
+// The built-in editor has keys of its own, so that it may use the ones of the panels
+// (Ctrl+S, F3, Ctrl+H...) as well. Its commands are in the table of the Hotkeys page under
+// their names (`ed_Find`, `ed_Save`), and the window has a map of its own.
+
+const EDITOR_PREFIX: &str = "ed_";
+
+struct Group {
+    /// Name, default keys.
+    defaults: Vec<(&'static str, &'static str)>,
+    /// Name, label.
+    labels: Vec<(&'static str, &'static str)>,
+}
+
+fn group(defs: Vec<(&'static str, &'static str, &'static str)>) -> Group {
+    Group {
+        defaults: defs.iter().map(|d| (d.0, d.1)).collect(),
+        labels: defs.iter().map(|d| (d.0, d.2)).collect(),
+    }
+}
+
+static EDITOR: LazyLock<Group> = LazyLock::new(|| group(crate::editor::key_defs()));
+
+/// The commands of all windows, in the order of the Hotkeys page: the panels, the editor.
+pub fn all_defaults() -> &'static Defaults {
+    static LIST: LazyLock<Vec<(&str, &str)>> = LazyLock::new(|| {
+        let mut all = defaults().to_vec();
+        all.extend(&EDITOR.defaults);
+        all
+    });
+    &LIST
+}
+
+/// The commands whose keys must differ from each other, for the command `name`: those of
+/// its own window.
+pub fn scope_defaults(name: &str) -> &'static Defaults {
+    if name.starts_with(EDITOR_PREFIX) {
+        &EDITOR.defaults
+    } else {
+        defaults()
+    }
+}
+
+/// The keys of the editor, as Options has them.
+struct EditorMaps {
+    editor: Keymap,
+}
+
+static MAPS: RwLock<Option<EditorMaps>> = RwLock::new(None);
+
+/// Takes the keys of the editors over from the settings. Open windows use them at once.
+pub fn set_editor_keys(own: &Hotkeys) {
+    let maps = EditorMaps {
+        editor: Keymap::new(&EDITOR.defaults, own),
+    };
+    if let Ok(mut slot) = MAPS.write() {
+        *slot = Some(maps);
+    }
+}
+
+fn with_maps<T>(f: impl FnOnce(&EditorMaps) -> T) -> T {
+    if let Ok(slot) = MAPS.read()
+        && let Some(maps) = slot.as_ref()
+    {
+        return f(maps);
+    }
+    // Before the settings are known: the defaults.
+    f(&EditorMaps {
+        editor: Keymap::new(&EDITOR.defaults, &Hotkeys::default()),
+    })
+}
+
+/// What a key does in the editor.
+pub fn editor_find(chord: Chord) -> Found {
+    with_maps(|m| m.editor.find(chord))
+}
+
+fn keys_text(keys: &[Chord]) -> String {
+    let keys: Vec<String> = keys.iter().map(Chord::to_string).collect();
+    keys.join(", ")
+}
+
+/// The keys of an editor command, for its menu and hints; empty: none.
+pub fn editor_keys_text(name: &str) -> String {
+    with_maps(|m| keys_text(m.editor.keys(name)))
+}
+
+/// The rows of Help, Keyboard Shortcuts: area, keys, what they do. One for each command that
+/// has keys now, from the keys of the user.
+pub fn help_rows(panels: &Keymap, own: &Hotkeys) -> Vec<(String, String, String)> {
+    let editor = Keymap::new(&EDITOR.defaults, own);
+    let mut rows: Vec<(String, String, String)> = Vec::new();
+    let mut last = "";
+    for (name, _) in all_defaults() {
+        let (area, map) = if name.starts_with(EDITOR_PREFIX) {
+            ("Editor", &editor)
+        } else {
+            ("Panels", panels)
+        };
+        let keys: Vec<String> = map.keys(name).iter().map(Chord::to_string).collect();
+        if keys.is_empty() {
+            continue;
+        }
+        let action = label(name);
+        let action = action.split_once(": ").filter(|_| area != "Panels");
+        let action = action.map_or_else(|| label(name), |a| a.1.to_string());
+        let shown = if area == last { "" } else { area };
+        last = area;
+        rows.push((shown.to_string(), keys.join(" / "), action));
+    }
+    rows
+}
+
 /// A command as the user reads it.
 pub fn label(name: &str) -> String {
+    if name.starts_with(EDITOR_PREFIX) {
+        let label = EDITOR.labels.iter().find(|l| l.0 == name);
+        return format!("Editor: {}", label.map_or("", |l| l.1));
+    }
     match internal(name) {
         Some(M(cmd)) => menu::label(cmd),
         // The button has no room for the space.
@@ -325,5 +444,45 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn each_window_has_keys_of_its_own() {
+        let names: Vec<&str> = all_defaults().iter().map(|d| d.0).collect();
+        for (i, n) in names.iter().enumerate() {
+            assert!(!names[i + 1..].contains(n), "{n} twice");
+            assert!(!label(n).is_empty(), "{n} has no label");
+        }
+        let c = |s: &str| Chord::parse(s).unwrap();
+        let own = Hotkeys::default();
+        let panels = Keymap::new(scope_defaults("cm_Copy"), &own);
+        let editor = Keymap::new(scope_defaults("ed_Save"), &own);
+        // Ctrl+S: Quick filter in the panels, Save in the editor.
+        assert_eq!(panels.find(c("Ctrl+S")), Found::Command("cm_QuickFilter"));
+        assert_eq!(editor.find(c("Ctrl+S")), Found::Command("ed_Save"));
+    }
+
+    #[test]
+    fn a_key_given_in_the_editor_is_taken_from_the_editor_only() {
+        let c = |s: &str| Chord::parse(s).unwrap();
+        let mut own = Hotkeys::default();
+        own.assign(scope_defaults("ed_Find"), "ed_Find", c("Ctrl+D"));
+        let editor = Keymap::new(scope_defaults("ed_Find"), &own);
+        assert_eq!(editor.find(c("Ctrl+D")), Found::Command("ed_Find"));
+        assert!(
+            editor.keys("ed_Duplicate").is_empty(),
+            "taken from the line command"
+        );
+        // The panels and their keys are as they were.
+        let panels = Keymap::new(defaults(), &own);
+        assert_eq!(panels.find(c("Ctrl+L")), Found::Command("cm_GetFileSpace"));
+        // It is kept in the settings file and read back.
+        let mut ini = sc_core::ini::Ini::new();
+        own.write(&mut ini);
+        let back = Hotkeys::read(&ini);
+        assert_eq!(
+            Keymap::new(scope_defaults("ed_Find"), &back).find(c("Ctrl+D")),
+            Found::Command("ed_Find")
+        );
     }
 }

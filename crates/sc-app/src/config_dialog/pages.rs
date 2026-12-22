@@ -123,7 +123,11 @@ pub(super) const PAGES: [Page; 7] = [
         items: edit_view_items,
         init: |p| {
             set_item_text(p, ID_L_EDITOR, "F4 editor:");
-            set_item_text(p, ID_N_EDITOR, "The editor gets the file path in quotes.");
+            set_item_text(
+                p,
+                ID_N_EDITOR,
+                "builtin: the editor of the program. Or a program, which gets the file path in quotes.",
+            );
             set_item_text(p, ID_L_ADB, "adb.exe:");
             set_item_text(
                 p,

@@ -336,8 +336,20 @@ pub struct Settings {
     pub hotkeys: Hotkeys,
 }
 
-/// Default F4 editor: present on every Windows 10/11.
-pub const DEFAULT_EDITOR: &str = "notepad.exe";
+/// The value of the editor setting that means the editor of the program itself.
+pub const BUILTIN_EDITOR: &str = "builtin";
+
+/// Default F4 editor: the one of the program.
+pub const DEFAULT_EDITOR: &str = BUILTIN_EDITOR;
+
+/// The editor that does not need a program of the system: used where the built-in one
+/// cannot take a file (binary, very large).
+pub const FALLBACK_EDITOR: &str = "notepad.exe";
+
+/// The setting names the built-in editor.
+pub fn is_builtin_editor(editor: &str) -> bool {
+    editor.trim().eq_ignore_ascii_case(BUILTIN_EDITOR)
+}
 
 impl Default for Settings {
     fn default() -> Self {
@@ -1111,6 +1123,9 @@ mod tests {
         let mut ini = Ini::new();
         s.write_to(&mut ini);
         assert_eq!(Settings::from_ini(&ini).editor, s.editor);
+        // Notepad chosen by name stays Notepad; only a blank value means the default.
+        let old = Ini::parse("[Tools]\nEditor=notepad.exe\n");
+        assert_eq!(Settings::from_ini(&old).editor, "notepad.exe");
         let blank = Ini::parse("[Tools]\nEditor=  \n");
         assert_eq!(Settings::from_ini(&blank).editor, DEFAULT_EDITOR);
     }

@@ -999,6 +999,7 @@ pub fn run() -> Result<()> {
     let (job_tx, job_rx) = channel();
     let theme = Theme::styled(is_dark, system_dpi, &settings.fonts, &settings.colors);
     let keymap = Keymap::new(commands::defaults(), &settings.hotkeys);
+    commands::set_editor_keys(&settings.hotkeys);
     let state = Box::new(MainWindow {
         hwnd: Cell::new(HWND::default()),
         keymap: RefCell::new(keymap),
@@ -1193,7 +1194,10 @@ pub fn run() -> Result<()> {
     unsafe {
         // GetMessageW returns -1 on error; treat it like WM_QUIT.
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            if search::is_dialog_message(&msg) || copy_window::is_dialog_message(&msg) {
+            if search::is_dialog_message(&msg)
+                || copy_window::is_dialog_message(&msg)
+                || crate::editor::is_dialog_message(&msg)
+            {
                 continue;
             }
             let _ = TranslateMessage(&msg);
@@ -3339,7 +3343,7 @@ impl MainWindow {
             state: EditState::Editing,
         });
         let hwnd_raw = self.hwnd().0 as isize;
-        edit_session::launch(editor.to_string(), path, dir, move |exit| {
+        self.launch_editor(editor, path, dir, move |exit| {
             post(hwnd_raw, WM_APP_EDIT_DONE, id as usize, exit as isize);
         });
         true
@@ -3940,11 +3944,7 @@ impl MainWindow {
                     shell_open(path.clone(), dir.unwrap_or_else(|| path.clone()))
                 }
                 OpenKind::View => {
-                    let result = {
-                        let theme = self.theme.borrow();
-                        viewer::open(self.hwnd(), &path, &theme, &self.dark)
-                    };
-                    if let Err(msg) = result {
+                    if let Err(msg) = self.view_file(&path) {
                         self.set_error(idx, format!("Cannot view {shown}: {msg}"));
                     }
                 }
@@ -3954,7 +3954,7 @@ impl MainWindow {
                         continue;
                     }
                     if !self.edit_from_archive(idx, &editor, &path, dir.clone(), &done.inner) {
-                        run_program(editor, format!("\"{path}\""), dir);
+                        self.run_editor(editor, &path, dir);
                         self.set_error(idx, "Edited copy is not saved into the archive".into());
                     }
                 }
@@ -4950,11 +4950,7 @@ impl MainWindow {
             self.calc_dir_sizes(idx, Some(vec![name]));
             return;
         }
-        let result = {
-            let theme = self.theme.borrow();
-            viewer::open(self.hwnd(), &path, &theme, &self.dark)
-        };
-        if let Err(msg) = result {
+        if let Err(msg) = self.view_file(&path) {
             self.set_error(idx, format!("Cannot view {path}: {msg}"));
         }
     }
@@ -4978,11 +4974,92 @@ impl MainWindow {
         self.open_in_editor(&path);
     }
 
-    /// Opens the file at `path` in the configured editor (Notepad by default).
+    /// Opens the file at `path` in the configured editor (the built-in one by default).
     fn open_in_editor(&self, path: &WPath) {
         let editor = self.settings.borrow().editor.clone();
         let dir = path.parent().map(|(d, _)| d);
+        self.run_editor(editor, path, dir);
+    }
+
+    /// F3: the built-in viewer with the colors of the language for a text file; the
+    /// memory-mapped viewer (hex, very large files, Markdown rendered) for the rest.
+    pub(super) fn view_file(&self, path: &WPath) -> std::result::Result<(), String> {
+        let theme = self.theme.borrow();
+        let lower = path.to_string().to_ascii_lowercase();
+        let markdown = lower.ends_with(".md") || lower.ends_with(".markdown");
+        if !markdown {
+            match crate::editor::open(self.hwnd(), path, crate::editor::Mode::View, &theme, None) {
+                Ok(()) => return Ok(()),
+                Err(crate::editor::Refusal::Unsuitable) => {}
+                Err(crate::editor::Refusal::Failed(why)) => return Err(why),
+            }
+        }
+        viewer::open(self.hwnd(), path, &theme, &self.dark)
+    }
+
+    /// Starts `editor` on `path` with nothing to wait for: the built-in editor, or the
+    /// program (which the built-in one also falls back to for what it cannot take).
+    pub(super) fn run_editor(&self, editor: String, path: &WPath, dir: Option<WPath>) {
+        if sc_core::settings::is_builtin_editor(&editor) {
+            let theme = self.theme.borrow();
+            match crate::editor::open(self.hwnd(), path, crate::editor::Mode::Edit, &theme, None) {
+                Ok(()) => return,
+                Err(crate::editor::Refusal::Unsuitable) => {}
+                Err(crate::editor::Refusal::Failed(why)) => {
+                    drop(theme);
+                    self.set_error(self.active.get(), format!("Cannot edit {path}: {why}"));
+                    return;
+                }
+            }
+            drop(theme);
+            run_program(
+                sc_core::settings::FALLBACK_EDITOR.to_string(),
+                format!("\"{path}\""),
+                dir,
+            );
+            return;
+        }
         run_program(editor, format!("\"{path}\""), dir);
+    }
+
+    /// Starts `editor` on the temporary copy `path` of a file of an archive or a server,
+    /// and calls `done` when it has ended (the user closed the window, or the program
+    /// ended: see `edit_session`).
+    pub(super) fn launch_editor(
+        &self,
+        editor: &str,
+        path: &WPath,
+        dir: Option<WPath>,
+        done: impl FnOnce(Exit) + Send + 'static,
+    ) {
+        if !sc_core::settings::is_builtin_editor(editor) {
+            edit_session::launch(editor.to_string(), path, dir, done);
+            return;
+        }
+        // Handed to the window; taken back if the window is refused.
+        let done = std::rc::Rc::new(RefCell::new(Some(done)));
+        let theirs = done.clone();
+        let on_close: Box<dyn FnOnce()> = Box::new(move || {
+            if let Some(done) = theirs.borrow_mut().take() {
+                done(Exit::Later);
+            }
+        });
+        let opened = {
+            let theme = self.theme.borrow();
+            crate::editor::open(
+                self.hwnd(),
+                path,
+                crate::editor::Mode::Edit,
+                &theme,
+                Some(on_close),
+            )
+        };
+        if opened.is_err() {
+            let fallback = sc_core::settings::FALLBACK_EDITOR.to_string();
+            if let Some(done) = done.borrow_mut().take() {
+                edit_session::launch(fallback, path, dir, done);
+            }
+        }
     }
 
     /// Shift+F4: asks for a file name and opens that file of the panel's folder in the
@@ -5170,6 +5247,17 @@ impl MainWindow {
                 self.invalidate_chrome(idx);
             }
         }
+    }
+
+    /// Help > Keyboard Shortcuts: the table of hotkeys.
+    fn show_hotkeys(&self) {
+        let colors = self.dialog_colors();
+        // No borrow is held: the dialog's modal loop re-enters our window procedure.
+        let rows = {
+            let own = self.settings.borrow().hotkeys.clone();
+            commands::help_rows(&self.keymap.borrow(), &own)
+        };
+        crate::hotkeys_dialog::show(self.hwnd(), &self.dark, colors, rows);
     }
 
     fn show_about(&self) {
@@ -7617,6 +7705,7 @@ impl MainWindow {
     /// Takes the keys over from the settings: the panels, the menus and the bottom row.
     fn hotkeys_changed(&self) {
         let map = Keymap::new(commands::defaults(), &self.settings.borrow().hotkeys);
+        commands::set_editor_keys(&self.settings.borrow().hotkeys);
         // SAFETY: valid HWND.
         let bar = unsafe { GetMenu(self.hwnd()) };
         if !bar.is_invalid() {
@@ -7726,6 +7815,7 @@ impl MainWindow {
                 self.save_settings_soon(); // a failure is shown when it is known
             }
             Cmd::About => self.show_about(),
+            Cmd::Hotkeys => self.show_hotkeys(),
             Cmd::CheckUpdates => self.check_for_updates(true),
             Cmd::CompareFolders => self.toggle_compare(idx),
             Cmd::SyncFolders => self.start_sync(idx),
