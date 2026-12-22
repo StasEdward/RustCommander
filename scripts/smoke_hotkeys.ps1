@@ -261,7 +261,9 @@ try {
   $l2 = [W.U]::FindWindowExW($main, $l1, 'SysListView32', $N)
   $other = Rows $l2; Held $l1 0x54 ($Ctrl, $Shift); Start-Sleep -Milliseconds 600
   Check 'Ctrl+Shift+T: the other panel shows this folder' "$($other -ne (Rows $l1)) $((Rows $l2) -eq (Rows $l1))" 'True True'
+  [void][W.U]::SendMessageW($l1, 0x101E, [IntPtr]0, [IntPtr]333)
   $w = Width $l1; Held $l1 0x6B @($Ctrl); Check 'Ctrl+Num + leaves the columns alone' (Width $l1) $w
+  Held $l1 0x6B ($Ctrl, $Shift); Check 'and with Shift too' (Width $l1) $w
 
   # Back to the defaults.
   OpenPage; Push $pg 785; Push $d 1; Start-Sleep -Milliseconds 700

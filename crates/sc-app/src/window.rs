@@ -107,7 +107,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetDoubleClickTime, GetFocus, GetKeyState, GetKeyboardState, ReleaseCapture, SetCapture,
-    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, ToUnicode, TrackMouseEvent, VIRTUAL_KEY, VK_BACK,
+    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, ToUnicode, TrackMouseEvent, VIRTUAL_KEY, VK_ADD, VK_BACK,
     VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F1, VK_F10, VK_F24, VK_INSERT, VK_LCONTROL, VK_LMENU,
     VK_MENU, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
@@ -4743,8 +4743,9 @@ impl MainWindow {
                 }
                 false
             }
-            // The other keys are the user's to choose.
-            _ => self.run_hotkey(idx, chord),
+            // The other keys are the user's to choose. Ctrl+Num +, also with Shift, never gets
+            // to the list control, which would fit the widths of the columns.
+            _ => self.run_hotkey(idx, chord) || (ctrl && vk == VK_ADD),
         }
     }
 

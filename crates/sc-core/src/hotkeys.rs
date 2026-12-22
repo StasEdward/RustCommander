@@ -203,19 +203,29 @@ fn read_keys(text: &str) -> Vec<Chord> {
 pub struct Hotkeys {
     /// In the order of the file. Commands that are not known stay, and do nothing.
     lines: Vec<(String, Vec<Chord>)>,
+    /// Lines with text that cannot be used, as they are in the file: a newer version may know
+    /// it, and a slip of the pen can be put right. Each stays until its command changes.
+    kept: Vec<(String, String)>,
 }
 
 impl Hotkeys {
     /// A line that names keys of which none can be used is as if it were not there; an empty
     /// one says that the command has no keys.
     pub fn read(ini: &Ini) -> Hotkeys {
-        let lines = ini.entries(SECTION).into_iter().filter_map(|(name, text)| {
+        let mut own = Hotkeys::default();
+        for (name, text) in ini.entries(SECTION) {
             let keys = read_keys(text);
-            (!keys.is_empty() || text.trim().is_empty()).then(|| (name.to_string(), keys))
-        });
-        Hotkeys {
-            lines: lines.collect(),
+            let named = text
+                .split(SEPARATOR.trim())
+                .filter(|k| !k.trim().is_empty());
+            if named.count() != keys.len() {
+                own.kept.push((name.to_string(), text.to_string()));
+            }
+            if !keys.is_empty() || text.trim().is_empty() {
+                own.lines.push((name.to_string(), keys));
+            }
         }
+        own
     }
 
     /// Replaces the section; with nothing changed there is none.
@@ -224,6 +234,12 @@ impl Hotkeys {
         for (name, keys) in &self.lines {
             let keys: Vec<String> = keys.iter().map(Chord::to_string).collect();
             ini.set(SECTION, name, &keys.join(SEPARATOR));
+        }
+        for (name, text) in &self.kept {
+            // Not when `settle` took a key from the line.
+            if self.line(name).is_none_or(|keys| *keys == read_keys(text)) {
+                ini.set(SECTION, name, text);
+            }
         }
     }
 
@@ -264,6 +280,7 @@ impl Hotkeys {
 
     /// The keys of a command from now on. The same as its default ones: no line.
     fn set(&mut self, defaults: &Defaults, name: &str, keys: Vec<Chord>) {
+        self.kept.retain(|k| !k.0.eq_ignore_ascii_case(name));
         let default = defaults.iter().find(|d| d.0.eq_ignore_ascii_case(name));
         let default = default.map_or_else(Vec::new, |d| read_keys(d.1));
         let same = keys.len() == default.len() && keys.iter().all(|k| default.contains(k));
@@ -396,6 +413,30 @@ mod tests {
         for s in ["", "Ctrl", "Ctrl+", "F25", "Hyper+A", "Ctrl+Ctrl+A"] {
             assert_eq!(Chord::parse(s), None, "{s}");
         }
+    }
+
+    #[test]
+    fn text_that_cannot_be_read_stays_in_the_file() {
+        let saved = |own: &Hotkeys| {
+            let mut ini = Ini::default();
+            own.write(&mut ini);
+            let text = |name| ini.get("Hotkeys", name).map(str::to_string);
+            ["cm_Future", "cm_Copy", "cm_Delete"].map(text)
+        };
+        let some = |s: &str| Some(s.to_string());
+        let mut own =
+            from("[Hotkeys]\ncm_Future=Win+F5\ncm_Copy=F9 | Crtl+F5\ncm_Delete=nonsense\n");
+        let all = [some("Win+F5"), some("F9 | Crtl+F5"), some("nonsense")];
+        assert_eq!(saved(&own), all);
+        // Another command changes: the lines are as they were.
+        own.assign(D, "cm_MatchSrc", c("F11"));
+        assert_eq!(saved(&own), all);
+        // Its own keys change: the line is written anew, or goes.
+        own.assign(D, "cm_Copy", c("F12"));
+        own.remove(D, "cm_Delete", c("Del"));
+        assert_eq!(saved(&own), [some("Win+F5"), some("F9 | F12"), some("F8")]);
+        own.assign(D, "cm_Delete", c("Del"));
+        assert_eq!(saved(&own), [some("Win+F5"), some("F9 | F12"), None]);
     }
 
     #[test]
