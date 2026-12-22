@@ -164,7 +164,6 @@ pub fn name_of(what: Internal) -> &'static str {
 }
 
 /// The names and default keys, for `sc_core::hotkeys`.
-#[allow(dead_code)] // until the Hotkeys page is there
 pub fn defaults() -> &'static Defaults {
     static LIST: LazyLock<Vec<(&str, &str)>> =
         LazyLock::new(|| TABLE.iter().map(|e| (e.1, e.2)).collect());
@@ -179,7 +178,7 @@ pub fn label(name: &str) -> String {
         Some(K(action)) => {
             let button = BUTTONS.iter().find(|b| b.1 == action);
             let text = button.map_or("", |b| b.0);
-            text.split_once(' ').map_or(text, |t| t.1).to_string()
+            text.to_string()
         }
         Some(L(cmd)) => list_label(cmd).to_string(),
         None => String::new(),

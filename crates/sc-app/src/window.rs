@@ -25,7 +25,7 @@ use crate::archive_temp;
 use crate::bar_dialog;
 use crate::caption;
 use crate::cmdbar::{self, BUTTONS, BarAction};
-use crate::commands::{Internal, ListCmd};
+use crate::commands::{self, Internal, ListCmd};
 use crate::copy_dialog::{self, folder_text};
 use crate::copy_window;
 use crate::crash;
@@ -57,6 +57,7 @@ use sc_core::copy::{
 use sc_core::dirsize::{SizeEvent, SizeRequest, spawn_sizes};
 use sc_core::entry::Entry;
 use sc_core::format::{group_thousands, short_size};
+use sc_core::hotkeys::{Chord, Found, Keymap};
 use sc_core::listing::{ListEvent, ListRequest, spawn_listing};
 use sc_core::mask::MaskSet;
 use sc_core::panel::{PanelModel, Row};
@@ -106,11 +107,9 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetDoubleClickTime, GetFocus, GetKeyState, GetKeyboardState, ReleaseCapture, SetCapture,
-    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, ToUnicode, TrackMouseEvent, VIRTUAL_KEY, VK_ADD, VK_APPS,
-    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6,
-    VK_F7, VK_F8, VK_F10, VK_F11, VK_F12, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_MENU,
-    VK_MULTIPLY, VK_NEXT, VK_OEM_5, VK_OEM_COMMA, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT,
-    VK_RMENU, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
+    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, ToUnicode, TrackMouseEvent, VIRTUAL_KEY, VK_BACK,
+    VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F1, VK_F10, VK_F24, VK_INSERT, VK_LCONTROL, VK_LMENU,
+    VK_MENU, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     DLLVERSIONINFO, DefSubclassProc, RemoveWindowSubclass, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC,
@@ -647,6 +646,8 @@ struct OpDone {
 struct MainWindow {
     hwnd: Cell<HWND>,
     settings: RefCell<Settings>,
+    /// Which key runs which command: the defaults and the changes in `settings`.
+    keymap: RefCell<Keymap>,
     settings_location: Option<SettingsLocation>,
     /// What went wrong reading or saving the settings, for the About box.
     settings_error: RefCell<Option<String>>,
@@ -982,8 +983,10 @@ pub fn run() -> Result<()> {
     let (info_tx, info_rx) = channel();
     let (job_tx, job_rx) = channel();
     let theme = Theme::styled(is_dark, system_dpi, &settings.fonts, &settings.colors);
+    let keymap = Keymap::new(commands::defaults(), &settings.hotkeys);
     let state = Box::new(MainWindow {
         hwnd: Cell::new(HWND::default()),
+        keymap: RefCell::new(keymap),
         settings: RefCell::new(settings),
         settings_location,
         settings_error: RefCell::new(settings_error),
@@ -1079,6 +1082,7 @@ pub fn run() -> Result<()> {
     };
     // Owned by the window once created (destroyed with it).
     let main_menu = menu::build()?;
+    menu::show_keys(main_menu, &state.keymap.borrow());
     // Ownership goes to the window for its lifetime and comes back after the loop.
     // While the window lives, the state is only accessed through shared references.
     let state_ptr: *const MainWindow = Box::into_raw(state);
@@ -4669,96 +4673,60 @@ impl MainWindow {
                 _ => {}
             }
         }
+        let chord = Chord {
+            ctrl,
+            alt,
+            shift,
+            vk: vk.0,
+        };
         match vk {
-            _ if ctrl && alt && !shift && is_char_key(vk) => {
-                if !self.quick_search_key(idx, vk) {
-                    return false;
-                }
+            _ if ctrl && alt && !shift && is_char_key(vk) => self.quick_search_key(idx, vk),
+            VK_TAB if plain => {
+                self.activate(1 - idx);
+                true
             }
-            _ if ctrl && !alt && vk.0 == u16::from(b'S') => {
-                let on = self.panels[idx].st().filter_mode;
-                if on {
-                    // Second Ctrl+S: stop typing into the filter, keep it applied.
-                    self.panels[idx].st_mut().filter_mode = false;
-                    self.invalidate_chrome(idx);
-                } else {
-                    let text = self.panels[idx].st().model.filter_text().to_string();
-                    self.set_filter(idx, Some(text));
-                }
-            }
-            VK_OEM_COMMA if ctrl && !alt => self.show_settings(),
-            VK_RETURN if alt && shift && !ctrl => self.calc_dir_sizes(idx, None),
-            VK_F3 if plain && !shift => self.view_cursor(idx),
-            VK_F4 if plain && !shift => self.edit_cursor(idx),
-            VK_F4 if plain && shift => self.new_file(idx),
-            VK_TAB if plain => self.activate(1 - idx),
-            VK_TAB if ctrl && !alt => self.cycle_tab(idx, shift),
-            VK_LEFT if alt && !ctrl => self.history_step(idx, false),
-            VK_RIGHT if alt && !ctrl => self.history_step(idx, true),
-            _ if ctrl && !alt && vk.0 == u16::from(b'T') => self.new_tab(idx),
-            _ if ctrl && !alt && vk.0 == u16::from(b'W') => {
-                self.close_tab(idx, self.panels[idx].active_tab.get())
-            }
-            VK_RETURN if ctrl && !alt => self.cmd_insert_cursor(idx, shift),
-            VK_RETURN if alt && !shift && !ctrl => self.on_menu(Cmd::Properties),
-            VK_SPACE if plain && !self.cmd_text().is_empty() => self.cmd_type_char(u16::from(b' ')),
-            VK_BACK if plain && !self.cmd_text().is_empty() => {
-                let mut text = self.cmd_text();
-                text.pop();
-                cmdbar::set_text(self.combo.get(), &text);
-            }
-            _ if ctrl && !alt && vk.0 == u16::from(b'L') => self.on_menu(Cmd::CalcSpace),
-            _ if ctrl && !alt && vk.0 == u16::from(b'U') => self.on_menu(Cmd::SwapPanels),
-            _ if ctrl && !alt && vk.0 == u16::from(b'H') => self.on_menu(Cmd::HiddenFiles),
-            VK_F3 if ctrl && !alt && !shift => self.on_menu(Cmd::SortName),
-            VK_F3 if ctrl && !alt && shift => self.compare_files(idx),
-            VK_F4 if ctrl && !alt && !shift => self.on_menu(Cmd::SortExt),
-            VK_F5 if ctrl && !alt && !shift => self.on_menu(Cmd::SortDate),
-            VK_F6 if ctrl && !alt && !shift => self.on_menu(Cmd::SortSize),
-            VK_ADD if ctrl && !alt => self.change_marks(idx, |m| m.mark_all(true)),
-            VK_SUBTRACT if ctrl && !alt => self.change_marks(idx, |m| m.unmark_all()),
-            VK_ADD if alt && !ctrl => self.on_menu(Cmd::SelectSameExt),
-            // TC: with text in the command line, Enter in the panel runs it.
-            VK_RETURN if !alt && !self.cmd_text().trim().is_empty() => {
+            VK_RETURN if plain => {
+                // TC: with text in the command line, Enter in the panel runs it.
                 let line = self.cmd_text();
-                self.run_command(&line, shift);
+                if line.trim().is_empty() {
+                    self.open_cursor(idx);
+                } else {
+                    self.run_command(&line, shift);
+                }
+                true
             }
-            VK_DOWN if ctrl && !alt && !shift => {
-                // TC: Ctrl+Down opens the command line history.
-                self.focus_cmd_line();
-                cmdbar::show_dropdown(self.combo.get());
+            VK_SPACE if plain && !self.cmd_text().is_empty() => {
+                self.cmd_type_char(u16::from(b' '));
+                true
+            }
+            VK_SPACE if plain => {
+                if let Some(row) = listview::cursor(list) {
+                    self.toggle_mark(idx, row);
+                }
+                true
+            }
+            VK_BACK if plain => {
+                let mut text = self.cmd_text();
+                if text.pop().is_some() {
+                    cmdbar::set_text(self.combo.get(), &text);
+                } else {
+                    self.go_up(idx);
+                }
+                true
             }
             VK_ESCAPE if plain && !shift && self.opening.borrow()[idx].is_some() => {
                 self.cancel_opening(idx);
+                true
             }
             VK_ESCAPE if plain && !shift && self.sync_run.borrow().is_some() => {
                 self.cancel_sync(idx);
+                true
             }
             VK_ESCAPE if plain && !shift && !self.cmd_text().is_empty() => {
-                cmdbar::set_text(self.combo.get(), "")
+                cmdbar::set_text(self.combo.get(), "");
+                true
             }
-            VK_RETURN if !alt => self.open_cursor(idx),
-            VK_BACK if !alt => self.go_up(idx),
-            VK_PRIOR if ctrl => self.go_up(idx),
-            VK_NEXT if ctrl && !shift && !alt => self.enter_archive_by_content(idx),
-            VK_OEM_5 if ctrl => self.go_root(idx),
-            VK_F1 if alt => self.drive_menu(0),
-            VK_F2 if shift && !ctrl && !alt => self.toggle_compare(idx),
-            VK_F2 if shift && ctrl && !alt => self.start_sync(idx),
-            VK_F2 if alt => self.drive_menu(1),
-            VK_F1 => self.show_about(),
-            VK_F5 if plain && !shift => self.copy_or_move(idx, false),
-            VK_F5 if alt && !ctrl && !shift => self.pack(idx),
-            VK_F6 if plain && shift => self.rename(idx),
-            VK_F6 if plain => self.copy_or_move(idx, true),
-            VK_F7 if alt && !ctrl && !shift => self.open_search(idx),
-            VK_F7 if plain && !shift => self.new_folder(idx),
-            VK_F8 | VK_DELETE if plain => self.delete(idx, shift),
-            VK_F10 if plain && shift => self.context_menu_at_cursor(idx),
-            VK_F11 if plain && !shift => self.open_shell(idx, false),
-            VK_F12 if plain && !shift => self.open_shell(idx, true),
-            VK_APPS => self.context_menu_at_cursor(idx),
-            VK_INSERT if plain => {
+            VK_INSERT if plain && !shift => {
                 if let Some(row) = listview::cursor(list) {
                     self.toggle_mark(idx, row);
                     let count = self.panels[idx].st().model.row_count();
@@ -4766,40 +4734,35 @@ impl MainWindow {
                         listview::set_cursor(list, row + 1);
                     }
                 }
-            }
-            VK_SPACE if plain => {
-                if let Some(row) = listview::cursor(list) {
-                    self.toggle_mark(idx, row);
-                }
+                true
             }
             // Shift+Up/Down marks the row being left; the list view then moves the cursor.
             VK_UP | VK_DOWN if shift && plain => {
                 if let Some(row) = listview::cursor(list) {
                     self.toggle_mark(idx, row);
                 }
-                return false;
+                false
             }
-            VK_ADD if plain => self.select_group(idx, true),
-            VK_SUBTRACT if plain => self.select_group(idx, false),
-            VK_MULTIPLY if plain => self.change_marks(idx, |m| m.invert_marks()),
-            _ if ctrl && !alt && vk.0 == u16::from(b'A') => {
-                self.change_marks(idx, |m| m.mark_all(true))
-            }
-            _ if ctrl && !alt && vk.0 == u16::from(b'R') => self.reread(idx),
-            // Files through the system clipboard (the command line, the viewer and the
-            // terminal keep their own text Ctrl+C / Ctrl+V: these keys reach only a list).
-            _ if ctrl && !alt && !shift && vk.0 == u16::from(b'C') => {
-                self.copy_to_clipboard(idx, false)
-            }
-            _ if ctrl && !alt && !shift && vk.0 == u16::from(b'X') => {
-                self.copy_to_clipboard(idx, true)
-            }
-            _ if ctrl && !alt && !shift && vk.0 == u16::from(b'V') => {
-                self.paste_from_clipboard(idx)
-            }
-            _ => return false,
+            // The other keys are the user's to choose.
+            _ => self.run_hotkey(idx, chord),
         }
-        true
+    }
+
+    /// Runs the command that has the key. Returns true if the key is a hotkey, also one
+    /// that was taken off: the control must not do something of its own with it.
+    fn run_hotkey(&self, idx: usize, chord: Chord) -> bool {
+        // The borrow ends here: the command may open the configuration window.
+        let found = self.keymap.borrow().find(chord);
+        match found {
+            Found::Command(name) => {
+                if let Some(what) = commands::internal(name) {
+                    self.run_internal(idx, what);
+                }
+                true
+            }
+            Found::Freed => true,
+            Found::None => false,
+        }
     }
 
     fn toggle_mark(&self, idx: usize, row: usize) {
@@ -7415,12 +7378,21 @@ impl MainWindow {
                 self.activate(idx);
                 true
             }
-            // F-keys act on the active panel, like in the file list (F4 would otherwise
-            // open the dropdown). Alt+F4 is left to the system.
-            VK_F3 | VK_F5 | VK_F6 | VK_F7 | VK_F8 | VK_F11 | VK_F12 if !ctrl => {
-                self.on_list_key(idx, vk, alt)
+            // F-keys act on the active panel, like in the file list; F10 opens the menu or, with
+            // Shift, the menu of the edit box. Alt+F4 is no hotkey: it is left to the system.
+            _ if !ctrl && vk != VK_F10 && (VK_F1.0..=VK_F24.0).contains(&vk.0) => {
+                let shift = key_down(VK_SHIFT);
+                let vk = vk.0;
+                self.run_hotkey(
+                    idx,
+                    Chord {
+                        ctrl,
+                        alt,
+                        shift,
+                        vk,
+                    },
+                )
             }
-            VK_F4 if !alt && !ctrl => self.on_list_key(idx, vk, false),
             _ => false,
         }
     }
@@ -7548,6 +7520,19 @@ impl MainWindow {
     fn dark_menu_bar(&self) -> bool {
         self.dark.undoc_status() != UndocStatus::DisabledInSettings
             && self.theme.try_borrow().is_ok_and(|t| t.is_dark)
+    }
+
+    /// Takes the keys over from the settings: the panels, the menus and the bottom row.
+    #[allow(dead_code)] // until the Hotkeys page is there
+    fn hotkeys_changed(&self) {
+        let map = Keymap::new(commands::defaults(), &self.settings.borrow().hotkeys);
+        // SAFETY: valid HWND.
+        let bar = unsafe { GetMenu(self.hwnd()) };
+        if !bar.is_invalid() {
+            menu::show_keys(bar, &map);
+        }
+        *self.keymap.borrow_mut() = map;
+        self.invalidate_buttons();
     }
 
     fn update_menu_checks(&self) {
@@ -8358,6 +8343,7 @@ impl MainWindow {
                 cmdbar::paint_buttons(
                     hdc,
                     self.button_row.get(),
+                    &cmdbar::labels(&self.keymap.borrow()),
                     &theme,
                     self.hot_button.get(),
                     self.pressed_button.get(),
