@@ -59,6 +59,8 @@ mod pack_dialog;
 #[cfg(windows)]
 mod programs;
 #[cfg(windows)]
+mod save;
+#[cfg(windows)]
 mod search;
 #[cfg(windows)]
 mod server_dialog;

@@ -678,7 +678,7 @@ impl HexEdit {
                 return false;
             }
         };
-        match crate::editor::write_file(&self.path.borrow(), &bytes) {
+        match crate::save::save(&self.path.borrow(), &bytes) {
             Ok(()) => {
                 self.saved_at.set(self.undo.borrow().len());
                 self.patched.borrow_mut().clear();
@@ -748,7 +748,7 @@ impl HexEdit {
                 return;
             }
         };
-        if let Err(e) = crate::editor::write_file(&target, &bytes) {
+        if let Err(e) = crate::save::save(&target, &bytes) {
             self.report(hwnd, &format!("The file was not saved: {e}"));
             return;
         }
