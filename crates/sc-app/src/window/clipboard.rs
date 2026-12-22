@@ -64,9 +64,9 @@ impl MainWindow {
             };
             (target, st.archive.is_some())
         };
-        // Into an archive only a zip can take them (as with a drop).
-        if other_archive && self.zip_panel(idx).is_none() {
-            self.set_error(idx, only_zip_text());
+        // A RAR cannot take them (as with a drop).
+        if other_archive && self.writable_panel(idx).is_none() {
+            self.set_error(idx, self.not_writable_text(idx));
             return;
         }
         let clip = match clipboard::files() {

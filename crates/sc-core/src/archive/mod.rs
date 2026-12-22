@@ -11,14 +11,13 @@ pub mod pack;
 mod rar_extract;
 mod rar_reader;
 mod sevenz_reader;
-#[allow(dead_code)] // until `write` is in
 mod sevenz_write;
 mod streams;
 mod swap;
 mod tar_raw;
 mod tar_reader;
-#[allow(dead_code)] // until `write` is in
 mod tar_write;
+pub mod write;
 mod zip_reader;
 pub mod zip_write;
 
@@ -185,7 +184,7 @@ pub fn error_text(hr: i32) -> Option<&'static str> {
         E_UNSUPPORTED => "The archive uses a compression method that is not supported",
         E_ENCRYPTED => "This kind of encryption is not supported",
         E_DAMAGED => "The archive is damaged",
-        E_READ_ONLY => "Archives are read-only",
+        E_READ_ONLY => "RAR archives are read-only",
         E_CHANGED => "The archive changed on disk; open it again",
         E_DUPLICATE_NAMES => {
             "The archive has several entries with this name (or names differing only in case); it was not changed"

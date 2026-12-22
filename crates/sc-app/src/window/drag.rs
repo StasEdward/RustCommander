@@ -453,7 +453,7 @@ impl MainWindow {
 
     /// `drop_target_at`, or None when nothing may be dropped there: no files offered, a
     /// drive root among them, into a dragged folder or the folder the items come from
-    /// (`dnd::drop_allowed`, remembered in `memo` for the last target), into a non-zip
+    /// (`dnd::drop_allowed`, remembered in `memo` for the last target), into a RAR
     /// archive, or between two archives.
     fn drop_target_ok(
         &self,
@@ -471,11 +471,11 @@ impl MainWindow {
         };
         if spot.in_archive {
             let st = self.panels[idx].try_st()?;
-            let zip = st
+            let writable = st
                 .archive_index
                 .as_ref()
                 .is_some_and(|ix| ix.format == sc_core::archive::Format::Zip);
-            if !zip {
+            if !writable {
                 return None;
             }
             if let (Some(t), Some(s)) = (&st.archive, source_archive)

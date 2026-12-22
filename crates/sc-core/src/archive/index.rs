@@ -309,6 +309,13 @@ pub fn build_index(
     super::guarded(|| build_unguarded(path, password, cancel))
 }
 
+/// The format of the archive at `path` by its contents.
+pub(crate) fn format_of(path: &WPath) -> Option<Format> {
+    detect_by_content(path)
+        .or_else(|| super::detect_empty_tar(path))
+        .or_else(|| super::detect_sfx(path))
+}
+
 fn build_unguarded(
     path: &WPath,
     password: Option<&super::Password>,
@@ -316,10 +323,7 @@ fn build_unguarded(
 ) -> Result<ArchiveIndex, i32> {
     // Open first so a missing or locked file reports its own error, not "not an archive".
     let stamp = super::file_stamp(path)?;
-    let format = detect_by_content(path)
-        .or_else(|| super::detect_empty_tar(path))
-        .or_else(|| super::detect_sfx(path))
-        .ok_or(E_NOT_ARCHIVE)?;
+    let format = format_of(path).ok_or(E_NOT_ARCHIVE)?;
     if format == Format::Rar {
         // The parsed set is dropped here: extraction opens its own (no handle stays open).
         let (raw, info, _set) = super::rar_reader::read_rar(path, password, cancel)?;
