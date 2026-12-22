@@ -308,8 +308,9 @@ struct Dir {
     meta: Option<(u64, u32)>,
     /// Locators of the explicit entries for this folder (`x/`, `X/`...).
     entries: Vec<Locator>,
-    /// Hidden `.DS_Store` files in this folder, kept only by `shown_paths`.
-    noise: Vec<Locator>,
+    /// Hidden `.DS_Store` files and special entries in this folder, kept only by
+    /// `shown_paths`.
+    noise: Vec<(String, Locator)>,
 }
 
 struct Node {
@@ -372,18 +373,32 @@ pub(crate) fn from_raw(format: Format, raw: Vec<RawEntry>) -> ArchiveIndex {
     }
 }
 
-/// The inner path the listing shows for each entry of a zip (`(stored name, is a
-/// folder)`, in central directory order), upper-cased and `\`-joined; None for an entry
+/// What a stored entry is, for `shown_paths`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stored {
+    File,
+    Dir,
+    /// A device, FIFO or other entry the listing leaves out.
+    #[allow(dead_code)] // until the tar writer is in
+    Special,
+}
+
+/// The inner path the listing shows for each entry of an archive (stored name and
+/// kind, in stored order), upper-cased and `\`-joined; None for an entry
 /// the listing leaves out. The listing renames clashing names (`x (2)`, `A (2).TXT`), so
 /// this, not the stored name, is what a path from the panel means. A hidden `.DS_Store`
-/// gets the path it would have in its folder, so it goes along with that folder.
-pub(crate) fn shown_paths(entries: &[(String, bool)]) -> Vec<Option<String>> {
+/// or special entry gets the path it would have in its folder, so it goes along with it.
+pub(crate) fn shown_paths(entries: &[(String, Stored)]) -> Vec<Option<String>> {
     let raw = entries
         .iter()
         .enumerate()
-        .map(|(i, (name, dir))| RawEntry {
+        .map(|(i, (name, kind))| RawEntry {
             name: name.clone(),
-            kind: if *dir { RawKind::Dir } else { RawKind::File },
+            kind: match kind {
+                Stored::File => RawKind::File,
+                Stored::Dir => RawKind::Dir,
+                Stored::Special => RawKind::Special,
+            },
             size: 0,
             mtime: 0,
             attrs: 0,
@@ -404,7 +419,7 @@ pub(crate) fn shown_paths(entries: &[(String, bool)]) -> Vec<Option<String>> {
 }
 
 /// The folder tree of `raw`: entries normalized, hard links resolved. With `keep_noise`,
-/// hidden `.DS_Store` files are attached to their folder (if it is listed anyway).
+/// hidden `.DS_Store` files and special entries are attached to their folder (if it is listed anyway).
 fn tree(raw: Vec<RawEntry>, keep_noise: bool) -> Dir {
     // Files by normalized path, for resolving hard links: only an archive that has one
     // needs them (tar, RAR), and they are a copy of every path.
@@ -413,13 +428,13 @@ fn tree(raw: Vec<RawEntry>, keep_noise: bool) -> Dir {
     let mut entries = Vec::with_capacity(raw.len());
     let mut noise = Vec::new();
     for r in raw {
-        if r.kind == RawKind::Special {
+        if r.kind == RawKind::Special && !keep_noise {
             continue;
         }
         let Some(comps) = names::normalize(&r.name) else {
             continue;
         };
-        if hidden_noise(&comps) {
+        if r.kind == RawKind::Special || hidden_noise(&comps) {
             if keep_noise && !comps[0].eq_ignore_ascii_case("__MACOSX") && r.kind != RawKind::Dir {
                 noise.push((comps, r.locator));
             }
@@ -480,7 +495,7 @@ fn tree(raw: Vec<RawEntry>, keep_noise: bool) -> Dir {
             };
             dir = sub;
         }
-        dir.noise.push(locator);
+        dir.noise.push((comps[comps.len() - 1].clone(), locator));
     }
     root
 }
@@ -544,9 +559,9 @@ fn emit(
     let mut list = Vec::new();
     let mut newest = 0;
     if let Some(s) = shown.as_deref_mut() {
-        let ds_store: Vec<u16> = ".DS_Store".encode_utf16().collect();
-        for l in &dir.noise {
-            s.insert(*l, join(path, &ds_store));
+        for (name, l) in &dir.noise {
+            let name: Vec<u16> = name.encode_utf16().collect();
+            s.insert(*l, join(path, &name));
         }
     }
     for node in &dir.children {
@@ -779,6 +794,23 @@ pub(crate) mod tests {
         );
         assert_eq!(names_of(&ix, ""), ["a"]);
         assert_eq!(names_of(&ix, "a"), ["ok.txt"]);
+    }
+
+    #[test]
+    fn a_special_entry_has_a_path_but_makes_no_folder() {
+        let of = |entries: &[(&str, Stored)]| {
+            let v: Vec<(String, Stored)> =
+                entries.iter().map(|(n, k)| (n.to_string(), *k)).collect();
+            shown_paths(&v)
+        };
+        let got = of(&[
+            ("d/a.txt", Stored::File),
+            ("d/fifo", Stored::Special),
+            ("e/dev", Stored::Special),
+            ("top", Stored::Special),
+        ]);
+        let want = [Some("D\\A.TXT"), Some("D\\FIFO"), None, Some("TOP")];
+        assert_eq!(got, want.map(|w| w.map(String::from)));
     }
 
     #[test]

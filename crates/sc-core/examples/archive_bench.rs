@@ -92,14 +92,14 @@ fn zip_write_bench(dir: &std::path::Path) {
 }
 
 fn add_report(what: &str, archive: &std::path::Path, file: &std::path::Path) {
-    use sc_core::archive::zip_write::{ZipChange, rewrite};
+    use sc_core::archive::{change::Change, zip_write::rewrite};
     use sc_core::copy::file::{Control, Counters};
     let path = WPath::parse(&archive.to_string_lossy()).expect("path");
     let source = WPath::parse(&file.to_string_lossy()).expect("path");
     let len = size(archive);
     let mut times: Vec<Duration> = (0..RUNS)
         .map(|_| {
-            let change = ZipChange::AddFile {
+            let change = Change::AddFile {
                 inner: "added.txt".into(),
                 source: source.clone(),
                 mtime: 0,

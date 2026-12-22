@@ -273,17 +273,20 @@ fn zip_changes_for_delete(
     loc: &ArchiveLoc,
     names: &[Vec<u16>],
     index: &sc_core::archive::ArchiveIndex,
-) -> Vec<sc_core::archive::zip_write::ZipChange> {
-    use sc_core::archive::zip_write::ZipChange;
+) -> Vec<sc_core::archive::change::Change> {
+    use sc_core::archive::change::Change;
     names
         .iter()
         .map(|n| {
             let inner = inner_join(loc, n);
             let w: Vec<u16> = inner.encode_utf16().collect();
             if index.get(&w).is_some_and(|e| e.entry.is_dir()) {
-                ZipChange::DeleteTree { inner }
+                Change::DeleteTree {
+                    inner,
+                    keep_special: false,
+                }
             } else {
-                ZipChange::Delete { inner }
+                Change::Delete { inner }
             }
         })
         .collect()
@@ -295,14 +298,14 @@ fn rename_change(
     old: &[u16],
     new: &str,
     is_dir: bool,
-) -> sc_core::archive::zip_write::ZipChange {
-    use sc_core::archive::zip_write::ZipChange;
+) -> sc_core::archive::change::Change {
+    use sc_core::archive::change::Change;
     let from = inner_join(loc, old);
     let to = inner_join(loc, &new.encode_utf16().collect::<Vec<u16>>());
     if is_dir {
-        ZipChange::RenameTree { from, to }
+        Change::RenameTree { from, to }
     } else {
-        ZipChange::Rename { from, to }
+        Change::Rename { from, to }
     }
 }
 
@@ -2904,7 +2907,7 @@ impl MainWindow {
         &self,
         idx: usize,
         loc: &ArchiveLoc,
-        changes: Vec<sc_core::archive::zip_write::ZipChange>,
+        changes: Vec<sc_core::archive::change::Change>,
     ) -> Option<u64> {
         let base = self.panels[idx].st().model.path().cloned()?;
         let spec = JobSpec {
@@ -3375,7 +3378,7 @@ impl MainWindow {
     /// Starts the job that puts session `id`'s temp copy into its archive. False when it
     /// could not be started (the session stays Changed).
     fn save_edit(&self, id: u64) -> bool {
-        use sc_core::archive::zip_write::ZipChange;
+        use sc_core::archive::change::Change;
         use std::os::windows::fs::MetadataExt;
         let (idx, loc, change) = {
             let sessions = self.edit_sessions.borrow();
@@ -3393,7 +3396,7 @@ impl MainWindow {
                 archive: s.archive.clone(),
                 inner: Vec::new(),
             };
-            let change = ZipChange::AddFile {
+            let change = Change::AddFile {
                 inner: String::from_utf16_lossy(&s.inner),
                 source,
                 mtime: md.last_write_time(),
@@ -3402,7 +3405,7 @@ impl MainWindow {
             (s.panel, loc, change)
         };
         let job = if loc.archive.is_remote() {
-            let ZipChange::AddFile { source, .. } = &change else {
+            let Change::AddFile { source, .. } = &change else {
                 return false;
             };
             self.save_to_server(idx, source, &loc.archive)
@@ -6828,7 +6831,7 @@ impl MainWindow {
             self.start_archive_edit(
                 idx,
                 &loc,
-                vec![sc_core::archive::zip_write::ZipChange::AddDir { inner }],
+                vec![sc_core::archive::change::Change::AddDir { inner }],
             );
             return;
         }
@@ -9841,7 +9844,7 @@ mod tests {
 
     #[test]
     fn zip_delete_and_rename_changes() {
-        use sc_core::archive::zip_write::ZipChange;
+        use sc_core::archive::change::Change;
         let loc = ArchiveLoc {
             archive: WPath::parse(r"C:\a.zip").unwrap(),
             inner: "sub".encode_utf16().collect(),
@@ -9855,11 +9858,12 @@ mod tests {
         assert_eq!(
             zip_changes_for_delete(&loc, &names, &ix),
             vec![
-                ZipChange::Delete {
+                Change::Delete {
                     inner: r"sub\f.txt".into()
                 },
-                ZipChange::DeleteTree {
-                    inner: r"sub\d".into()
+                Change::DeleteTree {
+                    inner: r"sub\d".into(),
+                    keep_special: false
                 },
             ]
         );
@@ -9870,7 +9874,7 @@ mod tests {
                 "g.txt",
                 false
             ),
-            ZipChange::Rename {
+            Change::Rename {
                 from: r"sub\f.txt".into(),
                 to: r"sub\g.txt".into()
             }
@@ -9881,7 +9885,7 @@ mod tests {
         };
         assert_eq!(
             rename_change(&root, &"d".encode_utf16().collect::<Vec<u16>>(), "e", true),
-            ZipChange::RenameTree {
+            Change::RenameTree {
                 from: "d".into(),
                 to: "e".into()
             }

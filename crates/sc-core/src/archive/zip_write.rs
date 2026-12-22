@@ -1,269 +1,24 @@
 //! Changing a zip archive: a new archive is written next to the old one (unchanged entries
-//! copied raw, new ones compressed), then swapped in with `ReplaceFileW`. A failure or
-//! Cancel at any point leaves the original archive as it was and no temp file behind.
-//!
-//! Existing entries are named by their inner path as the panel shows it (`\`-separated).
-//! The listing sanitizes names and renames clashing ones (`x (2)`, `A (2).TXT`), so every
-//! stored entry is given the path the listing shows for it (`index::shown_paths`), and
-//! changes are matched against that: a change reaches exactly the entry the user saw under
-//! that name. New names are stored with `/`, their existing folders spelled as stored.
+//! copied raw, new ones compressed), then swapped in (see `swap`). A failure or Cancel at
+//! any point leaves the original archive as it was and no temp file behind. How changes
+//! find the entries is in `change`.
 
-use super::extract::{CHUNK, free_space_ok};
-use super::{E_DAMAGED, E_DUPLICATE_NAMES, io_hr, names};
+use super::change::{Change, Keys, added_bytes, norm, stored_folders, stored_name};
+use super::extract::CHUNK;
+use super::index::Stored;
+use super::swap::{Rewrite, extended};
+use super::{E_DAMAGED, E_DUPLICATE_NAMES, io_hr};
 use crate::copy::file::{Control, Counters, E_ABORTED};
 use crate::path::WPath;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-/// HRESULT_FROM_WIN32(ERROR_DISK_FULL).
-pub const E_DISK_FULL: i32 = 0x8007_0070_u32 as i32;
-
-/// One change to a zip. `inner`, `from` and `to` are inner paths (`\`-separated).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ZipChange {
-    /// Adds the file `source` (replacing an entry of that name).
-    AddFile {
-        inner: String,
-        source: WPath,
-        /// FILETIME (UTC), 0 = now.
-        mtime: u64,
-        /// DOS attributes (read-only, hidden, system, archive).
-        attrs: u32,
-    },
-    AddDir {
-        inner: String,
-    },
-    Delete {
-        inner: String,
-    },
-    /// A folder and everything below it.
-    DeleteTree {
-        inner: String,
-    },
-    Rename {
-        from: String,
-        to: String,
-    },
-    /// A folder and everything below it.
-    RenameTree {
-        from: String,
-        to: String,
-    },
-    Copy {
-        from: String,
-        to: String,
-    },
-    CopyTree {
-        from: String,
-        to: String,
-    },
-}
-
-/// The stored-name form of an inner path.
-pub fn zip_name(inner: &str) -> String {
-    inner.replace('\\', "/")
-}
-
-fn upper(s: &str) -> String {
-    s.to_uppercase()
-}
-
-/// A stored name as the index sees it (normalized, upper-cased, `\`-joined).
-fn norm(stored: &str) -> Option<String> {
-    names::normalize(stored).map(|c| upper(&c.join("\\")))
-}
-
-/// Stored components, keeping their stored spelling: the ones `names::normalize` keeps
-/// (no empty, `.`, `..` or drive components), so they pair up with the shown ones.
-fn stored_parts(stored: &str) -> Vec<&str> {
-    stored
-        .split(['/', '\\'])
-        .filter(|c| !c.is_empty() && *c != "." && *c != ".." && !names::is_drive(c))
-        .collect()
-}
-
-/// Every shown folder (upper-cased) → its stored spelling (`/`-joined), learned from the
-/// entries in and below it.
-fn stored_folders(stored: &[(String, bool)], shown: &[Option<String>]) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for ((name, is_dir), s) in stored.iter().zip(shown) {
-        let Some(s) = s else { continue };
-        let parts = stored_parts(name);
-        let joined = parts.join("/");
-        // Ends of the first 1, 2, … components in each spelling.
-        let ends = |text: &str, sep: char| -> Vec<usize> {
-            let mut v: Vec<usize> = text.match_indices(sep).map(|(i, _)| i).collect();
-            v.push(text.len());
-            v
-        };
-        let (s_ends, p_ends) = (ends(s, '\\'), ends(&joined, '/'));
-        if parts.is_empty() || s_ends.len() != p_ends.len() {
-            continue;
-        }
-        let folders = if *is_dir {
-            parts.len()
-        } else {
-            parts.len() - 1
-        };
-        // Deepest first: once a folder is known, so are the ones above it.
-        for d in (0..folders).rev() {
-            let key = &s[..s_ends[d]];
-            if map.contains_key(key) {
-                break;
-            }
-            map.insert(key.to_string(), joined[..p_ends[d]].to_string());
-        }
-    }
-    map
-}
-
-/// The stored name of a new entry at the shown path `inner`: the deepest of its folders
-/// that exists is spelled as stored (it may be shown under another name), the rest as
-/// given.
-fn stored_name(inner: &str, folders: &HashMap<String, String>) -> String {
-    let parts: Vec<&str> = inner.split('\\').filter(|c| !c.is_empty()).collect();
-    for d in (1..parts.len()).rev() {
-        if let Some(stored) = folders.get(&upper(&parts[..d].join("\\"))) {
-            let mut name = stored.clone();
-            for p in &parts[d..] {
-                name.push('/');
-                name.push_str(p);
-            }
-            return name;
-        }
-    }
-    zip_name(inner)
-}
-
-/// The stored name an entry gets when the tree `from` becomes `to`.
-fn moved_name(stored: &str, from: &str, to: &str, folders: &HashMap<String, String>) -> String {
-    let k = from.split('\\').filter(|c| !c.is_empty()).count();
-    let parts = stored_parts(stored);
-    let mut name = stored_name(to, folders);
-    for p in parts.iter().skip(k) {
-        name.push('/');
-        name.push_str(p);
-    }
-    if stored.ends_with('/') {
-        name.push('/');
-    }
-    name
-}
+use std::sync::atomic::Ordering;
 
 fn zip_err(e: &zip::result::ZipError) -> i32 {
     match e {
         zip::result::ZipError::Io(io) => io_hr(io),
         _ => E_DAMAGED,
     }
-}
-
-/// Deletes the temp file unless the rewrite completed.
-struct TempGuard(Option<PathBuf>);
-
-impl Drop for TempGuard {
-    fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = std::fs::remove_file(p);
-        }
-    }
-}
-
-/// `p` in its `\\?\` form, for std and Win32 file calls.
-#[cfg(windows)]
-fn extended(p: &WPath) -> PathBuf {
-    use std::os::windows::ffi::OsStringExt;
-    let wide = p.to_extended();
-    PathBuf::from(std::ffi::OsString::from_wide(
-        &wide[..wide.len().saturating_sub(1)],
-    ))
-}
-
-#[cfg(not(windows))]
-fn extended(p: &WPath) -> PathBuf {
-    PathBuf::from(p.to_string_lossy())
-}
-
-fn temp_path(archive: &Path) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let name = archive
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    archive.with_file_name(format!("{name}.rc-tmp-{}-{n}", std::process::id()))
-}
-
-/// Removes this archive's temp and backup files (`name.rc-tmp-<pid>-<n>`,
-/// `name.rc-bak-<pid>-<n>`, see [`temp_path`] and [`backup_path`]) left by a run that
-/// ended without cleaning up: a crash or a power cut part way through a rewrite. Called
-/// while the archive is open, so a leftover is never its only copy. Files of this
-/// process and of any process that may still be running (`is_alive`) stay: such a file
-/// can belong to a rewrite in progress.
-fn remove_stale_temps(archive: &Path, own_pid: u32, is_alive: &dyn Fn(u32) -> bool) {
-    let (Some(dir), Some(name)) = (archive.parent(), archive.file_name()) else {
-        return;
-    };
-    let name = name.to_string_lossy();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    for e in entries.flatten() {
-        let file = e.file_name();
-        let Some(file) = file.to_str() else {
-            continue;
-        };
-        if !file
-            .get(..name.len())
-            .is_some_and(|p| p.eq_ignore_ascii_case(&name))
-        {
-            continue;
-        }
-        let rest = &file[name.len()..];
-        let Some(ids) = rest
-            .strip_prefix(".rc-tmp-")
-            .or_else(|| rest.strip_prefix(".rc-bak-"))
-        else {
-            continue;
-        };
-        let Some((pid, n)) = ids.split_once('-') else {
-            continue;
-        };
-        if !digits(pid) || !digits(n) {
-            continue;
-        }
-        let Ok(pid) = pid.parse::<u32>() else {
-            continue;
-        };
-        if pid != own_pid && !is_alive(pid) && e.file_type().is_ok_and(|t| t.is_file()) {
-            let _ = std::fs::remove_file(e.path());
-        }
-    }
-}
-
-/// Whether the archive is on a disk of this computer. On a share, the process ids in
-/// leftover names may be another computer's, so they say nothing here.
-#[cfg(windows)]
-fn on_local_disk(archive: &WPath) -> bool {
-    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
-    use windows::core::PCWSTR;
-    const DRIVE_REMOVABLE: u32 = 2;
-    const DRIVE_FIXED: u32 = 3;
-    let w = archive.as_wide();
-    if w.len() < 2 || w[1] != u16::from(b':') {
-        return false; // a UNC path
-    }
-    let root = [w[0], u16::from(b':'), u16::from(b'\\'), 0];
-    // SAFETY: `root` is NUL-terminated and outlives the call, which does no I/O.
-    let kind = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) };
-    kind == DRIVE_FIXED || kind == DRIVE_REMOVABLE
-}
-
-#[cfg(not(windows))]
-fn on_local_disk(_: &WPath) -> bool {
-    false
 }
 
 /// A FILETIME as a zip (DOS, local time) date; now when 0 or out of range.
@@ -359,122 +114,6 @@ fn refuse_case_clashes<R: Read + std::io::Seek>(
     Ok(())
 }
 
-/// The changes by upper-cased inner path, built once per rewrite, so each entry is
-/// matched by looking up its path and the folders above it, in time that does not grow
-/// with the number of changes (comparing every entry with every change made a large
-/// rewrite quadratic). Where several changes apply, the first in `changes` wins, as
-/// before.
-struct Keys<'a> {
-    /// `AddFile` and `AddDir`: the entry of that name is replaced.
-    replaced: HashSet<String>,
-    deleted: HashSet<String>,
-    deleted_trees: HashSet<String>,
-    /// From → (position in the changes, to).
-    renamed: HashMap<String, (usize, &'a str)>,
-    /// Top → (position, from, to).
-    renamed_trees: HashMap<String, (usize, &'a str, &'a str)>,
-    copied: HashMap<String, Vec<(usize, &'a str)>>,
-    copied_trees: HashMap<String, Vec<(usize, &'a str, &'a str)>>,
-}
-
-impl<'a> Keys<'a> {
-    fn new(changes: &'a [ZipChange]) -> Self {
-        let mut k = Keys {
-            replaced: HashSet::new(),
-            deleted: HashSet::new(),
-            deleted_trees: HashSet::new(),
-            renamed: HashMap::new(),
-            renamed_trees: HashMap::new(),
-            copied: HashMap::new(),
-            copied_trees: HashMap::new(),
-        };
-        for (i, c) in changes.iter().enumerate() {
-            match c {
-                ZipChange::AddFile { inner, .. } | ZipChange::AddDir { inner } => {
-                    k.replaced.insert(upper(inner));
-                }
-                ZipChange::Delete { inner } => {
-                    k.deleted.insert(upper(inner));
-                }
-                ZipChange::DeleteTree { inner } => {
-                    k.deleted_trees.insert(upper(inner));
-                }
-                ZipChange::Rename { from, to } => {
-                    k.renamed.entry(upper(from)).or_insert((i, to));
-                }
-                ZipChange::RenameTree { from, to } => {
-                    k.renamed_trees.entry(upper(from)).or_insert((i, from, to));
-                }
-                ZipChange::Copy { from, to } => {
-                    k.copied.entry(upper(from)).or_default().push((i, to));
-                }
-                ZipChange::CopyTree { from, to } => {
-                    k.copied_trees
-                        .entry(upper(from))
-                        .or_default()
-                        .push((i, from, to));
-                }
-            }
-        }
-        k
-    }
-
-    /// `n` (an upper-cased shown path) and every folder above it: the trees it is in.
-    fn tops(n: &str) -> impl Iterator<Item = &str> {
-        std::iter::once(n).chain(n.match_indices('\\').map(move |(i, _)| &n[..i]))
-    }
-
-    /// The entry shown as `n` is not copied over: replaced by a new one, or deleted.
-    fn dropped(&self, n: &str) -> bool {
-        self.replaced.contains(n)
-            || self.deleted.contains(n)
-            || Self::tops(n).any(|t| self.deleted_trees.contains(t))
-    }
-
-    /// The new stored name of the entry shown as `n` (stored as `stored`), if renamed.
-    fn renamed(&self, n: &str, stored: &str, folders: &HashMap<String, String>) -> Option<String> {
-        let exact = self.renamed.get(n).map(|&(i, to)| (i, None, to));
-        let tree = Self::tops(n)
-            .filter_map(|t| self.renamed_trees.get(t))
-            .map(|&(i, from, to)| (i, Some(from), to));
-        let (_, from, to) = exact.into_iter().chain(tree).min_by_key(|c| c.0)?;
-        Some(match from {
-            Some(from) => moved_name(stored, from, to, folders),
-            None => {
-                let slash = if stored.ends_with('/') { "/" } else { "" };
-                format!("{}{slash}", stored_name(to, folders))
-            }
-        })
-    }
-
-    /// The stored names of the copies of the entry shown as `n`, in change order.
-    fn copies(&self, n: &str, stored: &str, folders: &HashMap<String, String>) -> Vec<String> {
-        let mut found: Vec<(usize, String)> = self
-            .copied
-            .get(n)
-            .into_iter()
-            .flatten()
-            .map(|&(i, to)| (i, stored_name(to, folders)))
-            .collect();
-        for t in Self::tops(n) {
-            for &(i, from, to) in self.copied_trees.get(t).into_iter().flatten() {
-                found.push((i, moved_name(stored, from, to, folders)));
-            }
-        }
-        found.sort_by_key(|c| c.0);
-        found.into_iter().map(|c| c.1).collect()
-    }
-
-    /// Some change reaches the entry shown as `n`.
-    fn touched(&self, n: &str) -> bool {
-        self.dropped(n)
-            || self.renamed.contains_key(n)
-            || self.copied.contains_key(n)
-            || Self::tops(n)
-                .any(|t| self.renamed_trees.contains_key(t) || self.copied_trees.contains_key(t))
-    }
-}
-
 /// How the files a rewrite adds are written: the Deflate level (0: stored) and the password
 /// that encrypts them with AES-256, if any. The default is what F5 into a zip writes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -512,7 +151,7 @@ pub fn create_empty(path: &WPath) -> Result<(), i32> {
 /// stays as it was.
 pub fn rewrite(
     archive: &WPath,
-    changes: &[ZipChange],
+    changes: &[Change],
     ctl: &Control,
     counters: &Counters,
 ) -> Result<(), i32> {
@@ -522,7 +161,7 @@ pub fn rewrite(
 /// `rewrite`, writing the added files as `new` says.
 pub fn rewrite_with(
     archive: &WPath,
-    changes: &[ZipChange],
+    changes: &[Change],
     new: &NewEntries,
     ctl: &Control,
     counters: &Counters,
@@ -532,41 +171,16 @@ pub fn rewrite_with(
 
 fn rewrite_unguarded(
     archive: &WPath,
-    changes: &[ZipChange],
+    changes: &[Change],
     new: &NewEntries,
     ctl: &Control,
     counters: &Counters,
 ) -> Result<(), i32> {
-    use std::os::windows::fs::OpenOptionsExt;
     if ctl.is_cancelled() {
         return Err(E_ABORTED);
     }
-    // The `\\?\` form for every step, the swap included: `ReplaceFileW` and `MoveFileExW`
-    // do not add it themselves, so a long path would fail only at the very end.
-    let path = extended(archive);
-    // Read it without letting anyone write it meanwhile; fails if someone is writing it.
-    const SHARE_READ_DELETE: u32 = 0x1 | 0x4;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(SHARE_READ_DELETE)
-        .open(&path)
-        .map_err(|e| io_hr(&e))?;
+    let (mut rw, file) = Rewrite::begin(archive, added_bytes(changes)?)?;
     let size = file.metadata().map_err(|e| io_hr(&e))?.len();
-    if on_local_disk(archive) {
-        remove_stale_temps(&path, std::process::id(), &super::process_alive);
-    }
-    let mut added = 0u64;
-    for c in changes {
-        if let ZipChange::AddFile { source, .. } = c {
-            let md = std::fs::metadata(extended(source)).map_err(|e| io_hr(&e))?;
-            added += md.len();
-        }
-    }
-    if let Some((dir, _)) = archive.parent()
-        && free_space_ok(&dir, size + added).is_err()
-    {
-        return Err(E_DISK_FULL);
-    }
     let stored_count = cd_entry_count(&file, size);
     let mut src = zip::ZipArchive::new(std::io::BufReader::with_capacity(super::PASS_BUFFER, file))
         .map_err(|e| zip_err(&e))?;
@@ -581,17 +195,16 @@ fn rewrite_unguarded(
     let mut stored = Vec::with_capacity(src.len());
     for i in 0..src.len() {
         let f = src.by_index_raw(i).map_err(|e| zip_err(&e))?;
-        stored.push((f.name().map_err(|e| zip_err(&e))?.into_owned(), f.is_dir()));
+        let kind = if f.is_dir() {
+            Stored::Dir
+        } else {
+            Stored::File
+        };
+        stored.push((f.name().map_err(|e| zip_err(&e))?.into_owned(), kind));
     }
     let shown = super::index::shown_paths(&stored);
     let folders = stored_folders(&stored, &shown);
-    let temp = temp_path(&path);
-    let out = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)
-        .map_err(|e| io_hr(&e))?;
-    let mut guard = TempGuard(Some(temp.clone()));
+    let out = rw.create_temp()?;
     let mut w = zip::ZipWriter::new(BufWriter::with_capacity(CHUNK, out));
     if !src.comment().is_empty() {
         w.set_raw_comment(src.comment().into())
@@ -607,7 +220,7 @@ fn rewrite_unguarded(
             .compressed_size();
         let stored = &stored[i].0;
         let n = shown[i].as_deref();
-        if n.is_some_and(|n| keys.dropped(n)) {
+        if n.is_some_and(|n| keys.dropped(n, false)) {
             continue;
         }
         let renamed = n.and_then(|n| keys.renamed(n, stored, &folders));
@@ -629,13 +242,13 @@ fn rewrite_unguarded(
     let mut buf = vec![0u8; CHUNK];
     for c in changes {
         match c {
-            ZipChange::AddDir { inner } => {
+            Change::AddDir { inner } => {
                 let opts = zip::write::SimpleFileOptions::default()
                     .last_modified_time(zip::DateTime::default_for_write());
                 w.add_directory(format!("{}/", stored_name(inner, &folders)), opts)
                     .map_err(|e| zip_err(&e))?;
             }
-            ZipChange::AddFile {
+            Change::AddFile {
                 inner,
                 source,
                 mtime,
@@ -685,200 +298,8 @@ fn rewrite_unguarded(
     }
     let out = w.finish().map_err(|e| zip_err(&e))?;
     let out = out.into_inner().map_err(|e| io_hr(e.error()))?;
-    out.sync_all().map_err(|e| io_hr(&e))?;
-    drop(out);
     drop(src); // our read handle on the original
-    let swapped = swap_in(&path, &temp, &replace_file);
-    // Without the original, the temp file may be the only copy left: it stays.
-    if swapped.is_ok() || !path.exists() {
-        guard.0 = None;
-    }
-    swapped
-}
-
-/// `name.rc-bak-<pid>-<n>` next to `original`: where `ReplaceFileW` parks the original.
-fn backup_path(original: &Path) -> PathBuf {
-    let t = temp_path(original);
-    let name = t.file_name().unwrap_or_default().to_string_lossy();
-    t.with_file_name(name.replacen(".rc-tmp-", ".rc-bak-", 1))
-}
-
-/// Swaps the finished `temp` in for `original` with `swap` (`ReplaceFileW`), never losing
-/// both. A failed swap is undone as far as its documented outcomes allow: the original is
-/// moved back from the backup name it may have been given; an original already gone is
-/// replaced by `temp`, which is then success. Err leaves `temp` to the caller.
-fn swap_in(
-    original: &Path,
-    temp: &Path,
-    swap: &dyn Fn(&Path, &Path, &Path) -> Result<(), i32>,
-) -> Result<(), i32> {
-    let backup = backup_path(original);
-    let Err(hr) = swap(original, temp, &backup) else {
-        let _ = std::fs::remove_file(&backup);
-        return Ok(());
-    };
-    if original.exists() {
-        return Err(hr); // 1175, 1176 with a backup name, or nothing done
-    }
-    // 1177: the original went to the backup name and the new file did not follow.
-    if backup.exists() && move_no_replace(&backup, original).is_ok() {
-        return Err(hr);
-    }
-    // The original is gone (1176 without a backup, or the move back failed): the new
-    // file, complete and flushed, takes its place.
-    move_no_replace(temp, original).map_err(|_| hr)
-}
-
-/// Renames `from` to `to`, which must not exist.
-#[cfg(windows)]
-fn move_no_replace(from: &Path, to: &Path) -> Result<(), i32> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
-    use windows::core::PCWSTR;
-    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain(Some(0)).collect() };
-    let (f, t) = (wide(from), wide(to));
-    // SAFETY: NUL-terminated paths that outlive the call.
-    unsafe {
-        MoveFileExW(
-            PCWSTR(f.as_ptr()),
-            PCWSTR(t.as_ptr()),
-            MOVEFILE_WRITE_THROUGH,
-        )
-    }
-    .map_err(|e| e.code().0)
-}
-
-#[cfg(not(windows))]
-fn move_no_replace(from: &Path, to: &Path) -> Result<(), i32> {
-    std::fs::rename(from, to).map_err(|e| io_hr(&e))
-}
-
-/// HRESULT_FROM_WIN32 of ERROR_INVALID_FUNCTION and ERROR_NOT_SUPPORTED: what a volume
-/// without `ReplaceFileW` support (some network file systems) answers.
-const E_INVALID_FUNCTION: i32 = 0x8007_0001_u32 as i32;
-const E_NOT_SUPPORTED: i32 = 0x8007_0032_u32 as i32;
-
-/// Puts `temp` in place of `original` with `replace` (`ReplaceFileW`). Where the volume
-/// does not support that, a rename over the original instead: atomic on one volume, so
-/// either file is whole at any moment. The original's attributes and Mark of the Web are
-/// carried over by hand; its ACL and other streams are not.
-fn replace_or_move(
-    original: &Path,
-    temp: &Path,
-    backup: &Path,
-    replace: &dyn Fn(&Path, &Path, &Path) -> Result<(), i32>,
-) -> Result<(), i32> {
-    match replace(original, temp, backup) {
-        Err(hr) if hr == E_INVALID_FUNCTION || hr == E_NOT_SUPPORTED => {
-            let attrs = attributes_of(original);
-            let zone_stream = |p: &Path| {
-                let mut s = p.as_os_str().to_owned();
-                s.push(":Zone.Identifier");
-                PathBuf::from(s)
-            };
-            let zone = std::fs::read(zone_stream(original)).ok();
-            move_replacing(temp, original)?;
-            // Best effort, as when extracting: the new archive is in place either way.
-            if let Some(zone) = zone {
-                let _ = std::fs::write(zone_stream(original), zone);
-            }
-            if let Some(a) = attrs {
-                let _ = set_attributes(original, a);
-            }
-            Ok(())
-        }
-        other => other,
-    }
-}
-
-/// Hidden, system and archive attributes of `p` (read-only would stop the rename anyway).
-#[cfg(windows)]
-fn attributes_of(p: &Path) -> Option<u32> {
-    use std::os::windows::fs::MetadataExt;
-    std::fs::metadata(p)
-        .ok()
-        .map(|m| m.file_attributes() & 0x26)
-}
-
-#[cfg(not(windows))]
-fn attributes_of(_: &Path) -> Option<u32> {
-    None
-}
-
-#[cfg(windows)]
-fn set_attributes(p: &Path, attrs: u32) -> Result<(), i32> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW};
-    use windows::core::PCWSTR;
-    let w: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: w is NUL-terminated and outlives the call.
-    unsafe { SetFileAttributesW(PCWSTR(w.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(attrs)) }
-        .map_err(|e| e.code().0)
-}
-
-#[cfg(not(windows))]
-fn set_attributes(_: &Path, _: u32) -> Result<(), i32> {
-    Ok(())
-}
-
-/// Renames `from` to `to`, replacing `to`, flushed before it returns.
-#[cfg(windows)]
-fn move_replacing(from: &Path, to: &Path) -> Result<(), i32> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    };
-    use windows::core::PCWSTR;
-    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain(Some(0)).collect() };
-    let (f, t) = (wide(from), wide(to));
-    // SAFETY: NUL-terminated paths that outlive the call.
-    unsafe {
-        MoveFileExW(
-            PCWSTR(f.as_ptr()),
-            PCWSTR(t.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    }
-    .map_err(|e| e.code().0)
-}
-
-#[cfg(not(windows))]
-fn move_replacing(from: &Path, to: &Path) -> Result<(), i32> {
-    std::fs::rename(from, to).map_err(|e| io_hr(&e))
-}
-
-/// `replace_or_move` with `ReplaceFileW`.
-fn replace_file(original: &Path, temp: &Path, backup: &Path) -> Result<(), i32> {
-    replace_or_move(original, temp, backup, &replace_file_w)
-}
-
-/// `ReplaceFileW`: puts `temp` in place of `original`, keeping the original's attributes,
-/// ACL and streams; the original goes to `backup` meanwhile. With a backup name, a failure
-/// never leaves the original deleted (see `swap_in`).
-#[cfg(windows)]
-fn replace_file_w(original: &Path, temp: &Path, backup: &Path) -> Result<(), i32> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Storage::FileSystem::{REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW};
-    use windows::core::PCWSTR;
-    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain(Some(0)).collect() };
-    let (o, t, b) = (wide(original), wide(temp), wide(backup));
-    // SAFETY: NUL-terminated paths that outlive the call.
-    unsafe {
-        ReplaceFileW(
-            PCWSTR(o.as_ptr()),
-            PCWSTR(t.as_ptr()),
-            PCWSTR(b.as_ptr()),
-            REPLACEFILE_IGNORE_MERGE_ERRORS,
-            None,
-            None,
-        )
-    }
-    .map_err(|e| e.code().0)
-}
-
-#[cfg(not(windows))]
-fn replace_file_w(original: &Path, temp: &Path, _backup: &Path) -> Result<(), i32> {
-    std::fs::rename(temp, original).map_err(|e| io_hr(&e))
+    rw.commit(out)
 }
 
 #[cfg(test)]
@@ -951,59 +372,6 @@ mod tests {
         v
     }
 
-    /// `a.zip` holding "old" and the finished rewrite `a.zip.rc-tmp` holding "new".
-    fn before_swap(t: &TempDir) -> (PathBuf, PathBuf) {
-        let (original, temp) = (t.file("a.zip"), t.file("a.zip.rc-tmp"));
-        std::fs::write(&original, b"old").unwrap();
-        std::fs::write(&temp, b"new").unwrap();
-        (original, temp)
-    }
-
-    const UNABLE_TO_MOVE_REPLACEMENT: i32 = 0x8007_0498u32 as i32; // 1176
-    const UNABLE_TO_MOVE_REPLACEMENT_2: i32 = 0x8007_0499u32 as i32; // 1177
-    const UNABLE_TO_REMOVE_REPLACED: i32 = 0x8007_0497u32 as i32; // 1175
-
-    #[test]
-    fn swap_failure_with_both_names_kept_leaves_the_original() {
-        let t = TempDir::new("zw-swap-kept");
-        let (original, temp) = before_swap(&t);
-        // 1175, and 1176 with a backup name: the files keep their names.
-        for hr in [UNABLE_TO_REMOVE_REPLACED, UNABLE_TO_MOVE_REPLACEMENT] {
-            let got = swap_in(&original, &temp, &|_, _, _| Err(hr));
-            assert_eq!(got, Err(hr));
-            assert_eq!(std::fs::read(&original).unwrap(), b"old");
-            assert_eq!(leftovers(&t.0), ["a.zip.rc-tmp"], "the caller removes it");
-        }
-    }
-
-    #[test]
-    fn swap_failure_after_the_original_went_to_the_backup_puts_it_back() {
-        let t = TempDir::new("zw-swap-backup");
-        let (original, temp) = before_swap(&t);
-        // 1177: the original was renamed to the backup name, the new file did not move.
-        let got = swap_in(&original, &temp, &|o, _, backup| {
-            std::fs::rename(o, backup).unwrap();
-            Err(UNABLE_TO_MOVE_REPLACEMENT_2)
-        });
-        assert_eq!(got, Err(UNABLE_TO_MOVE_REPLACEMENT_2));
-        assert_eq!(std::fs::read(&original).unwrap(), b"old");
-        assert_eq!(leftovers(&t.0), ["a.zip.rc-tmp"], "no backup left");
-    }
-
-    #[test]
-    fn swap_failure_that_lost_the_original_keeps_the_new_file_in_its_place() {
-        let t = TempDir::new("zw-swap-lost");
-        let (original, temp) = before_swap(&t);
-        // 1176 as documented without a backup name: the original is gone.
-        let got = swap_in(&original, &temp, &|o, _, _| {
-            std::fs::remove_file(o).unwrap();
-            Err(UNABLE_TO_MOVE_REPLACEMENT)
-        });
-        assert_eq!(got, Ok(()), "the archive holds the rewrite");
-        assert_eq!(std::fs::read(&original).unwrap(), b"new");
-        assert!(leftovers(&t.0).is_empty(), "{:?}", leftovers(&t.0));
-    }
-
     #[test]
     fn rewrite_of_a_zip_with_a_long_path() {
         let t = TempDir::new("zw-long");
@@ -1017,50 +385,13 @@ mod tests {
         assert!(z.as_os_str().len() > 260);
         go(
             &z,
-            &[ZipChange::Delete {
+            &[Change::Delete {
                 inner: "a.txt".into(),
             }],
         )
         .unwrap();
         assert_eq!(names(&z), ["b.txt"]);
         assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
-    }
-
-    const NOT_SUPPORTED: i32 = 0x8007_0032u32 as i32; // ERROR_NOT_SUPPORTED
-    const INVALID_FUNCTION: i32 = 0x8007_0001u32 as i32; // ERROR_INVALID_FUNCTION
-
-    #[test]
-    fn swap_falls_back_to_a_move_where_replace_is_not_supported() {
-        use std::os::windows::fs::MetadataExt;
-        for hr in [NOT_SUPPORTED, INVALID_FUNCTION] {
-            let t = TempDir::new("zw-swap-fallback");
-            let (original, temp) = before_swap(&t);
-            let zone = "[ZoneTransfer]\r\nZoneId=3\r\n";
-            std::fs::write(format!("{}:Zone.Identifier", original.display()), zone).unwrap();
-            crate::archive::extract::tests_set_attributes(&original, 0x2); // hidden
-            let got = replace_or_move(&original, &temp, &backup_path(&original), &|_, _, _| {
-                Err(hr)
-            });
-            assert_eq!(got, Ok(()));
-            assert_eq!(std::fs::read(&original).unwrap(), b"new");
-            assert!(leftovers(&t.0).is_empty(), "{:?}", leftovers(&t.0));
-            let attrs = std::fs::metadata(&original).unwrap().file_attributes();
-            assert_ne!(attrs & 0x2, 0, "still hidden");
-            let got = std::fs::read_to_string(format!("{}:Zone.Identifier", original.display()));
-            assert_eq!(got.unwrap(), zone);
-        }
-    }
-
-    #[test]
-    fn swap_does_not_fall_back_on_other_failures() {
-        let t = TempDir::new("zw-swap-nofallback");
-        let (original, temp) = before_swap(&t);
-        let got = replace_or_move(&original, &temp, &backup_path(&original), &|_, _, _| {
-            Err(UNABLE_TO_REMOVE_REPLACED)
-        });
-        assert_eq!(got, Err(UNABLE_TO_REMOVE_REPLACED));
-        assert_eq!(std::fs::read(&original).unwrap(), b"old");
-        assert_eq!(std::fs::read(&temp).unwrap(), b"new");
     }
 
     #[test]
@@ -1070,7 +401,7 @@ mod tests {
         zip_of(&z, &[("a.txt", b"a"), ("b.txt", b"b")]);
         go(
             &z,
-            &[ZipChange::Delete {
+            &[Change::Delete {
                 inner: "a.txt".into(),
             }],
         )
@@ -1094,17 +425,17 @@ mod tests {
         }
         w.finish().unwrap();
         // Half the entries deleted, a tenth renamed, and a few folders copied.
-        let mut changes: Vec<ZipChange> = (0..n)
+        let mut changes: Vec<Change> = (0..n)
             .step_by(2)
-            .map(|i| ZipChange::Delete {
+            .map(|i| Change::Delete {
                 inner: format!("d{}\\f{i}.txt", i % 50),
             })
             .collect();
-        changes.extend((1..n).step_by(10).map(|i| ZipChange::Rename {
+        changes.extend((1..n).step_by(10).map(|i| Change::Rename {
             from: format!("d{}\\f{i}.txt", i % 50),
             to: format!("d{}\\g{i}.txt", i % 50),
         }));
-        changes.extend((0..5).map(|d| ZipChange::CopyTree {
+        changes.extend((0..5).map(|d| Change::CopyTree {
             from: format!("d{d}"),
             to: format!("copy{d}"),
         }));
@@ -1121,58 +452,6 @@ mod tests {
     }
 
     #[test]
-    fn stored_components_pair_up_with_the_shown_ones() {
-        // `moved_name` keeps the stored spelling of the components after the moved
-        // folder: it must drop exactly the components `names::normalize` drops.
-        for raw in ["./a//b/../C:/.../x", "\\d:\\a\\.\\b\\", "a/ /b", "../../x"] {
-            let shown = names::normalize(raw).unwrap();
-            assert_eq!(stored_parts(raw).len(), shown.len(), "{raw}");
-        }
-        let folders = HashMap::new();
-        assert_eq!(
-            moved_name("d/./x/../f.txt", "d", "e", &folders),
-            "e/x/f.txt"
-        );
-    }
-
-    #[test]
-    fn leftovers_of_runs_that_are_gone_are_removed_and_nothing_else() {
-        let t = TempDir::new("zw-stale");
-        let z = t.file("a.zip");
-        zip_of(&z, &[("a.txt", b"a")]);
-        let me = std::process::id();
-        let mine = format!("a.zip.rc-tmp-{me}-4");
-        let names = [
-            "a.zip.rc-tmp-111-1",
-            "a.zip.rc-bak-111-2",
-            "a.zip.rc-tmp-222-3",
-            mine.as_str(),
-            "b.zip.rc-tmp-111-1",
-            "a.zip.rc-tmp-111",
-            "a.zip.rc-tmp-x-1",
-            "a.zip.rc-tmp-111-1-2",
-        ];
-        for n in names {
-            std::fs::write(t.file(n), b"left").unwrap();
-        }
-        remove_stale_temps(&z, me, &|pid| pid == 222);
-        let mut want = vec![
-            "a.zip.rc-tmp-111".to_string(),
-            "a.zip.rc-tmp-111-1-2".to_string(),
-            "a.zip.rc-tmp-222-3".to_string(),
-            mine.clone(),
-            "a.zip.rc-tmp-x-1".to_string(),
-            "b.zip.rc-tmp-111-1".to_string(),
-        ];
-        want.sort();
-        assert_eq!(
-            leftovers(&t.0),
-            want,
-            "only this archive's, of a process that is gone, in our exact form"
-        );
-    }
-
-    #[test]
     fn a_rewrite_removes_leftovers_of_a_run_that_crashed() {
         let t = TempDir::new("zw-stale-rewrite");
         let z = t.file("a.zip");
@@ -1183,7 +462,7 @@ mod tests {
         std::fs::write(t.file(&format!("a.zip.rc-bak-{dead}-2")), b"old").unwrap();
         go(
             &z,
-            &[ZipChange::Delete {
+            &[Change::Delete {
                 inner: "a.txt".into(),
             }],
         )
@@ -1198,7 +477,7 @@ mod tests {
         create_empty(&wpath(&z)).unwrap();
         assert!(build_ok(&z), "an empty zip opens");
         let a = src(&t, "a.txt", &b"aaaa".repeat(100));
-        let add = [ZipChange::AddFile {
+        let add = [Change::AddFile {
             inner: "a.txt".into(),
             source: a,
             mtime: 0,
@@ -1237,7 +516,7 @@ mod tests {
         crate::archive::build_index(&wpath(p), None, &std::sync::atomic::AtomicBool::new(false))
             .is_ok()
     }
-    fn go(p: &std::path::Path, changes: &[ZipChange]) -> Result<(), i32> {
+    fn go(p: &std::path::Path, changes: &[Change]) -> Result<(), i32> {
         rewrite(
             &wpath(p),
             changes,
@@ -1268,7 +547,7 @@ mod tests {
         let s = src(&t, "new.txt", b"brand new");
         go(
             &z,
-            &[ZipChange::AddFile {
+            &[Change::AddFile {
                 inner: "new.txt".into(),
                 source: s,
                 mtime: 0,
@@ -1303,16 +582,16 @@ mod tests {
         go(
             &z,
             &[
-                ZipChange::AddFile {
+                Change::AddFile {
                     inner: "a.txt".into(),
                     source: s,
                     mtime: 0,
                     attrs: 0,
                 },
-                ZipChange::Delete {
+                Change::Delete {
                     inner: "B.TXT".into(),
                 },
-                ZipChange::Rename {
+                Change::Rename {
                     from: "c.txt".into(),
                     to: "d.txt".into(),
                 },
@@ -1341,7 +620,7 @@ mod tests {
         );
         go(
             &z,
-            &[ZipChange::RenameTree {
+            &[Change::RenameTree {
                 from: "sub".into(),
                 to: "new".into(),
             }],
@@ -1356,8 +635,9 @@ mod tests {
         assert!(!n.iter().any(|e| e.starts_with("sub")));
         go(
             &z,
-            &[ZipChange::DeleteTree {
+            &[Change::DeleteTree {
                 inner: "new".into(),
+                keep_special: false,
             }],
         )
         .unwrap();
@@ -1372,11 +652,11 @@ mod tests {
         go(
             &z,
             &[
-                ZipChange::Copy {
+                Change::Copy {
                     from: "x.txt".into(),
                     to: "d\\x.txt".into(),
                 },
-                ZipChange::CopyTree {
+                Change::CopyTree {
                     from: "d".into(),
                     to: "e".into(),
                 },
@@ -1398,10 +678,10 @@ mod tests {
         go(
             &z,
             &[
-                ZipChange::AddDir {
+                Change::AddDir {
                     inner: "New folder".into(),
                 },
-                ZipChange::AddFile {
+                Change::AddFile {
                     inner: "New folder\\f.txt".into(),
                     source: s,
                     mtime: 0,
@@ -1422,7 +702,7 @@ mod tests {
         zip_of(&z, &[("only.txt", b"o")]);
         go(
             &z,
-            &[ZipChange::Delete {
+            &[Change::Delete {
                 inner: "only.txt".into(),
             }],
         )
@@ -1442,7 +722,7 @@ mod tests {
         ctl.cancel();
         let r = rewrite(
             &wpath(&z),
-            &[ZipChange::AddFile {
+            &[Change::AddFile {
                 inner: "big.bin".into(),
                 source: s,
                 mtime: 0,
@@ -1465,7 +745,7 @@ mod tests {
         let gone = wpath(&t.file("not-there.txt"));
         let r = go(
             &z,
-            &[ZipChange::AddFile {
+            &[Change::AddFile {
                 inner: "n.txt".into(),
                 source: gone,
                 mtime: 0,
@@ -1493,7 +773,7 @@ mod tests {
             .unwrap();
         let r = go(
             &z,
-            &[ZipChange::Delete {
+            &[Change::Delete {
                 inner: "x.txt".into(),
             }],
         );
@@ -1522,7 +802,7 @@ mod tests {
         crate::archive::extract::tests_set_attributes(&z, hidden);
         go(
             &z,
-            &[ZipChange::Delete {
+            &[Change::Delete {
                 inner: "x.txt".into(),
             }],
         )
@@ -1552,7 +832,7 @@ mod tests {
         let s = src(&t, "n.css", b"body{}");
         go(
             &z,
-            &[ZipChange::AddFile {
+            &[Change::AddFile {
                 inner: "OEBPS\\n.css".into(),
                 source: s,
                 mtime: 0,
@@ -1575,7 +855,7 @@ mod tests {
         let ft = crate::archive::unix_to_filetime(1_700_000_000);
         go(
             &z,
-            &[ZipChange::AddFile {
+            &[Change::AddFile {
                 inner: "m.txt".into(),
                 source: s,
                 mtime: ft,
@@ -1605,7 +885,7 @@ mod tests {
         let before = std::fs::read(&z).unwrap();
         let r = go(
             &z,
-            &[ZipChange::Delete {
+            &[Change::Delete {
                 inner: "readme.txt".into(),
             }],
         );
@@ -1614,7 +894,7 @@ mod tests {
         // A change that does not touch them still works.
         go(
             &z,
-            &[ZipChange::Delete {
+            &[Change::Delete {
                 inner: "x.txt".into(),
             }],
         )
@@ -1659,7 +939,7 @@ mod tests {
         assert_eq!(shown_name(&stored, "A.TXT"), "A (2).TXT");
         go(
             &z,
-            &[ZipChange::Delete {
+            &[Change::Delete {
                 inner: "A (2).TXT".into(),
             }],
         )
@@ -1677,7 +957,7 @@ mod tests {
         zip_of(&z, &[("a.txt", b"lower"), ("A.TXT", b"UPPER")]);
         go(
             &z,
-            &[ZipChange::Delete {
+            &[Change::Delete {
                 inner: "A (2).TXT".into(),
             }],
         )
@@ -1690,13 +970,20 @@ mod tests {
         let t = TempDir::new("zw-tree-clash");
         let z = t.file("a.zip");
         zip_of(&z, &[("x", b"file x"), ("x/y", b"y"), ("other.txt", b"o")]);
-        go(&z, &[ZipChange::DeleteTree { inner: "x".into() }]).unwrap();
+        go(
+            &z,
+            &[Change::DeleteTree {
+                inner: "x".into(),
+                keep_special: false,
+            }],
+        )
+        .unwrap();
         assert_eq!(names(&z), ["x", "other.txt"]);
         assert_eq!(read_entry(&z, "x").unwrap(), b"file x");
         // The file, shown as `x (2)`, is deleted by that name.
         go(
             &z,
-            &[ZipChange::Delete {
+            &[Change::Delete {
                 inner: "x (2)".into(),
             }],
         )
@@ -1722,14 +1009,21 @@ mod tests {
         );
         go(
             &z,
-            &[ZipChange::RenameTree {
+            &[Change::RenameTree {
                 from: "d".into(),
                 to: "e".into(),
             }],
         )
         .unwrap();
         assert_eq!(names(&z), ["e/f.txt", "e/.DS_Store", "__MACOSX/d/._f.txt"]);
-        go(&z, &[ZipChange::DeleteTree { inner: "e".into() }]).unwrap();
+        go(
+            &z,
+            &[Change::DeleteTree {
+                inner: "e".into(),
+                keep_special: false,
+            }],
+        )
+        .unwrap();
         assert_eq!(names(&z), ["__MACOSX/d/._f.txt"]);
     }
 
@@ -1740,7 +1034,7 @@ mod tests {
         zip_of(&z, &[("x", b"file x"), ("x/y", b"y")]);
         go(
             &z,
-            &[ZipChange::Rename {
+            &[Change::Rename {
                 from: "x (2)".into(),
                 to: "z".into(),
             }],
@@ -1774,7 +1068,7 @@ mod tests {
         let s = src(&t, "n.txt", b"new");
         go(
             &z,
-            &[ZipChange::AddFile {
+            &[Change::AddFile {
                 inner: format!("{folder}\\n.txt"),
                 source: s,
                 mtime: 0,
@@ -1801,7 +1095,7 @@ mod tests {
         std::fs::write(&z, &bytes).unwrap();
         let r = go(
             &z,
-            &[ZipChange::AddDir {
+            &[Change::AddDir {
                 inner: "New".into(),
             }],
         );
@@ -1839,11 +1133,25 @@ mod tests {
         drop(file);
         let r = go(
             &z,
-            &[ZipChange::AddDir {
+            &[Change::AddDir {
                 inner: "New".into(),
             }],
         );
         assert_eq!(r, Err(E_DUPLICATE_NAMES));
         assert_eq!(std::fs::read(&z).unwrap(), bytes, "unchanged");
+    }
+
+    #[test]
+    fn a_read_only_zip_is_not_changed() {
+        let t = TempDir::new("zw-ro");
+        let z = t.file("a.zip");
+        zip_of(&z, &[("a.txt", b"a")]);
+        let before = std::fs::read(&z).unwrap();
+        crate::archive::extract::tests_set_attributes(&z, 0x1);
+        let got = go(&z, &[Change::AddDir { inner: "d".into() }]);
+        crate::archive::extract::tests_set_attributes(&z, 0x80);
+        assert_eq!(got, Err(crate::archive::E_FILE_READ_ONLY));
+        assert_eq!(std::fs::read(&z).unwrap(), before);
+        assert!(no_temp_left(&t.0));
     }
 }

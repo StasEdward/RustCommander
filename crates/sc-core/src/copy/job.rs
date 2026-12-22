@@ -122,7 +122,7 @@ pub struct JobSpec {
 #[derive(Debug, Clone)]
 pub struct ArchiveEdit {
     pub archive: WPath,
-    pub changes: Vec<crate::archive::zip_write::ZipChange>,
+    pub changes: Vec<crate::archive::change::Change>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1193,7 +1193,7 @@ fn new_entries(spec: &JobSpec) -> crate::archive::zip_write::NewEntries {
 fn write_changes(
     job: &Job,
     archive: &WPath,
-    changes: &[crate::archive::zip_write::ZipChange],
+    changes: &[crate::archive::change::Change],
     new: &crate::archive::zip_write::NewEntries,
     counters: &Counters,
     summary: &mut Summary,
@@ -1243,7 +1243,7 @@ fn run_archive_write_with(
     wake: &(dyn Fn() + Send + Sync),
     skip: Option<&PackSkip>,
 ) -> Summary {
-    use crate::archive::zip_write::ZipChange;
+    use crate::archive::change::Change;
     let mut summary = empty_summary();
     *lock(&sh.state) = JobState::Scanning;
     let lane = Arc::new(Lane::default());
@@ -1325,7 +1325,7 @@ fn run_archive_write_with(
         }
     }
     let refused = |top: Option<usize>| top.is_some_and(|k| own[k]);
-    let mut changes: Vec<ZipChange> = Vec::new();
+    let mut changes: Vec<Change> = Vec::new();
     let mut taken: HashSet<String> = HashSet::new();
     for (i, d) in plan.dirs.iter().enumerate() {
         if refused(job.dir_top[i]) {
@@ -1338,7 +1338,7 @@ fn run_archive_write_with(
             && index.get(&wide(&inner)).is_none()
             && taken.insert(inner.to_uppercase())
         {
-            changes.push(ZipChange::AddDir { inner });
+            changes.push(Change::AddDir { inner });
         }
     }
     let mut done: Vec<&PlanFile> = Vec::new();
@@ -1435,20 +1435,20 @@ fn run_archive_write_with(
         let key = target.to_uppercase();
         taken.insert(key.clone());
         if replace_existing && from.is_some() {
-            changes.push(ZipChange::Delete {
+            changes.push(Change::Delete {
                 inner: target.clone(),
             });
         }
         let change = match from {
-            Some(src) if moving => ZipChange::Rename {
+            Some(src) if moving => Change::Rename {
                 from: src,
                 to: target,
             },
-            Some(src) => ZipChange::Copy {
+            Some(src) => Change::Copy {
                 from: src,
                 to: target,
             },
-            None => ZipChange::AddFile {
+            None => Change::AddFile {
                 inner: target,
                 source: f.source.clone(),
                 mtime: f.mtime,
@@ -1459,8 +1459,8 @@ fn run_archive_write_with(
         // One moved within the archive goes, like a moved file that was overwritten.
         let at = match replace_planned {
             Some(at) => match &changes[at] {
-                ZipChange::Rename { from: old, .. } => {
-                    changes[at] = ZipChange::Delete { inner: old.clone() };
+                Change::Rename { from: old, .. } => {
+                    changes[at] = Change::Delete { inner: old.clone() };
                     changes.push(change);
                     changes.len() - 1
                 }
@@ -1483,7 +1483,7 @@ fn run_archive_write_with(
             if let Some(src) = inner_of(&archive, &d.source)
                 && !src.is_empty()
             {
-                changes.push(ZipChange::Delete { inner: src });
+                changes.push(Change::Delete { inner: src });
             }
         }
     }
@@ -1551,7 +1551,7 @@ fn move_out_of_zip(
     archive: &WPath,
     index: &crate::archive::ArchiveIndex,
 ) -> Summary {
-    use crate::archive::zip_write::ZipChange;
+    use crate::archive::change::Change;
     let mut copy = spec.clone();
     copy.kind = Kind::Copy;
     // What is extracted is deleted from the archive below: each file has to be on the
@@ -1596,15 +1596,18 @@ fn move_out_of_zip(
         let is_dir = index.get(&wide(&inner)).is_some_and(|e| e.entry.is_dir());
         if all_out && spec.mask.is_match_all() {
             let change = if is_dir {
-                ZipChange::DeleteTree { inner }
+                Change::DeleteTree {
+                    inner,
+                    keep_special: false,
+                }
             } else {
-                ZipChange::Delete { inner }
+                Change::Delete { inner }
             };
             changes.push((s.clone(), change));
         } else {
             for f in files.iter().filter(|f| extracted.contains(&up(&f.source))) {
                 if let Some(i) = inner_of(archive, &f.source) {
-                    changes.push((f.source.clone(), ZipChange::Delete { inner: i }));
+                    changes.push((f.source.clone(), Change::Delete { inner: i }));
                 }
             }
         }
@@ -1627,7 +1630,7 @@ fn move_out_of_zip(
         );
         return summary;
     }
-    let changes: Vec<ZipChange> = changes.into_iter().map(|(_, c)| c).collect();
+    let changes: Vec<Change> = changes.into_iter().map(|(_, c)| c).collect();
     let empty = Plan::default();
     let job = Job::new(id, spec, sh, events, wake, &empty);
     let lane = Arc::new(Lane::default());
@@ -5985,7 +5988,7 @@ mod tests {
 
     #[test]
     fn move_out_keeps_entries_changed_during_extraction() {
-        use crate::archive::zip_write::{ZipChange, rewrite};
+        use crate::archive::{change::Change, zip_write::rewrite};
         let t = Tmp::new("zw_move_changed");
         let z = t.path("a.zip");
         zip_with(&z, &[("a.txt", b"aaa"), ("b.txt", b"bbb")]);
@@ -5997,7 +6000,7 @@ mod tests {
             if let JobEvent::Conflict(_) = ev {
                 // Someone saves a.txt into the zip while the move waits (an F4 save-back
                 // that got the archive right after the extraction let go of it).
-                let change = ZipChange::AddFile {
+                let change = Change::AddFile {
                     inner: "a.txt".into(),
                     source: t.w("newer"),
                     mtime: 0,
@@ -6103,7 +6106,7 @@ mod tests {
 
     #[test]
     fn archive_edit_delete_and_new_folder() {
-        use crate::archive::zip_write::ZipChange;
+        use crate::archive::change::Change;
         let t = Tmp::new("zw_edit");
         let z = t.path("a.zip");
         zip_with(&z, &[("a.txt", b"a"), ("b.txt", b"b")]);
@@ -6118,10 +6121,10 @@ mod tests {
             archive_edit: Some(ArchiveEdit {
                 archive: wp(&z),
                 changes: vec![
-                    ZipChange::Delete {
+                    Change::Delete {
                         inner: "a.txt".into(),
                     },
-                    ZipChange::AddDir {
+                    Change::AddDir {
                         inner: "New".into(),
                     },
                 ],
@@ -6140,7 +6143,7 @@ mod tests {
 
     #[test]
     fn write_waits_for_running_read() {
-        use crate::archive::zip_write::ZipChange;
+        use crate::archive::change::Change;
         let t = Tmp::new("zw_wait");
         let z = t.path("a.zip");
         zip_with(&z, &[("a.txt", &[5u8; 1 << 20]), ("b.txt", b"b")]);
@@ -6164,7 +6167,7 @@ mod tests {
             pack: None,
             archive_edit: Some(ArchiveEdit {
                 archive: wp(&z),
-                changes: vec![ZipChange::Delete {
+                changes: vec![Change::Delete {
                     inner: "b.txt".into(),
                 }],
             }),

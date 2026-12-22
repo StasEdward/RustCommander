@@ -2,6 +2,7 @@
 //! like folders and the copy engine can extract from them.
 
 pub mod cache;
+pub mod change;
 pub mod extract;
 pub mod gate;
 pub mod index;
@@ -10,6 +11,7 @@ pub mod pack;
 mod rar_extract;
 mod rar_reader;
 mod sevenz_reader;
+mod swap;
 mod tar_reader;
 mod zip_reader;
 pub mod zip_write;
@@ -44,9 +46,13 @@ pub const E_PASSWORD_REQUIRED: i32 = 0xA000_0017_u32 as i32;
 pub const E_WRONG_PASSWORD: i32 = 0xA000_0018_u32 as i32;
 /// The format cannot tell a wrong password from damaged data.
 pub const E_WRONG_PASSWORD_OR_DAMAGED: i32 = 0xA000_0019_u32 as i32;
-/// The zip has entries with one name (or names differing only in case) that a change
+/// The archive has entries with one name (or names differing only in case) that a change
 /// would touch or lose: it is not changed.
 pub const E_DUPLICATE_NAMES: i32 = 0xA000_001C_u32 as i32;
+/// The archive file has the read-only attribute.
+pub const E_FILE_READ_ONLY: i32 = 0xA000_0020_u32 as i32;
+/// Data follows the end of the archive: a rewrite would lose it.
+pub const E_TRAILING_DATA: i32 = 0xA000_0021_u32 as i32;
 /// A volume of a multi-volume archive is not there (callers add its name when they know it).
 pub const E_VOLUME_MISSING: i32 = 0xA000_001A_u32 as i32;
 pub const E_MEMORY_LIMIT: i32 = 0xA000_001B_u32 as i32;
@@ -177,6 +183,8 @@ pub fn error_text(hr: i32) -> Option<&'static str> {
         E_DUPLICATE_NAMES => {
             "The archive has several entries with this name (or names differing only in case); it was not changed"
         }
+        E_FILE_READ_ONLY => "The archive file is read-only; it was not changed",
+        E_TRAILING_DATA => "The archive has data after its end; it was not changed",
         E_PASSWORD_REQUIRED => "Password required",
         E_WRONG_PASSWORD => "Wrong password",
         E_WRONG_PASSWORD_OR_DAMAGED => "Wrong password or the archive is damaged",
