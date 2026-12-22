@@ -11,6 +11,7 @@ pub mod pack;
 mod rar_extract;
 mod rar_reader;
 mod sevenz_reader;
+mod streams;
 mod swap;
 mod tar_reader;
 mod zip_reader;
@@ -234,7 +235,6 @@ fn rar_volume_of(lower: &str) -> bool {
 /// The format of a file from its first bytes, whatever its name (Ctrl+PgDn). A gzip,
 /// bzip2 or xz stream counts only if it decompresses to a tar.
 pub fn detect_by_content(path: &WPath) -> Option<Format> {
-    use std::io::Read;
     let mut file = open_read(path).ok()?;
     let mut head = [0u8; 512];
     let n = read_full(&mut file, &mut head);
@@ -266,22 +266,18 @@ pub fn detect_by_content(path: &WPath) -> Option<Format> {
     }
     // Compressed streams: look at the first 512 bytes they produce.
     let file = open_read(path).ok()?;
-    let inner = |mut r: Box<dyn Read>| {
-        let mut block = [0u8; 512];
-        let n = read_full(&mut r, &mut block);
-        is_tar_header(&block[..n])
+    let format = if head.starts_with(&[0x1F, 0x8B]) {
+        Format::TarGz
+    } else if head.starts_with(b"BZh") {
+        Format::TarBz2
+    } else if head.starts_with(&[0xFD, b'7', b'z', b'X', b'Z', 0x00]) {
+        Format::TarXz
+    } else {
+        return None;
     };
-    if head.starts_with(&[0x1F, 0x8B]) {
-        return inner(Box::new(flate2::read::GzDecoder::new(file))).then_some(Format::TarGz);
-    }
-    if head.starts_with(b"BZh") {
-        return inner(Box::new(bzip2::read::BzDecoder::new(file))).then_some(Format::TarBz2);
-    }
-    if head.starts_with(&[0xFD, b'7', b'z', b'X', b'Z', 0x00]) {
-        let reader = lzma_rust2::XzReader::new(file, false);
-        return inner(Box::new(reader)).then_some(Format::TarXz);
-    }
-    None
+    let mut block = [0u8; 512];
+    let n = read_full(&mut streams::Input::open(file, format), &mut block);
+    is_tar_header(&block[..n]).then_some(format)
 }
 
 /// What identifies an archive for its password and temp copies: for a RAR volume, the
@@ -399,17 +395,12 @@ pub fn detect_sfx(path: &WPath) -> Option<Format> {
 /// any file of zeros: it is recognized when the name says tar (`x.tar`, `x.tar.gz`...)
 /// and the (decompressed) data starts with a zero block or is empty.
 pub fn detect_empty_tar(path: &WPath) -> Option<Format> {
-    use std::io::Read;
     let name = path.as_wide().rsplit(|&c| c == u16::from(b'\\')).next()?;
     let format = detect_by_name(name)?;
-    let file = std::io::BufReader::new(open_read(path).ok()?);
-    let mut r: Box<dyn Read> = match format {
-        Format::Tar => Box::new(file),
-        Format::TarGz => Box::new(flate2::read::GzDecoder::new(file)),
-        Format::TarBz2 => Box::new(bzip2::read::BzDecoder::new(file)),
-        Format::TarXz => Box::new(lzma_rust2::XzReader::new(file, false)),
-        Format::Zip | Format::SevenZ | Format::Rar => return None,
-    };
+    if matches!(format, Format::Zip | Format::SevenZ | Format::Rar) {
+        return None;
+    }
+    let mut r = streams::Input::open(open_read(path).ok()?, format);
     let mut block = [0u8; 512];
     let n = read_full(&mut r, &mut block);
     let zeros = (n == 0 || n == 512) && block[..n].iter().all(|&b| b == 0);

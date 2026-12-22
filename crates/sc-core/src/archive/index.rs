@@ -1046,6 +1046,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_tar_of_several_streams_lists_whole() {
+        use crate::archive::streams::tests::{COMPRESSED, packed};
+        let t = TempDir::new("streams");
+        let tarb = tar_tree();
+        for f in COMPRESSED {
+            let mut file = packed(&tarb[..700], f);
+            file.extend(packed(&tarb[700..], f));
+            let p = t.file("s.bin");
+            std::fs::write(&p, file).unwrap();
+            let ix = index_of(&p);
+            assert_eq!(ix.format, f);
+            assert_eq!(names_of(&ix, ""), ["a", "d.txt", "e"], "{f:?}");
+        }
+    }
+
+    #[test]
     fn encrypted_zip_entry_marked() {
         let ix = from_raw(
             Format::Zip,

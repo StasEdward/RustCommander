@@ -3,7 +3,8 @@
 //! packed by `zip_write` (`rewrite_with`), the way files are added into a zip.
 
 use super::extract::ArchiveHr;
-use super::{Password, io_hr};
+use super::streams::Output;
+use super::{Format, Password, io_hr};
 use crate::copy::file::{Control, Counters, E_ABORTED};
 use crate::path::WPath;
 use std::io::{Read, Write};
@@ -41,6 +42,18 @@ impl PackFormat {
             PackFormat::TarGz => "tar.gz",
             PackFormat::TarBz2 => "tar.bz2",
             PackFormat::TarXz => "tar.xz",
+        }
+    }
+
+    /// What the readers call it.
+    fn archive_format(self) -> Format {
+        match self {
+            PackFormat::Zip => Format::Zip,
+            PackFormat::SevenZ => Format::SevenZ,
+            PackFormat::Tar => Format::Tar,
+            PackFormat::TarGz => Format::TarGz,
+            PackFormat::TarBz2 => Format::TarBz2,
+            PackFormat::TarXz => Format::TarXz,
         }
     }
 
@@ -387,31 +400,11 @@ fn write_tar(
     sources: &Sources<'_>,
 ) -> Result<std::fs::File, i32> {
     let hr = |e: std::io::Error| sources.hr(&e);
-    match (format, level.stream()) {
-        (PackFormat::Tar, _) | (_, None) => tar_into(out, items, sources)?.into_file(),
-        (PackFormat::TarGz, Some(l)) => {
-            let gz = flate2::write::GzEncoder::new(out, flate2::Compression::new(l));
-            tar_into(gz, items, sources)?
-                .finish()
-                .map_err(hr)?
-                .into_file()
-        }
-        (PackFormat::TarBz2, Some(l)) => {
-            let bz = bzip2::write::BzEncoder::new(out, bzip2::Compression::new(l));
-            tar_into(bz, items, sources)?
-                .finish()
-                .map_err(hr)?
-                .into_file()
-        }
-        (_, Some(l)) => {
-            let options = lzma_rust2::XzOptions::with_preset(l);
-            let xz = lzma_rust2::XzWriter::new(out, options).map_err(hr)?;
-            tar_into(xz, items, sources)?
-                .finish()
-                .map_err(hr)?
-                .into_file()
-        }
-    }
+    let out = Output::new(out, format.archive_format(), level.stream(), 1).map_err(hr)?;
+    tar_into(out, items, sources)?
+        .finish()
+        .map_err(hr)?
+        .into_file()
 }
 
 /// The tar of `items` written into `out`, which it gives back.
@@ -488,8 +481,8 @@ fn os_path(path: &WPath) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::archive::build_index;
     use crate::archive::index::tests::{TempDir, w, wpath};
-    use crate::archive::{Format, build_index};
     use std::sync::atomic::{AtomicBool, AtomicU64};
 
     #[test]
@@ -596,13 +589,7 @@ mod tests {
                 };
                 let p = pack(&t, &opts);
                 let ix = build_index(&wpath(&p), None, &AtomicBool::new(false)).unwrap();
-                let want = match format {
-                    PackFormat::SevenZ => Format::SevenZ,
-                    PackFormat::Tar => Format::Tar,
-                    PackFormat::TarGz => Format::TarGz,
-                    PackFormat::TarBz2 => Format::TarBz2,
-                    _ => Format::TarXz,
-                };
+                let want = format.archive_format();
                 // A tar at Store is a plain tar.
                 if format == PackFormat::Tar || level != Level::Store {
                     assert_eq!(ix.format, want, "{format:?} {level:?}");

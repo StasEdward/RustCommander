@@ -1,6 +1,7 @@
 //! Catalogue reader for tar archives, plain or compressed with gzip, bzip2 or xz.
 
 use super::index::{Locator, RawEntry, RawKind};
+use super::streams::Input;
 use super::{E_DAMAGED, E_TOO_LARGE, Format, io_hr, open_read};
 use crate::copy::file::E_ABORTED;
 use crate::path::WPath;
@@ -9,13 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The decompressed tar stream of an archive file, behind a `HeaderGuard`.
 pub(crate) fn open_stream(path: &WPath, format: Format) -> Result<Box<dyn Read>, i32> {
-    let file = super::open_pass(path).map_err(|e| io_hr(&e))?;
-    Ok(match format {
-        Format::TarGz => Box::new(HeaderGuard::new(flate2::read::GzDecoder::new(file))),
-        Format::TarBz2 => Box::new(HeaderGuard::new(bzip2::read::BzDecoder::new(file))),
-        Format::TarXz => Box::new(HeaderGuard::new(lzma_rust2::XzReader::new(file, false))),
-        _ => Box::new(HeaderGuard::new(file)),
-    })
+    let file = open_read(path).map_err(|e| io_hr(&e))?;
+    Ok(Box::new(HeaderGuard::new(Input::open(file, format))))
 }
 
 #[cfg(test)]

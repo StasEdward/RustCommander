@@ -2,8 +2,8 @@
 //! of a 10,000-entry zip and of a ~1 GiB tar.gz; then the time to add one small file to a
 //! 10,000-entry zip and to a 1 GiB zip (a rewrite that raw-copies every other entry).
 //!
-//! Usage: cargo run --release -p sc-core --example archive_bench [zipwrite]
-//! (`zipwrite` runs only the zip writing part.)
+//! Usage: cargo run --release -p sc-core --example archive_bench [zipwrite|tgz]
+//! (`zipwrite` and `tgz` run only that part.)
 //! The archives are written to %TEMP%\sc-bench-archive and removed at the end.
 
 use sc_core::archive::build_index;
@@ -24,6 +24,12 @@ fn main() {
         return;
     }
 
+    if std::env::args().nth(1).as_deref() == Some("tgz") {
+        tgz_bench(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+
     let zip_path = dir.join("10k.zip");
     let t = Instant::now();
     make_zip(&zip_path, 10_000);
@@ -35,16 +41,7 @@ fn main() {
     );
     report("10,000-entry zip", &zip_path);
 
-    let tgz_path = dir.join("1g.tar.gz");
-    let t = Instant::now();
-    make_tgz(&tgz_path, 1024, 1 << 20);
-    println!(
-        "wrote {} ({} bytes, 1 GiB uncompressed) in {:?}",
-        tgz_path.display(),
-        size(&tgz_path),
-        t.elapsed()
-    );
-    report("1 GiB tar.gz (1,024 x 1 MiB)", &tgz_path);
+    tgz_bench(&dir);
 
     let rar_path = dir.join("10k.rar");
     let t = Instant::now();
@@ -70,6 +67,20 @@ fn main() {
 
     zip_write_bench(&dir);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Listing a tar.gz, which reads it to its end.
+fn tgz_bench(dir: &std::path::Path) {
+    let tgz_path = dir.join("1g.tar.gz");
+    let t = Instant::now();
+    make_tgz(&tgz_path, 1024, 1 << 20);
+    println!(
+        "wrote {} ({} bytes, 1 GiB uncompressed) in {:?}",
+        tgz_path.display(),
+        size(&tgz_path),
+        t.elapsed()
+    );
+    report("1 GiB tar.gz (1,024 x 1 MiB)", &tgz_path);
 }
 
 /// Adding one small file to a 10,000-entry zip and to a 1 GiB zip, median of 3.
