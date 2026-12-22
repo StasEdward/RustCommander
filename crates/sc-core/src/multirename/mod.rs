@@ -5,6 +5,8 @@ use crate::filename::{NameProblem, check_name};
 use crate::sort::fold;
 use std::collections::{HashMap, HashSet};
 
+pub mod run;
+
 /// A local date and time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stamp {
