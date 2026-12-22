@@ -1,5 +1,7 @@
 # Writing into Existing 7z and tar Archives Implementation Plan
 
+**Status:** done 2026-12-22; the steps below were not ticked off one by one.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Every panel operation that works inside a zip works inside a 7z, tar, tar.gz, tar.bz2 and tar.xz.

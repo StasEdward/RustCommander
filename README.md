@@ -421,7 +421,7 @@ Done:
 - Writing into zip, 7z and tar archives: copy, move, new folder, rename, delete, F4 save-back.
 - Packing new zip, 7z and tar archives (Alt+F5).
 - Folder compare and synchronization; file compare (text and hex).
-- Multi-Rename (Ctrl+M).
+- Multi-Rename (Ctrl+M) on disk, with Undo, and in zip, 7z and tar archives.
 - Configurable hotkeys.
 
 Planned or not done yet:

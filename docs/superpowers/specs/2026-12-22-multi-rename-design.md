@@ -1,6 +1,6 @@
 # Multi-Rename Design
 
-Approved 2026-12-22. Lines marked *(call)* were not discussed: they are the author's choices.
+Approved and built 2026-12-22. Lines marked *(call)* were not discussed: they are the author's choices.
 
 ## Intent
 
@@ -68,7 +68,7 @@ be negative; Digits (1 to 9) pads with zeros.
 - `same new name twice` for each of the items that would get one name.
 - `the name is taken` where another item of the folder, shown or hidden, has it and keeps it.
 
-Names are compared ignoring case. The last three are drawn in the error color and keep Rename off,
+Names are compared ignoring case, as the disk does. The last three are drawn in the error color and keep Rename off,
 as does a list in which nothing changes.
 
 ## Renaming on disk
@@ -82,7 +82,8 @@ as does a list in which nothing changes.
 - It runs on a thread. The window shows progress, and its Close button becomes Cancel: it stops
   after the current item.
 - A failure does not stop the others. Afterwards the Status column says `renamed` or the reason,
-  failures first, and the fields are off.
+  failures first, and the fields are off. When nothing at all was renamed the fields stay on, so that
+  Rename can be tried again.
 - **Undo** renames what was done back, in the same way, and brings the fields back. It is there
   until the window is closed.
 - Unlike Shift+F6 there is no question for administrator rights: such an item fails with "Access is
@@ -93,7 +94,7 @@ as does a list in which nothing changes.
 
 In zip, 7z and tar the same window, preview and checks; Rename closes it and starts one archive
 edit with all the renames, so the archive is rewritten once, with the usual progress window. There
-is no Undo there. RAR is refused as for Shift+F6. This needs the archive writing of PR 44 in `main`.
+is no Undo there. RAR is refused as for Shift+F6.
 
 Search results and servers are refused with a message.
 

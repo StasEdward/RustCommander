@@ -3,7 +3,9 @@
 Dual-panel file manager for Windows x64, written in Rust on top of the raw `windows` crate (windows-rs).
 Priorities, in order: responsiveness, small binary, feature set.
 
-Status: planning. The repository folder was empty when this plan was written (2026-12-07).
+Status (2026-12-22): M0 to M4 are done, and M5 but for the MFT/USN index; what came after is at the end
+of section 5. Not done yet: the MFT/USN index, FTP, checksums. The repository folder was empty when this
+plan was written (2026-12-07).
 
 ---
 
@@ -57,7 +59,7 @@ Notes:
 ### 1.3 Other decisions (2026-12-07)
 
 - File operations: F5/F6 use an own TC-style copy engine and queue (done: dialog, background windows, pause, F2 queue, conflicts); F8/Del, rename and new folder still use `IFileOperation`. A speed limit is not planned yet.
-- Hotkeys: follow Total Commander defaults (F3-F8, Alt+F7, Ctrl+T/W, Ctrl+Tab, Insert/Space selection, Num+/Num-, Ctrl+R refresh, Ctrl+Q quick view later). Hotkey table is data-driven so it can be remapped in settings.
+- Hotkeys: follow Total Commander defaults (F3-F8, Alt+F7, Ctrl+T/W, Ctrl+Tab, Insert/Space selection, Num+/Num-, Ctrl+R refresh, Ctrl+Q quick view later). The hotkey table can be remapped on the Hotkeys page of the configuration window (done 2026-12-22).
 - Portable mode: settings file next to the exe (`RustCommander.ini` or `.toml`). If that folder is not writable (for example under `Program Files`), fall back to `%APPDATA%\RustCommander` and show the active path in About.
 
 ---
@@ -202,13 +204,21 @@ Each milestone ends with a release build, size measurement, and the acceptance c
 - F3 quick viewer (text/hex, memory-mapped), F4 open in external editor (configurable).
 - Quick filter in panel (type to filter `view`).
 - Folder size calculation (Space on folder) in background.
-- Settings UI (fonts, colors, hotkeys, theme mode); the file itself exists since M0.
-- Optional MFT/USN index via elevated helper.
+- Settings UI (fonts, colors, hotkeys, theme mode); the file itself exists since M0. Fonts and colors
+  done 2026-12-21, hotkeys 2026-12-22. Design: `docs/superpowers/specs/2026-12-22-hotkeys-design.md`.
+- Optional MFT/USN index via elevated helper (not done).
 
 ### Compare and synchronize (done 2026-12-08)
 - Shift+F2 folder compare in the panels, Ctrl+Shift+F2 synchronization (no deletes),
   Ctrl+Shift+F3 file compare (text diff / hex). Design:
   `docs/superpowers/specs/2026-12-08-compare-design.md`.
+
+### Multi-Rename (done 2026-12-22)
+- Ctrl+M: new names by masks, find and replace, case and counter, seen before anything is renamed.
+  On disk on a thread, swaps and rings included, never over an existing file, with Undo; in zip, 7z
+  and tar as one rewrite of the archive, without Undo.
+- Left out for now: SSH servers, regular expressions, saved templates, files from subfolders.
+  Design: `docs/superpowers/specs/2026-12-22-multi-rename-design.md`.
 
 ### Archives as folders
 - Step 1, done (2026-12-08): read-only browsing of zip, 7z, tar, tar.gz, tar.bz2 and tar.xz
@@ -250,6 +260,6 @@ Quality:
 
 1. ~~Minimum Windows version~~ Decided 2026-12-07: support Windows 10 and 11 (see section 1.1).
 2. ~~Copy engine~~ Done: own TC-style copy queue for F5/F6; F8/Del, rename and new folder still use `IFileOperation`.
-3. ~~Hotkeys~~ Decided: Total Commander defaults, remappable (section 1.3).
+3. ~~Hotkeys~~ Decided: Total Commander defaults, remappable (section 1.3); done 2026-12-22.
 4. ~~Portable mode~~ Decided: yes, with `%APPDATA%` fallback (section 1.3).
 5. ~~Dark theme~~ Decided: built in from M0 (section 1.2).
