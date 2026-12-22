@@ -18,7 +18,5 @@ archive above: **all are identical to the originals, except one**:
   program uses (the lexers that are not copied are removed from the list, and a comment says so).
   Nothing else in it differs.
 
-`version.txt` of each folder is the one of the archive, written by hand (`570`, `560`).
-
 To update: unpack the new archives, copy the same folders over, and cut the list of lexers in
 `Lexilla.cxx` to the ones in `lexers/` again.
