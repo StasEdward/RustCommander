@@ -2,6 +2,7 @@
 //! of the file: `pbzip2` and others write one tar as several gzip, bzip2 or xz streams, one
 //! after another, and a reader that stops after the first loses the rest.
 
+use super::tar_raw::Skip;
 use super::{Format, PASS_BUFFER};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -139,6 +140,8 @@ pub(crate) struct Input {
     decoder: Option<Decoder>,
     format: Format,
     trailing: bool,
+    /// Of the file.
+    len: u64,
     taken: Arc<AtomicU64>,
 }
 
@@ -146,6 +149,7 @@ impl Input {
     /// `file` from where it stands, for one of the tar formats.
     pub(crate) fn open(file: File, format: Format) -> Input {
         let taken = Arc::new(AtomicU64::new(0));
+        let len = file.metadata().map_or(u64::MAX, |m| m.len());
         let src = Source {
             file: BufReader::with_capacity(PASS_BUFFER, file),
             peeked: [0; MAGIC],
@@ -153,8 +157,11 @@ impl Input {
             len: 0,
             taken: taken.clone(),
         };
+        // A file of no bytes is an empty tar, compressed or not (see `detect_empty_tar`).
+        let empty = len == 0 && format != Format::Tar;
         Input {
-            decoder: Some(Decoder::new(src, format)),
+            decoder: (!empty).then(|| Decoder::new(src, format)),
+            len,
             format,
             trailing: false,
             taken,
@@ -162,15 +169,30 @@ impl Input {
     }
 
     /// The input was read to its end and something other than zeros follows it.
-    #[allow(dead_code)] // until the tar writer is in
     pub(crate) fn trailing(&self) -> bool {
         self.trailing
     }
 
     /// How many bytes of the file were used so far.
-    #[allow(dead_code)] // until the tar writer is in
     pub(crate) fn taken(&self) -> u64 {
         self.taken.load(Ordering::Relaxed)
+    }
+}
+
+impl Skip for Input {
+    /// A plain tar is not read where nobody looks. Past the end of the file it is: the
+    /// read then finds the damage.
+    fn skip(&mut self, n: u64) -> std::io::Result<bool> {
+        let left = self.len.saturating_sub(self.taken());
+        let Some(Decoder::Plain(s)) = &mut self.decoder else {
+            return Ok(false);
+        };
+        let (Ok(delta), true) = (i64::try_from(n), n <= left) else {
+            return Ok(false);
+        };
+        s.file.seek_relative(delta)?;
+        self.taken.fetch_add(n, Ordering::Relaxed);
+        Ok(true)
     }
 }
 
@@ -199,7 +221,6 @@ impl Read for Input {
 
 /// Threads and block size of an xz made with several threads: more threads win little and
 /// each needs its own block and dictionary in memory (docs/metrics.md).
-#[allow(dead_code)] // until the tar writer is in
 pub(crate) const XZ_THREADS: u32 = 4;
 const XZ_BLOCK: u64 = 24 << 20;
 
@@ -281,7 +302,6 @@ impl Write for Output {
 }
 
 /// The level a bzip2 file was made with, from its first bytes; 9 if they do not say.
-#[allow(dead_code)] // until the tar writer is in
 pub(crate) fn bzip2_level(head: &[u8]) -> u32 {
     match head {
         [b'B', b'Z', b'h', d @ b'1'..=b'9', ..] => u32::from(d - b'0'),

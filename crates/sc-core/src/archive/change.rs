@@ -293,6 +293,13 @@ impl<'a> Keys<'a> {
     }
 }
 
+/// What a rewrite did beyond its changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rewritten {
+    /// Inner paths of the special entries that a `keep_special` delete left.
+    pub kept: Vec<String>,
+}
+
 /// How many bytes the added files hold now; an error for one that cannot be looked at.
 pub(crate) fn added_bytes(changes: &[Change]) -> Result<u64, i32> {
     let mut added = 0u64;

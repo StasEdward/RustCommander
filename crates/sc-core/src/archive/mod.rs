@@ -13,7 +13,10 @@ mod rar_reader;
 mod sevenz_reader;
 mod streams;
 mod swap;
+mod tar_raw;
 mod tar_reader;
+#[allow(dead_code)] // until `write` is in
+mod tar_write;
 mod zip_reader;
 pub mod zip_write;
 

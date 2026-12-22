@@ -215,7 +215,7 @@ impl std::fmt::Display for ArchiveHr {
 impl std::error::Error for ArchiveHr {}
 
 /// The archive HRESULT an I/O error from an archive reader stands for, if it carries one.
-fn carried_hr(e: &std::io::Error) -> Option<i32> {
+pub(crate) fn carried_hr(e: &std::io::Error) -> Option<i32> {
     e.get_ref()
         .and_then(|inner| inner.downcast_ref::<ArchiveHr>())
         .map(|h| h.0)

@@ -379,7 +379,6 @@ pub(crate) enum Stored {
     File,
     Dir,
     /// A device, FIFO or other entry the listing leaves out.
-    #[allow(dead_code)] // until the tar writer is in
     Special,
 }
 

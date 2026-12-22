@@ -231,17 +231,17 @@ pub fn write_stream_counting(
 }
 
 /// Opens and reads the sources for a writer, and keeps which one failed.
-struct Sources<'a> {
-    ctl: &'a Control,
-    counters: &'a Counters,
-    failed_on: &'a std::cell::RefCell<Option<WPath>>,
-    files_done: &'a AtomicU64,
+pub(crate) struct Sources<'a> {
+    pub ctl: &'a Control,
+    pub counters: &'a Counters,
+    pub failed_on: &'a std::cell::RefCell<Option<WPath>>,
+    pub files_done: &'a AtomicU64,
 }
 
 impl Sources<'_> {
     /// A reader of `source` that opens it at its first read, and counts it as packed then if
     /// `count`.
-    fn reader(&self, source: &WPath, size: u64, count: bool) -> SourceFile<'_> {
+    pub(crate) fn reader(&self, source: &WPath, size: u64, count: bool) -> SourceFile<'_> {
         SourceFile {
             path: source.clone(),
             file: None,
@@ -252,14 +252,14 @@ impl Sources<'_> {
     }
 
     /// The error a writer gave, as an HRESULT: what a source read carried, else the write's.
-    fn hr(&self, e: &std::io::Error) -> i32 {
+    pub(crate) fn hr(&self, e: &std::io::Error) -> i32 {
         e.get_ref()
             .and_then(|inner| inner.downcast_ref::<ArchiveHr>())
             .map_or_else(|| io_hr(e), |h| h.0)
     }
 }
 
-struct SourceFile<'a> {
+pub(crate) struct SourceFile<'a> {
     path: WPath,
     file: Option<std::fs::File>,
     size: u64,
@@ -407,19 +407,31 @@ fn write_tar(
         .into_file()
 }
 
+/// The header of a new entry, without its name and checksum.
+pub(crate) fn entry_header(item: &PackItem) -> tar::Header {
+    let mut header = tar::Header::new_gnu();
+    let secs = (item.mtime / 10_000_000).saturating_sub(11_644_473_600);
+    header.set_mtime(secs);
+    if item.source.is_some() {
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(if item.attrs & 1 != 0 { 0o444 } else { 0o644 });
+        header.set_size(item.size);
+    } else {
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_mode(0o755);
+        header.set_size(0);
+    }
+    header
+}
+
 /// The tar of `items` written into `out`, which it gives back.
 fn tar_into<W: Write>(out: W, items: &[PackItem], sources: &Sources<'_>) -> Result<W, i32> {
     let mut tar = tar::Builder::new(out);
     for item in items {
-        let mut header = tar::Header::new_gnu();
-        let secs = (item.mtime / 10_000_000).saturating_sub(11_644_473_600);
-        header.set_mtime(secs);
+        let mut header = entry_header(item);
         let name = item.inner.replace('\\', "/");
         let written = match &item.source {
             Some(src) => {
-                header.set_entry_type(tar::EntryType::Regular);
-                header.set_mode(if item.attrs & 1 != 0 { 0o444 } else { 0o644 });
-                header.set_size(item.size);
                 let data = sources.reader(src, item.size, false).take(item.size);
                 // A file that shrank since it was planned: the declared size is filled.
                 tar.append_data(&mut header, &name, ShortFill(data, item.size))
@@ -427,12 +439,7 @@ fn tar_into<W: Write>(out: W, items: &[PackItem], sources: &Sources<'_>) -> Resu
                         sources.files_done.fetch_add(1, Ordering::Relaxed);
                     })
             }
-            None => {
-                header.set_entry_type(tar::EntryType::Directory);
-                header.set_mode(0o755);
-                header.set_size(0);
-                tar.append_data(&mut header, format!("{name}/"), std::io::empty())
-            }
+            None => tar.append_data(&mut header, format!("{name}/"), std::io::empty()),
         };
         written.map_err(|e| sources.hr(&e))?;
     }
