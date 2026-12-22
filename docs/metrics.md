@@ -221,3 +221,21 @@ Exe: 7,221,248 bytes before, 6,215,168 after (-13.9%), with no speed change beyo
 Release exe, same profile: 6,331,904 bytes on `main` before, 6,740,480 bytes with passwords for
 zip and 7z and packing (Alt+F5): +408 KB, for AES and the zip AES encryption, the LZMA2/xz
 encoder of 7z and tar.xz, and the gzip and bzip2 encoders. Speeds of packing are not measured.
+
+## Writing into 7z and tar (2026-12-22)
+Same dev PC (32 threads). Release build of `crates/sc-core/examples/archive_bench.rs rewrite`, one
+run: archives of 4 files, 100 MB of made-up words (34 MB packed as xz or 7z). "Cancel" is the time
+from the Cancel to the end of the job, with the temp file removed, asked for at 50% and at 90% of
+the time the whole change takes.
+
+| change | whole | cancel at 50% | cancel at 90% |
+|---|---|---|---|
+| 7z, delete one of 4 files of a solid block (75 MB packed again) | 8.7 s | 4.3 s | 0.9 s |
+| tar.gz, add a small file | 1.3 s | 3 ms | 4 ms |
+| tar.xz, add a small file | 10.9 s | 4.2 s | 1.1 s |
+
+- xz and LZMA2 pack on 4 threads in blocks of 8 MB. The libraries offer no way to stop a finish, so a
+  Cancel then waits for the blocks in hand. With 24 MB blocks it waited 19.6 s for the 7z (on random
+  letters, which pack several times slower than text). How much larger 8 MB blocks make the result
+  than 24 MB ones was not measured.
+- Data that packs slower than text makes that wait longer in proportion.

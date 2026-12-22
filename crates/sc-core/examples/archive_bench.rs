@@ -2,8 +2,9 @@
 //! of a 10,000-entry zip and of a ~1 GiB tar.gz; then the time to add one small file to a
 //! 10,000-entry zip and to a 1 GiB zip (a rewrite that raw-copies every other entry).
 //!
-//! Usage: cargo run --release -p sc-core --example archive_bench [zipwrite|tgz]
-//! (`zipwrite` and `tgz` run only that part.)
+//! Usage: cargo run --release -p sc-core --example archive_bench [zipwrite|tgz|rewrite]
+//! (Each of these runs only that part; `rewrite`, changing a 7z and compressed tars and
+//! cancelling that, only when named.)
 //! The archives are written to %TEMP%\sc-bench-archive and removed at the end.
 
 use sc_core::archive::build_index;
@@ -20,6 +21,12 @@ fn main() {
     std::fs::create_dir_all(&dir).expect("create dir");
     if std::env::args().nth(1).as_deref() == Some("zipwrite") {
         zip_write_bench(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+
+    if std::env::args().nth(1).as_deref() == Some("rewrite") {
+        rewrite_bench(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         return;
     }
@@ -100,6 +107,119 @@ fn zip_write_bench(dir: &std::path::Path) {
         t.elapsed()
     );
     add_report("add 1 file to a 1 GiB zip (8 x 128 MiB)", &big, &small);
+}
+
+/// Adding one small file to a 7z and to compressed tars, and how soon a Cancel in the middle of
+/// the rewrite is obeyed (from the call to the return, with the new file removed).
+fn rewrite_bench(dir: &std::path::Path) {
+    use sc_core::archive::change::Change;
+    use sc_core::archive::pack::{Level, PackItem, PackOptions, format_of_name, write_stream};
+    use sc_core::archive::write::rewrite;
+    use sc_core::copy::file::{Control, Counters};
+    let wpath = |p: &std::path::Path| WPath::parse(&p.to_string_lossy()).expect("path");
+    let small = dir.join("added.txt");
+    std::fs::write(&small, b"one small file\n").expect("write small file");
+    // 100 MB of text-like data: one solid 7z block, and four and a bit blocks of a tar.xz.
+    let each = 25 << 20;
+    let items: Vec<PackItem> = (0..4u32)
+        .map(|i| {
+            let p = dir.join(format!("blob_{i}.bin"));
+            let data = words(each, 0x1234_5678 + i);
+            std::fs::write(&p, data).expect("write blob");
+            PackItem {
+                source: Some(wpath(&p)),
+                inner: format!("blob_{i}.bin"),
+                size: each as u64,
+                mtime: 0,
+                attrs: 0x20,
+            }
+        })
+        .collect();
+    let add = [Change::AddFile {
+        inner: "added.txt".into(),
+        source: wpath(&small),
+        mtime: 0,
+        attrs: 0,
+    }];
+    let delete = [Change::Delete {
+        inner: "blob_0.bin".into(),
+    }];
+    for (name, change, what) in [
+        ("a.7z", &delete, "delete 1 of 4 files of a block"),
+        ("a.tar.gz", &add, "add 1 file"),
+        ("a.tar.xz", &add, "add 1 file"),
+    ] {
+        let p = wpath(&dir.join(name));
+        let options = PackOptions {
+            format: format_of_name(name).expect("format"),
+            level: Level::Fast,
+            password: None,
+        };
+        let (ctl, counters) = (Control::default(), Counters::default());
+        let t = Instant::now();
+        write_stream(&p, &items, &options, &ctl, &counters).expect("pack");
+        let len = size(&dir.join(name));
+        println!("{name}: packed 100 MB in {:?}", t.elapsed());
+        let run = |ctl: &Control| {
+            let new = Default::default();
+            rewrite(&p, change, &new, None, ctl, &Counters::default())
+        };
+        let (file, spare) = (dir.join(name), dir.join("spare"));
+        std::fs::copy(&file, &spare).expect("copy");
+        let t = Instant::now();
+        run(&Control::default()).expect("rewrite");
+        let whole = t.elapsed();
+        std::fs::copy(&spare, &file).expect("copy back");
+        // In the middle, and near the end, when all data is with the compressor.
+        let waits = [50, 90].map(|percent| {
+            let ctl = Control::default();
+            let (waited, result) = std::thread::scope(|s| {
+                let job = s.spawn(|| run(&ctl));
+                std::thread::sleep(whole * percent / 100);
+                let t = Instant::now();
+                ctl.cancel();
+                let r = job.join().expect("no panic");
+                (t.elapsed(), r)
+            });
+            assert!(result.is_err(), "ended before the cancel at {percent}%");
+            assert_eq!(size(&file), len, "the archive is as it was");
+            waited
+        });
+        println!(
+            "{name}, 100 MB of words, {len} bytes: {what} {whole:?}; cancel at 50% and 90% returned in {waits:?}"
+        );
+        assert!(!dir.read_dir().expect("dir").any(|e| {
+            let n = e.expect("entry").file_name();
+            n.to_string_lossy().contains("rc-tmp")
+        }));
+    }
+}
+
+/// Text of words from a list of 8,192, short numbers of the list more often: it packs about
+/// as source text does.
+fn words(len: usize, seed: u32) -> Vec<u8> {
+    let mut x = seed;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        x
+    };
+    let list: Vec<Vec<u8>> = (0..8192)
+        .map(|_| {
+            (0..3 + next() % 8)
+                .map(|_| b'a' + (next() % 26) as u8)
+                .collect()
+        })
+        .collect();
+    let mut data = Vec::with_capacity(len + 16);
+    while data.len() < len {
+        let n = next();
+        data.extend_from_slice(&list[(n >> 8) as usize % (1 << (4 + n % 10))]);
+        data.push(if n & 0xF0 == 0 { b'\n' } else { b' ' });
+    }
+    data.truncate(len);
+    data
 }
 
 fn add_report(what: &str, archive: &std::path::Path, file: &std::path::Path) {

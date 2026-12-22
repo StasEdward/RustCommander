@@ -222,7 +222,9 @@ impl Read for Input {
 /// Threads and block size of an xz made with several threads: more threads win little and
 /// each needs its own block and dictionary in memory (docs/metrics.md).
 pub(crate) const XZ_THREADS: u32 = 4;
-const XZ_BLOCK: u64 = 24 << 20;
+/// The dictionary of the levels used, the least a block can be. Once all data is handed over the
+/// compressor cannot be stopped before the blocks it holds are done, so a Cancel waits for them.
+pub(crate) const XZ_BLOCK: u64 = 8 << 20;
 
 /// The compressor of a tar being written.
 pub(crate) enum Output {

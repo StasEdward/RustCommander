@@ -8627,9 +8627,7 @@ fn sync_nothing_text(d: &TreeDiff) -> String {
 
 /// The status text for a writing command refused inside an archive.
 fn read_only_text() -> String {
-    sc_core::archive::error_text(sc_core::archive::E_READ_ONLY)
-        .unwrap_or("Archives are read-only")
-        .to_string()
+    "Archives are read-only".to_string()
 }
 
 /// Lists a folder inside an archive on a worker thread: the archive's index (cached) gives

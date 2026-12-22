@@ -53,24 +53,28 @@ RAR archives, the files of SSH servers, and consoles.
   Ctrl+PgDn opens any file whose content is one of these formats. Inside, Enter runs a file,
   F3 views it and F4 edits it (from a private temp copy that is removed at exit), and F5
   extracts to the other panel with the copy engine (progress, pause, conflicts).
-- **Zip archives are writable.** F5/F6 into an open zip adds files (F6 deletes the sources
-  only after the archive is written), F6 out of a zip extracts and then removes what came
-  out, F5/F6 within one zip copies or moves entries, F7 makes a folder, Shift+F6 renames and
-  F8 deletes (after a confirmation: there is no Recycle Bin inside an archive). F4 on a file
-  in a zip asks "Update ... in ...?" when the editor is closed and the file changed (for an
-  editor that hands the file to a window already open, a box asks to click OK when done);
-  exit asks about edits not saved yet. Each change rewrites the zip into a temp file next to
-  it, copying the untouched entries as they are (compression and encryption kept), and
-  swaps it in with `ReplaceFileW`, so a failure or Cancel leaves the original as it was.
-  Overwriting an encrypted entry is always asked about: the new version is not encrypted.
-  7z, tar and RAR stay read-only; attributes and properties inside a zip are refused.
+- **Zip, 7z and tar archives are writable** (tar.gz, tar.bz2 and tar.xz too). F5/F6 into an open
+  archive adds files (F6 deletes the sources only after the archive is written), F6 out of one
+  extracts and then removes what came out, F5/F6 within one copies or moves entries, F7 makes a
+  folder, Shift+F6 renames and F8 deletes (after a confirmation: there is no Recycle Bin inside
+  an archive). F4 on a file in an archive asks "Update ... in ...?" when the editor is closed and
+  the file changed (for an editor that hands the file to a window already open, a box asks to
+  click OK when done); exit asks about edits not saved yet. Each change writes a new archive into
+  a temp file next to the old one and swaps it in with `ReplaceFileW`, so a failure or Cancel
+  leaves the original as it was. What is not touched is copied as it is: zip entries, tar entries
+  with their modes, owners and links, and whole compressed blocks of a 7z. A 7z block that loses
+  a file is packed again, and a compressed tar is packed again as a whole, which takes longer. In
+  a zip, overwriting an encrypted entry is always asked about: the new version is not encrypted.
+  A 7z stays encrypted: files added to it get its password. RAR stays read-only; attributes and
+  properties inside an archive are refused.
 - **Packing (Alt+F5, Files > Pack...)** makes an archive of the marked files and folders (or
   the one under the cursor): zip, 7z, tar, tar.gz, tar.bz2 or tar.xz, with a compression
   level, a password for zip and 7z (AES-256; a 7z hides its names too) and "Move to the
   archive". It runs like a copy, with progress, pause, cancel and the F2 queue. A new archive
   is written beside its target and takes its name only when complete, so Cancel or an error
   leaves nothing behind; Move deletes the originals only then. Into an existing zip the files
-  are added; an existing 7z or tar is replaced after a question.
+  are added; an existing 7z or tar is replaced after a question (to add to it, open it and
+  use F5).
 - **RAR archives** (RAR 1.3 to RAR 7, solid or not) open the same way, read-only, with the
   pure Rust `rars` decoder. Enter on any volume of a set (`x.part2.rar`, `x.r00`) opens the
   whole set; a file split across volumes shows once with its full size, and when a volume is
@@ -404,14 +408,13 @@ Done:
 - Files on SSH servers; consoles in the panels' tabs.
 - Dark theme; configurable fonts and colors.
 - Browsing zip, 7z, tar and RAR archives, RAR volume sets, passwords of RAR, zip and 7z.
-- Writing into zip archives: copy, move, new folder, rename, delete, F4 save-back.
+- Writing into zip, 7z and tar archives: copy, move, new folder, rename, delete, F4 save-back.
 - Packing new zip, 7z and tar archives (Alt+F5).
 - Folder compare and synchronization; file compare (text and hex).
 
 Planned or not done yet:
 - NTFS MFT/USN-based instant search index.
 - Configurable hotkeys.
-- Writing into existing 7z and tar archives.
 - FTP, multi-rename, checksums.
 
 ## Code signing policy

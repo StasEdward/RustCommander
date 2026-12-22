@@ -121,7 +121,8 @@ file in it. This is the last open archive item of the README's roadmap.
   such a file or a folder above it is renamed, the links follow. Symbolic links keep their
   target text, as on disk.
 - Compressed tars are always compressed anew as a whole: gzip and xz level 6, bzip2 with the
-  level the old file was made with. xz uses up to 4 threads.
+  level the old file was made with. xz uses up to 4 threads and 8 MB blocks (so does a repacked
+  7z block): with 24 MB blocks a Cancel near the end waited up to 20 s.
 - **One tar compressed as several streams** (`pbzip2` writes these) is read to its end, when
   listing and extracting too. Today only the first stream is read, and a rewrite based on that
   would lose the rest. Zero padding after the last stream is accepted.
@@ -195,7 +196,8 @@ original file name and date in a gzip header are not kept.
 - How a block is unpacked and packed at the same time, and how copies within a compressed tar
   are made (a second pass over the old archive is enough).
 - How the job counts progress; the window must move during a rewrite of a large archive and
-  react to pause and cancel within a second or so.
+  react to pause and cancel within a second or so; xz and LZMA2 packing on several threads first
+  ends the blocks it holds, a few seconds (`docs/metrics.md`).
 - How long names are written into an entry that has PAX headers.
 
 ## Tests

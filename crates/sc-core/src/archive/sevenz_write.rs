@@ -11,6 +11,7 @@ use super::extract::{ArchiveHr, CHUNK, carried_hr};
 use super::index::{Stored, shown_paths};
 use super::pack::{PackItem, Sources, methods_7z, push_items, writer_error};
 use super::sevenz_reader::{SevenBlock, block_of, blocks_of, map_err, parse_archive, password_of};
+use super::streams::{XZ_BLOCK, XZ_THREADS};
 use super::swap::{Rewrite, extended};
 use super::tar_raw::write_hr;
 use super::{
@@ -19,7 +20,10 @@ use super::{
 };
 use crate::copy::file::{Control, Counters, E_ABORTED};
 use crate::path::WPath;
-use sevenz_rust2::{Archive, ArchiveEntry, ArchiveWriter, BlockDecoder, EncoderMethod, Error};
+use sevenz_rust2::encoder_options::Lzma2Options;
+use sevenz_rust2::{
+    Archive, ArchiveEntry, ArchiveWriter, BlockDecoder, EncoderConfiguration, EncoderMethod, Error,
+};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
@@ -36,8 +40,9 @@ const PRESET: u32 = 5;
 /// How many chunks a decoder may be ahead of the encoder.
 const AHEAD: usize = 4;
 
-/// How many threads unpack a block that was packed for several.
-const UNPACK_THREADS: u32 = 4;
+/// One thread unpacks: with more, the decoder first reads the whole packed block, which may
+/// be gigabytes, into memory.
+const UNPACK_THREADS: u32 = 1;
 
 #[cfg(test)]
 type Checks = std::sync::Arc<(AtomicU64, AtomicU64)>;
@@ -47,6 +52,20 @@ thread_local! {
     /// Reads of the old archive so far, and the one that cancels.
     static CHECKS: RefCell<Checks> =
         RefCell::new(std::sync::Arc::new((AtomicU64::new(0), AtomicU64::new(u64::MAX))));
+}
+
+/// Waits while paused; an error once cancelled.
+fn go_on(ctl: &Control) -> std::io::Result<()> {
+    #[cfg(test)]
+    CHECKS.with_borrow(|c| {
+        if c.0.fetch_add(1, Ordering::Relaxed) >= c.1.load(Ordering::Relaxed) {
+            ctl.cancel();
+        }
+    });
+    if ctl.is_cancelled() || !ctl.wait_if_paused() {
+        return Err(std::io::Error::other(ArchiveHr(E_ABORTED)));
+    }
+    Ok(())
 }
 
 /// The old archive, checking pause and cancel at every read.
@@ -59,15 +78,7 @@ struct Old<'a> {
 
 impl Read for Old<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        #[cfg(test)]
-        CHECKS.with_borrow(|c| {
-            if c.0.fetch_add(1, Ordering::Relaxed) >= c.1.load(Ordering::Relaxed) {
-                self.ctl.cancel();
-            }
-        });
-        if self.ctl.is_cancelled() || !self.ctl.wait_if_paused() {
-            return Err(std::io::Error::other(ArchiveHr(E_ABORTED)));
-        }
+        go_on(self.ctl)?;
         let n = self.file.read(buf)?;
         if let Some(c) = self.counters {
             c.bytes_done.fetch_add(n as u64, Ordering::Relaxed);
@@ -214,10 +225,13 @@ fn unpack(
     let done = decoder.for_each_entries(&mut |e, r| {
         let i = index;
         index += 1;
-        if !e.has_stream || !wanted(i) {
-            return Ok(true); // what is left unread is read and checked
+        if !e.has_stream {
+            return Ok(true);
         }
+        let wanted = wanted(i); // the rest is read too, for its checksum
         loop {
+            // A well packed block gives much data for one read of the archive.
+            go_on(src.ctl)?;
             let mut chunk = vec![0u8; CHUNK];
             let mut n = 0;
             while n < CHUNK {
@@ -234,7 +248,8 @@ fn unpack(
             }
             chunk.truncate(n);
             let last = n < CHUNK;
-            gone = to.send(Part::Data(chunk)).is_err() || (last && to.send(Part::End).is_err());
+            gone = wanted
+                && (to.send(Part::Data(chunk)).is_err() || (last && to.send(Part::End).is_err()));
             if last || gone {
                 return Ok(!gone);
             }
@@ -247,6 +262,16 @@ fn unpack(
     }
 }
 
+/// The coders of a new block, packing on several threads as a tar.xz.
+fn methods(password: Option<&Password>, stored: bool) -> Vec<EncoderConfiguration> {
+    let mut methods = methods_7z(password, None);
+    if !stored {
+        methods.pop();
+        methods.push(Lzma2Options::from_level_mt(PRESET, XZ_THREADS, XZ_BLOCK).into());
+    }
+    methods
+}
+
 /// Unpacks `block` and packs `entries` (index in the archive, entry with its new name; in
 /// the order of the archive) as a new one, encrypted and stored as the block was.
 fn repack(
@@ -257,8 +282,7 @@ fn repack(
     count: bool,
 ) -> Result<(), i32> {
     let password = src.password.filter(|_| src.encrypted(block));
-    let preset = (!src.stored(block)).then_some(PRESET);
-    w.set_content_methods(methods_7z(password, preset));
+    w.set_content_methods(methods(password, src.stored(block)));
     let wanted: std::collections::HashSet<usize> = entries.iter().map(|e| e.0).collect();
     #[cfg(test)]
     let checks = CHECKS.with_borrow(Checks::clone);
@@ -347,7 +371,16 @@ pub(crate) fn rewrite(
     }
     let (mut rw, file) = Rewrite::begin(archive, added_bytes(changes)?)?;
     let handle = file.try_clone().map_err(|e| io_hr(&e))?;
-    let (old, names_encrypted) = parse_archive(&mut BufReader::new(handle), password)?;
+    let (mut old, names_encrypted) = parse_archive(&mut BufReader::new(handle), password)?;
+    // New entries have attributes. Windows cannot open a 7z where only some have them (its
+    // reader takes the list of which for the attributes): the others get plain ones.
+    let new = |c: &Change| matches!(c, Change::AddFile { .. } | Change::AddDir { .. });
+    if changes.iter().any(new) {
+        for f in old.files.iter_mut().filter(|f| !f.has_windows_attributes) {
+            f.has_windows_attributes = true;
+            f.windows_attributes = if f.is_directory { 0x10 } else { 0x80 };
+        }
+    }
     refuse_trailing(&file)?;
     let src = Source {
         file: &file,
@@ -465,7 +498,7 @@ pub(crate) fn rewrite(
     }
 
     let key = password.filter(|_| encrypted);
-    w.set_content_methods(methods_7z(key, Some(PRESET)));
+    w.set_content_methods(methods(key, false));
     count += add_new(&mut w, changes, &folders, ctl, counters)?;
     w.set_encrypt_header(names_encrypted);
     let new = w.finish().map_err(|e| write_hr(&e))?;
@@ -1234,6 +1267,38 @@ mod tests {
         }
         assert!(cancelled > 5, "{cancelled}");
         assert_eq!(read(&p, None).len(), 3);
+    }
+
+    #[test]
+    fn windows_reads_an_archive_without_attributes_that_got_a_file() {
+        let t = TempDir::new("7w-noattr");
+        let p = t.file("a.7z");
+        let mut w = ArchiveWriter::create(&p).unwrap();
+        let entries = ["a", "b"].map(ArchiveEntry::new_file);
+        let data = [&b"1"[..], b"2"].map(SourceReader::new);
+        w.push_archive_entries(entries.into(), data.into()).unwrap();
+        w.finish().unwrap();
+        let (_s, src) = source(b"new");
+        go(&p, &[rename("a", "x")], None).unwrap();
+        assert!(read(&p, None).iter().all(|e| !e.0.has_windows_attributes));
+        go(&p, &[add("n", &src), mkdir("f")], None).unwrap();
+        windows_tar_reads(&t, &p);
+    }
+
+    #[test]
+    fn cancel_is_looked_at_while_a_well_packed_block_is_unpacked() {
+        // A few reads of the old archive give megabytes of data.
+        let t = TempDir::new("7w-zeros");
+        let p = t.file("a.7z");
+        let zeros = vec![0u8; 8 << 20];
+        make(&p, &[&[("a", &zeros), ("b", b"1")]], &[], None, false);
+        for name in ["b", "a"] {
+            CHECKS.set(Checks::new((AtomicU64::new(0), AtomicU64::new(u64::MAX))));
+            go(&p, &[delete(name)], None).unwrap();
+            let checks = CHECKS.with_borrow(|c| c.0.load(Ordering::Relaxed));
+            assert!(checks as usize >= zeros.len() / CHUNK, "{name}: {checks}");
+            make(&p, &[&[("a", &zeros), ("b", b"1")]], &[], None, false);
+        }
     }
 
     /// Changes the method of the first block to one that does not exist.
