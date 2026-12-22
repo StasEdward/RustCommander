@@ -270,6 +270,10 @@ RAR archives, the files of SSH servers, and consoles.
   cm_Copy=
   ```
 
+  The built-in editor (`ed_Find`, `ed_Save`...) and the hex editor (`hx_GoTo`...) are on the same
+  page. Their keys are their own: Ctrl+S may save in the editor and filter in the panels. Help >
+  Keyboard Shortcuts shows the keys as they are now.
+
 - **Per-monitor DPI aware** (Per-Monitor V2), and long paths (`\\?\`) are supported.
 - **Portable:** settings are stored in `RustCommander.ini` next to the exe. If that folder is
   not writable, the app uses `%APPDATA%\RustCommander`. Settings saved by earlier versions

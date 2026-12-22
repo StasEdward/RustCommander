@@ -39,177 +39,221 @@ pub(super) enum Command {
     EolMac,
 }
 
-/// A key with its modifiers.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) struct Key {
-    pub ctrl: bool,
-    pub shift: bool,
-    pub alt: bool,
-    pub vk: u16,
-}
-
-const fn key(ctrl: bool, shift: bool, alt: bool, vk: u16) -> Option<Key> {
-    Some(Key {
-        ctrl,
-        shift,
-        alt,
-        vk,
-    })
-}
-
 pub(super) struct Def {
     pub command: Command,
     pub label: &'static str,
     /// As the menu shows it; the control's own keys (Ctrl+Z...) are only said here.
     pub hint: &'static str,
-    pub key: Option<Key>,
+    /// Its name in the settings (`ed_Save`) and its default keys (`Ctrl+S | Ctrl+Q`).
+    pub name: &'static str,
+    pub default: &'static str,
     /// Changes the text: not for the viewer.
     pub edits: bool,
 }
 
 const fn def(
     command: Command,
+    name: &'static str,
     label: &'static str,
     hint: &'static str,
-    key: Option<Key>,
+    default: &'static str,
     edits: bool,
 ) -> Def {
     Def {
         command,
         label,
         hint,
-        key,
+        name,
+        default,
         edits,
     }
 }
 
 pub(super) static COMMANDS: &[Def] = &[
+    def(Command::Save, "ed_Save", "Save", "Ctrl+S", "Ctrl+S", true),
+    def(Command::Undo, "ed_Undo", "Undo", "Ctrl+Z", "", true),
+    def(Command::Redo, "ed_Redo", "Redo", "Ctrl+Y", "", true),
+    def(Command::Cut, "ed_Cut", "Cut", "Ctrl+X", "", true),
+    def(Command::Copy, "ed_Copy", "Copy", "Ctrl+C", "", false),
+    def(Command::Paste, "ed_Paste", "Paste", "Ctrl+V", "", true),
+    def(Command::Delete, "ed_Delete", "Delete", "Del", "", true),
     def(
-        Command::Save,
-        "Save",
-        "Ctrl+S",
-        key(true, false, false, b'S' as u16),
-        true,
+        Command::SelectAll,
+        "ed_SelectAll",
+        "Select All",
+        "Ctrl+A",
+        "",
+        false,
     ),
-    def(Command::Undo, "Undo", "Ctrl+Z", None, true),
-    def(Command::Redo, "Redo", "Ctrl+Y", None, true),
-    def(Command::Cut, "Cut", "Ctrl+X", None, true),
-    def(Command::Copy, "Copy", "Ctrl+C", None, false),
-    def(Command::Paste, "Paste", "Ctrl+V", None, true),
-    def(Command::Delete, "Delete", "Del", None, true),
-    def(Command::SelectAll, "Select All", "Ctrl+A", None, false),
     def(
         Command::Find,
+        "ed_Find",
         "Find...",
         "Ctrl+F",
-        key(true, false, false, b'F' as u16),
+        "Ctrl+F",
         false,
     ),
     def(
         Command::FindNext,
+        "ed_FindNext",
         "Find Next",
         "F3",
-        key(false, false, false, VK_F3.0),
+        "F3",
         false,
     ),
     def(
         Command::FindPrev,
+        "ed_FindPrev",
         "Find Previous",
         "Shift+F3",
-        key(false, true, false, VK_F3.0),
+        "Shift+F3",
         false,
     ),
     def(
         Command::Replace,
+        "ed_Replace",
         "Replace...",
         "Ctrl+H",
-        key(true, false, false, b'H' as u16),
+        "Ctrl+H",
         true,
     ),
     def(
         Command::GoTo,
+        "ed_GoTo",
         "Go to Line...",
         "Ctrl+G",
-        key(true, false, false, b'G' as u16),
+        "Ctrl+G",
         false,
     ),
     def(
         Command::Duplicate,
+        "ed_Duplicate",
         "Duplicate Line",
         "Ctrl+D",
-        key(true, false, false, b'D' as u16),
+        "Ctrl+D",
         true,
     ),
     def(
         Command::DeleteLine,
+        "ed_DeleteLine",
         "Delete Line",
         "Ctrl+L",
-        key(true, false, false, b'L' as u16),
+        "Ctrl+L",
         true,
     ),
     def(
         Command::MoveUp,
+        "ed_MoveUp",
         "Move Line Up",
         "Ctrl+Shift+Up",
-        key(true, true, false, VK_UP.0),
+        "Ctrl+Shift+Up",
         true,
     ),
     def(
         Command::MoveDown,
+        "ed_MoveDown",
         "Move Line Down",
         "Ctrl+Shift+Down",
-        key(true, true, false, VK_DOWN.0),
+        "Ctrl+Shift+Down",
         true,
     ),
     def(
         Command::Comment,
+        "ed_Comment",
         "Toggle Line Comment",
         "Ctrl+/",
-        key(true, false, false, VK_OEM_2.0),
+        "Ctrl+/ | Ctrl+Q",
         true,
     ),
     def(
         Command::Upper,
+        "ed_Upper",
         "UPPERCASE",
         "Ctrl+Shift+U",
-        key(true, true, false, b'U' as u16),
+        "Ctrl+Shift+U",
         true,
     ),
     def(
         Command::Lower,
+        "ed_Lower",
         "lowercase",
         "Ctrl+U",
-        key(true, false, false, b'U' as u16),
+        "Ctrl+U",
         true,
     ),
-    def(Command::Trim, "Trim Trailing Spaces", "", None, true),
+    def(
+        Command::Trim,
+        "ed_Trim",
+        "Trim Trailing Spaces",
+        "",
+        "",
+        true,
+    ),
     def(
         Command::Wrap,
+        "ed_Wrap",
         "Word Wrap",
         "Alt+Z",
-        key(false, false, true, b'Z' as u16),
+        "Alt+Z",
         false,
     ),
-    def(Command::Spaces, "Show Spaces and Tabs", "", None, false),
-    def(Command::LineEnds, "Show Line Endings", "", None, false),
+    def(
+        Command::Spaces,
+        "ed_Spaces",
+        "Show Spaces and Tabs",
+        "",
+        "",
+        false,
+    ),
+    def(
+        Command::LineEnds,
+        "ed_LineEnds",
+        "Show Line Endings",
+        "",
+        "",
+        false,
+    ),
     def(
         Command::AllChars,
+        "ed_AllChars",
         "Show All Characters",
         "Ctrl+Shift+W",
-        key(true, true, false, b'W' as u16),
+        "Ctrl+Shift+W",
         false,
     ),
-    def(Command::Guides, "Indentation Guides", "", None, false),
+    def(
+        Command::Guides,
+        "ed_Guides",
+        "Indentation Guides",
+        "",
+        "",
+        false,
+    ),
     def(
         Command::ZoomReset,
+        "ed_ZoomReset",
         "Reset Zoom",
         "Ctrl+0",
-        key(true, false, false, b'0' as u16),
+        "Ctrl+0",
         false,
     ),
-    def(Command::EolWindows, "Windows (CR LF)", "", None, true),
-    def(Command::EolUnix, "Unix (LF)", "", None, true),
-    def(Command::EolMac, "Classic Mac (CR)", "", None, true),
+    def(
+        Command::EolWindows,
+        "ed_EolWindows",
+        "Windows (CR LF)",
+        "",
+        "",
+        true,
+    ),
+    def(Command::EolUnix, "ed_EolUnix", "Unix (LF)", "", "", true),
+    def(
+        Command::EolMac,
+        "ed_EolMac",
+        "Classic Mac (CR)",
+        "",
+        "",
+        true,
+    ),
 ];
 
 fn def_of(c: Command) -> &'static Def {
@@ -219,30 +263,46 @@ fn def_of(c: Command) -> &'static Def {
         .expect("every command is in the table")
 }
 
-/// The command a key is bound to, if any.
+/// The command a key is bound to, if any: by the keys of Options, Hotkeys.
 pub(super) fn command_for(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Command> {
-    // Ctrl+Q: the other key of the line comment, for the layouts where "/" needs Shift.
-    if vk == u16::from(b'Q') && ctrl && !shift && !alt {
-        return Some(Command::Comment);
-    }
     // The keypad zero too.
     let vk = if vk == VK_NUMPAD0.0 {
         u16::from(b'0')
     } else {
         vk
     };
+    let chord = sc_core::hotkeys::Chord {
+        ctrl,
+        alt,
+        shift,
+        vk,
+    };
+    match crate::commands::editor_find(chord) {
+        sc_core::hotkeys::Found::Command(name) => COMMANDS
+            .iter()
+            .find(|d| d.name.eq_ignore_ascii_case(name))
+            .map(|d| d.command),
+        _ => None,
+    }
+}
+
+/// What the menu shows beside the command: its first key as the user has it; for the
+/// commands that the control does on its own keys (Ctrl+Z...), what they are.
+fn hint_of(d: &Def) -> String {
+    let keys = crate::commands::editor_keys_text(d.name);
+    if keys.is_empty() && d.default.is_empty() {
+        d.hint.to_string()
+    } else {
+        keys
+    }
+}
+
+/// The names, default keys and labels of the commands, for the Hotkeys page.
+pub(crate) fn key_defs() -> Vec<(&'static str, &'static str, &'static str)> {
     COMMANDS
         .iter()
-        .find(|d| {
-            d.key
-                == Some(Key {
-                    ctrl,
-                    shift,
-                    alt,
-                    vk,
-                })
-        })
-        .map(|d| d.command)
+        .map(|d| (d.name, d.default, d.label))
+        .collect()
 }
 
 /// The line comment of a language, with what goes after it.
@@ -541,10 +601,11 @@ impl Editor {
                 if checked {
                     flags |= MF_CHECKED;
                 }
-                let label = if d.hint.is_empty() {
+                let hint = hint_of(d);
+                let label = if hint.is_empty() {
                     d.label.to_string()
                 } else {
-                    format!("{}\t{}", d.label, d.hint)
+                    format!("{}\t{hint}", d.label)
                 };
                 let w = wide(&label);
                 let id = COMMANDS.iter().position(|x| x.command == c).unwrap_or(0) + 1;
@@ -617,7 +678,12 @@ mod tests {
     fn keys_are_bound_once_and_found() {
         let mut seen = Vec::new();
         for d in COMMANDS {
-            if let Some(k) = d.key {
+            for k in d
+                .default
+                .split('|')
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+            {
                 assert!(!seen.contains(&k), "{} shares its key", d.label);
                 seen.push(k);
             }

@@ -1523,12 +1523,78 @@ fn on_vscroll(h: &HexEdit, hwnd: HWND, code: u32) {
     h.scroll_to(hwnd, new);
 }
 
+/// Its commands with keys: name, default keys, label (for Options, Hotkeys).
+const COMMANDS: [(&str, &str, &str); 12] = [
+    ("hx_Save", "Ctrl+S", "Save"),
+    ("hx_SaveAs", "Ctrl+Shift+S", "Save As"),
+    ("hx_Undo", "Ctrl+Z", "Undo"),
+    ("hx_Redo", "Ctrl+Y", "Redo"),
+    ("hx_GoTo", "Ctrl+G", "Go to Address"),
+    ("hx_Find", "Ctrl+F", "Find"),
+    ("hx_FindNext", "F3", "Find Next"),
+    ("hx_FindPrev", "Shift+F3", "Find Previous"),
+    ("hx_CopyHex", "Ctrl+C", "Copy as Hex"),
+    ("hx_CopyText", "Ctrl+Shift+C", "Copy as Text"),
+    ("hx_Paste", "Ctrl+V", "Paste Over"),
+    ("hx_SelectAll", "Ctrl+A", "Select All"),
+];
+
+pub(crate) fn key_defs() -> Vec<(&'static str, &'static str, &'static str)> {
+    COMMANDS.to_vec()
+}
+
+/// The command of the keys (as Options has them), if any.
+fn command_of(vk: u16, ctrl: bool, shift: bool) -> Option<&'static str> {
+    let chord = sc_core::hotkeys::Chord {
+        ctrl,
+        alt: false,
+        shift,
+        vk,
+    };
+    match crate::commands::hex_find(chord) {
+        sc_core::hotkeys::Found::Command(name) => Some(name),
+        _ => None,
+    }
+}
+
+fn run_command(h: &HexEdit, hwnd: HWND, name: &str) {
+    match name {
+        "hx_Save" => {
+            h.save(hwnd);
+        }
+        "hx_SaveAs" => h.save_as(hwnd),
+        "hx_Undo" => h.undo_one(hwnd),
+        "hx_Redo" => h.redo_one(hwnd),
+        "hx_GoTo" => h.goto_prompt(hwnd),
+        "hx_Find" => h.find_prompt(hwnd),
+        "hx_FindNext" => h.find(hwnd, true),
+        "hx_FindPrev" => h.find(hwnd, false),
+        "hx_CopyHex" => h.copy(hwnd, false),
+        "hx_CopyText" => h.copy(hwnd, true),
+        "hx_Paste" => h.paste(hwnd),
+        "hx_SelectAll" => {
+            let (lo, hi) = (h.mem.borrow().min_addr(), h.mem.borrow().end_addr());
+            if let (Some(lo), Some(hi)) = (lo, hi) {
+                h.anchor.set(Some(lo));
+                h.cursor.set(hi - 1);
+                invalidate(hwnd);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn on_key(h: &HexEdit, hwnd: HWND, vk: u16) -> bool {
     let (ctrl, shift, alt) = (key_down(VK_CONTROL), key_down(VK_SHIFT), key_down(VK_MENU));
     let page = h.page_rows(hwnd) as u64 * BYTES;
-    let letter = |c: u8| vk == u16::from(c);
     if alt {
         return false;
+    }
+    // F3 has always closed the viewer.
+    let closes = vk == VK_F3.0 && h.read_only && !ctrl;
+    if !closes && let Some(name) = command_of(vk, ctrl, shift) {
+        run_command(h, hwnd, name);
+        return true;
     }
     match vk {
         _ if vk == VK_ESCAPE.0 => {
@@ -1543,7 +1609,6 @@ fn on_key(h: &HexEdit, hwnd: HWND, vk: u16) -> bool {
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         }
-        _ if vk == VK_F3.0 => h.find(hwnd, !shift),
         _ if vk == VK_LEFT.0 => h.go(hwnd, h.step(false, 1), shift),
         _ if vk == VK_RIGHT.0 => h.go(hwnd, h.step(true, 1), shift),
         _ if vk == VK_UP.0 => h.go(hwnd, h.step(false, BYTES), shift),
@@ -1574,24 +1639,6 @@ fn on_key(h: &HexEdit, hwnd: HWND, vk: u16) -> bool {
             });
             h.nibble.set(0);
             invalidate(hwnd);
-        }
-        _ if ctrl && letter(b'S') && shift => h.save_as(hwnd),
-        _ if ctrl && letter(b'S') => {
-            h.save(hwnd);
-        }
-        _ if ctrl && letter(b'Z') => h.undo_one(hwnd),
-        _ if ctrl && letter(b'Y') => h.redo_one(hwnd),
-        _ if ctrl && letter(b'G') => h.goto_prompt(hwnd),
-        _ if ctrl && letter(b'F') => h.find_prompt(hwnd),
-        _ if ctrl && letter(b'C') => h.copy(hwnd, shift),
-        _ if ctrl && letter(b'V') => h.paste(hwnd),
-        _ if ctrl && letter(b'A') => {
-            let (lo, hi) = (h.mem.borrow().min_addr(), h.mem.borrow().end_addr());
-            if let (Some(lo), Some(hi)) = (lo, hi) {
-                h.anchor.set(Some(lo));
-                h.cursor.set(hi - 1);
-                invalidate(hwnd);
-            }
         }
         _ => return false,
     }

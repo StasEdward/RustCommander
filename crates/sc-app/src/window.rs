@@ -999,6 +999,7 @@ pub fn run() -> Result<()> {
     let (job_tx, job_rx) = channel();
     let theme = Theme::styled(is_dark, system_dpi, &settings.fonts, &settings.colors);
     let keymap = Keymap::new(commands::defaults(), &settings.hotkeys);
+    commands::set_editor_keys(&settings.hotkeys);
     let state = Box::new(MainWindow {
         hwnd: Cell::new(HWND::default()),
         keymap: RefCell::new(keymap),
@@ -5257,7 +5258,11 @@ impl MainWindow {
     fn show_hotkeys(&self) {
         let colors = self.dialog_colors();
         // No borrow is held: the dialog's modal loop re-enters our window procedure.
-        crate::hotkeys_dialog::show(self.hwnd(), &self.dark, colors);
+        let rows = {
+            let own = self.settings.borrow().hotkeys.clone();
+            commands::help_rows(&self.keymap.borrow(), &own)
+        };
+        crate::hotkeys_dialog::show(self.hwnd(), &self.dark, colors, rows);
     }
 
     fn show_about(&self) {
@@ -7705,6 +7710,7 @@ impl MainWindow {
     /// Takes the keys over from the settings: the panels, the menus and the bottom row.
     fn hotkeys_changed(&self) {
         let map = Keymap::new(commands::defaults(), &self.settings.borrow().hotkeys);
+        commands::set_editor_keys(&self.settings.borrow().hotkeys);
         // SAFETY: valid HWND.
         let bar = unsafe { GetMenu(self.hwnd()) };
         if !bar.is_invalid() {

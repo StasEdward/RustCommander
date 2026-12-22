@@ -14,173 +14,52 @@ use windows::core::{PCWSTR, PWSTR, w};
 
 const ID_PLACEHOLDER: i32 = 200;
 
-/// (area, key, what it does). The area is shown on the first row of its group only.
-/// Keep in step with `Window::on_list_key` and the menus (`menu::MENUS`).
-const HOTKEYS: &[(&str, &str, &str)] = &[
-    (
-        "Files",
-        "F3",
-        "View the file (on a folder: calculate its size)",
-    ),
-    (
-        "",
-        "F4",
-        "Edit the file (built-in editor or the one set in Options)",
-    ),
-    ("", "Shift+F4", "Create a new file and edit it"),
-    ("", "F5", "Copy to the other panel"),
-    ("", "F6", "Move to the other panel"),
-    ("", "Shift+F6", "Rename"),
-    ("", "F7", "Create a folder"),
-    ("", "F8 / Del", "Delete (to the Recycle Bin)"),
-    ("", "Shift+F8 / Shift+Del", "Delete permanently"),
-    ("", "Alt+F5", "Pack into an archive"),
-    ("", "Alt+Enter", "Properties"),
-    ("", "Alt+Shift+Enter", "Calculate the size of folders"),
-    ("", "Ctrl+L", "Calculate occupied space"),
-    ("", "Alt+F7", "Search for files"),
-    ("", "Shift+F10 / Menu key", "Context menu of the item"),
-    ("Clipboard", "Ctrl+C", "Copy files to the clipboard"),
-    ("", "Ctrl+X", "Cut files to the clipboard"),
-    ("", "Ctrl+V", "Paste files from the clipboard"),
-    ("Marking", "Insert", "Mark the file and move down"),
-    ("", "Space", "Mark or unmark the file"),
-    ("", "Shift+Up / Shift+Down", "Mark while moving"),
-    ("", "Num +", "Select a group by mask"),
-    ("", "Num -", "Unselect a group by mask"),
-    ("", "Num *", "Invert the selection"),
-    ("", "Ctrl+A / Ctrl+Num +", "Select all"),
-    ("", "Ctrl+Num -", "Unselect all"),
-    ("", "Alt+Num +", "Select all with the same extension"),
-    ("Navigation", "Tab", "Switch to the other panel"),
+/// Keys that are not commands of Options, Hotkeys: (area, key, what it does). The commands
+/// themselves come from the keys the user has (`commands::help_rows`).
+const FIXED: &[(&str, &str, &str)] = &[
+    ("Fixed keys", "Tab", "Switch to the other panel"),
     (
         "",
         "Enter",
         "Open the folder or file (or run the command line)",
     ),
-    ("", "Backspace / Ctrl+PgUp", "Go to the parent folder"),
-    ("", "Ctrl+\\", "Go to the root folder"),
-    ("", "Ctrl+PgDn", "Open the archive under the cursor"),
-    (
-        "",
-        "Alt+Left / Alt+Right",
-        "Back / forward in the folder history",
-    ),
-    (
-        "",
-        "Alt+F1 / Alt+F2",
-        "Drive menu of the left / right panel",
-    ),
-    ("", "Ctrl+U", "Swap the panels"),
-    ("", "Ctrl+R", "Refresh"),
-    ("", "Ctrl+H", "Show or hide hidden files"),
-    ("", "Ctrl+S", "Quick filter (a second press stops typing)"),
+    ("", "Backspace", "Go to the parent folder"),
+    ("", "Insert / Space", "Mark the file"),
+    ("", "Shift+Up / Shift+Down", "Mark while moving"),
     ("", "Ctrl+Alt+letter", "Quick search by name"),
-    ("Sorting", "Ctrl+F3", "Sort by name"),
-    ("", "Ctrl+F4", "Sort by extension"),
-    ("", "Ctrl+F5", "Sort by date/time"),
-    ("", "Ctrl+F6", "Sort by size"),
-    ("Tabs", "Ctrl+T", "New tab"),
-    ("", "Ctrl+W", "Close tab"),
-    ("", "Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous tab"),
-    ("Compare", "Shift+F2", "Compare folders"),
-    ("", "Ctrl+Shift+F2", "Synchronize folders"),
-    (
-        "",
-        "Ctrl+Shift+F3",
-        "Compare files: two marked, or one marked and the cursor on the other; .hex/.mot/.bin by address",
-    ),
-    (
-        "Command line",
-        "Ctrl+Enter",
-        "Put the file name into the command line",
-    ),
-    (
-        "",
-        "Ctrl+Shift+Enter",
-        "Put the full path into the command line",
-    ),
-    ("", "Ctrl+Down", "Command line history"),
     ("", "Esc", "Clear the command line / cancel loading"),
-    ("", "F11", "Open a command prompt window"),
-    ("", "F12", "Open PowerShell"),
-    ("Editor", "Ctrl+S", "Save"),
-    (
-        "",
-        "Ctrl+F / Ctrl+H",
-        "Find / replace (dialog: next, previous, replace all, count; regular expressions)",
-    ),
-    ("", "F3 / Shift+F3", "Find next / previous"),
-    ("", "Ctrl+G", "Go to line"),
-    ("", "Ctrl+D / Ctrl+L", "Duplicate / delete the line"),
-    ("", "Ctrl+Shift+Up / Down", "Move the line up / down"),
-    ("", "Ctrl+/ or Ctrl+Q", "Comment or uncomment the lines"),
-    (
-        "",
-        "Ctrl+U / Ctrl+Shift+U",
-        "lowercase / UPPERCASE the selection",
-    ),
-    (
-        "",
-        "Ctrl+Shift+W",
-        "Show or hide spaces, tabs and line ends",
-    ),
-    ("", "Alt+Z", "Word wrap"),
+    ("", "Alt+F4", "Quit"),
+    ("Editor", "Ctrl+Z / Ctrl+Y", "Undo / redo"),
     ("", "Ctrl+wheel / Ctrl+0", "Zoom / reset the zoom"),
-    (
-        "",
-        "Right button",
-        "Menu: line operations, view, line endings, trim spaces",
-    ),
+    ("", "Right button", "Menu: line operations, view, line ends"),
     ("", "Esc", "Close (asks when there are unsaved changes)"),
     (
         "Hex editor",
-        "F3 / F4",
-        "On .hex, .mot, .srec, .s19: the dump as memory; F4 on a binary file edits its bytes",
-    ),
-    (
-        "",
         "Hex digits / characters",
         "Type over the byte (the hex pane, or the text pane after Tab)",
     ),
-    ("", "Ctrl+Z / Ctrl+Y", "Undo / redo"),
-    (
-        "",
-        "Ctrl+S / Ctrl+Shift+S",
-        "Save / Save as (.bin, .hex, .mot set the format)",
-    ),
-    ("", "Ctrl+G", "Go to an address (hex)"),
-    (
-        "",
-        "Ctrl+F, F3 / Shift+F3",
-        "Find bytes (DE AD BE EF) or text (\"Boot\"), next / previous",
-    ),
-    (
-        "",
-        "Ctrl+C / Ctrl+Shift+C / Ctrl+V",
-        "Copy as hex / as text / paste over",
-    ),
-    (
-        "",
-        "Shift+arrows, mouse",
-        "Select (checksum of the selection in the status line)",
-    ),
-    ("Program", "Ctrl+,", "Options"),
-    ("", "F1", "About"),
-    ("", "Alt+F4", "Quit"),
+    ("", "Tab", "Switch between the hex and the text pane"),
+    ("", "Shift+arrows, mouse", "Select"),
 ];
 
 struct State<'a> {
+    rows: Vec<(String, String, String)>,
     dark: &'a DarkMode,
     colors: DialogColors,
     bg_brush: HBRUSH,
 }
 
 /// Shows the table of hotkeys and returns when it is closed.
-pub fn show(owner: HWND, dark: &DarkMode, colors: DialogColors) {
+pub fn show(
+    owner: HWND,
+    dark: &DarkMode,
+    colors: DialogColors,
+    rows: Vec<(String, String, String)>,
+) {
     // SAFETY: CreateSolidBrush has no preconditions; the brush is deleted below.
     let bg_brush = unsafe { CreateSolidBrush(colors.bg) };
     let mut state = State {
+        rows,
         dark,
         colors,
         bg_brush,
@@ -345,7 +224,11 @@ unsafe fn fill_table(dlg: HWND, st: &State, use_dark: bool) {
         };
         send(list, LVM_INSERTCOLUMNW, i, &col as *const _ as isize);
     }
-    for (row, (area, key, action)) in HOTKEYS.iter().enumerate() {
+    let fixed = FIXED
+        .iter()
+        .map(|(a, k, d)| (a.to_string(), k.to_string(), d.to_string()));
+    let all: Vec<(String, String, String)> = st.rows.iter().cloned().chain(fixed).collect();
+    for (row, (area, key, action)) in all.iter().enumerate() {
         for (sub, text) in [area, key, action].into_iter().enumerate() {
             let mut w: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
             let item = LVITEMW {
@@ -381,11 +264,35 @@ unsafe fn fill_table(dlg: HWND, st: &State, use_dark: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sc_core::hotkeys::{Hotkeys, Keymap};
 
     #[test]
-    fn table_starts_with_an_area_and_has_no_empty_cells() {
-        assert!(!HOTKEYS[0].0.is_empty(), "the first row names its area");
-        for (_, key, action) in HOTKEYS {
+    fn rows_follow_the_keys_of_the_user() {
+        let rows = crate::commands::help_rows(
+            &Keymap::new(crate::commands::defaults(), &Hotkeys::default()),
+            &Hotkeys::default(),
+        );
+        assert!(!rows[0].0.is_empty(), "the first row names its area");
+        for (_, key, action) in &rows {
+            assert!(!key.is_empty() && !action.is_empty());
+        }
+        assert!(rows.iter().any(|r| r.0 == "Editor"));
+        assert!(rows.iter().any(|r| r.0 == "Hex editor"));
+        let mut own = Hotkeys::default();
+        let panels = crate::commands::defaults();
+        own.assign(
+            panels,
+            "cm_Copy",
+            sc_core::hotkeys::Chord::parse("Ctrl+F5").unwrap(),
+        );
+        let rows = crate::commands::help_rows(&Keymap::new(panels, &own), &own);
+        let copy = rows.iter().find(|r| r.2 == "Copy").unwrap();
+        assert!(copy.1.contains("Ctrl+F5"), "{copy:?}");
+    }
+
+    #[test]
+    fn fixed_rows_have_no_empty_cells() {
+        for (_, key, action) in FIXED {
             assert!(!key.is_empty() && !action.is_empty());
         }
     }

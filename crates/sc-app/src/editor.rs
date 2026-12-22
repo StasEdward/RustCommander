@@ -396,12 +396,34 @@ impl Editor {
         text
     }
 
-    fn hints(&self) -> &'static str {
+    /// The line of keys under the text, from the keys the user has.
+    fn hints(&self) -> String {
+        let key = |name: &str| {
+            let keys = crate::commands::editor_keys_text(name);
+            keys.split(", ").next().unwrap_or_default().to_string()
+        };
+        let mut parts: Vec<String> = Vec::new();
+        let mut add = |name: &str, what: &str| {
+            let k = key(name);
+            if !k.is_empty() {
+                parts.push(format!("{k} {what}"));
+            }
+        };
         if self.read_only {
-            "Ctrl+F find   Ctrl+G line   Alt+Z wrap   Right click: menu   Esc/F3 close"
+            add("ed_Find", "find");
+            add("ed_GoTo", "line");
+            add("ed_Wrap", "wrap");
+            parts.push("Right click: menu".into());
+            parts.push("Esc/F3 close".into());
         } else {
-            "Ctrl+S save   Ctrl+F find   Ctrl+H replace   F3 next   Ctrl+G line   Right click: menu"
+            add("ed_Save", "save");
+            add("ed_Find", "find");
+            add("ed_Replace", "replace");
+            add("ed_FindNext", "next");
+            add("ed_GoTo", "line");
+            parts.push("Right click: menu".into());
         }
+        parts.join("   ")
     }
 
     // ----- the control -------------------------------------------------------------------
@@ -732,23 +754,48 @@ impl Editor {
     }
 }
 
-/// Writes `bytes` to `path`: to a file beside it first, which then takes its name, so
-/// that a failure half way leaves the old file whole.
+/// The commands of the editor with their names and default keys (for Options, Hotkeys).
+pub(crate) fn key_defs() -> Vec<(&'static str, &'static str, &'static str)> {
+    commands::key_defs()
+}
+
+/// Writes `bytes` into the file `path`, in place: the file stays the same file, so that its
+/// access rights, its other NTFS streams and a link to it (the link is followed) are kept,
+/// which a new file taking its name would lose. A copy of the old content is made first, and
+/// put back if the writing fails half way. A read-only file is refused, and not touched.
 pub(crate) fn write_file(path: &WPath, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     let target = std::path::PathBuf::from(path.to_string());
-    let mut tmp = target.clone().into_os_string();
-    tmp.push(format!(".rc-{}.tmp", std::process::id()));
-    let tmp = std::path::PathBuf::from(tmp);
-    std::fs::write(&tmp, bytes)?;
-    // What the file was: a read-only attribute stays, and keeps the replacement away.
-    let result = std::fs::metadata(&target)
-        .and_then(|m| std::fs::set_permissions(&tmp, m.permissions()))
-        .or(Ok(()))
-        .and_then(|()| std::fs::rename(&tmp, &target));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    if !target.exists() {
+        return std::fs::write(&target, bytes);
     }
-    result
+    let mut backup = target.clone().into_os_string();
+    backup.push(format!(".rc-{}.bak", std::process::id()));
+    let backup = std::path::PathBuf::from(backup);
+    // Opened before anything is copied: a file that cannot be written is found out here.
+    let mut file = std::fs::OpenOptions::new().write(true).open(&target)?;
+    std::fs::copy(&target, &backup)?;
+    let written = file
+        .set_len(0)
+        .and_then(|()| file.write_all(bytes))
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if written.is_err() {
+        // Put the old content back (the copy is the same file as before, ends with it).
+        let restored = std::fs::read(&backup).and_then(|old| {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&target)?;
+            f.write_all(&old)
+        });
+        if restored.is_ok() {
+            let _ = std::fs::remove_file(&backup);
+        }
+        return written;
+    }
+    let _ = std::fs::remove_file(&backup);
+    Ok(())
 }
 
 // ----- the window -----------------------------------------------------------------------
@@ -1220,6 +1267,81 @@ fn paint(hwnd: HWND, ed: &Editor) {
 
 #[cfg(test)]
 mod tests {
+    fn scratch(name: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sc_write_{}_{}_{name}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn saving_keeps_the_file_its_streams_and_leaves_no_copy() {
+        let dir = scratch("keep");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "old old old").unwrap();
+        let stream = format!("{}:note", file.display());
+        let has_streams = std::fs::write(&stream, "mark").is_ok();
+        let path = WPath::parse(&file.to_string_lossy()).unwrap();
+        write_file(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        if has_streams {
+            assert_eq!(
+                std::fs::read(&stream).unwrap(),
+                b"mark",
+                "the stream is lost"
+            );
+        }
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(left.len(), 1, "a copy is left behind: {left:?}");
+        // A new file is made.
+        let fresh = WPath::parse(&dir.join("b.txt").to_string_lossy()).unwrap();
+        write_file(&fresh, b"x").unwrap();
+        assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"x");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_read_only_file_is_refused_and_kept() {
+        let dir = scratch("ro");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "keep").unwrap();
+        let mut perm = std::fs::metadata(&file).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&file, perm).unwrap();
+        let path = WPath::parse(&file.to_string_lossy()).unwrap();
+        assert!(write_file(&path, b"new").is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let mut perm = std::fs::metadata(&file).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        std::fs::set_permissions(&file, perm).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_through_a_link_changes_what_it_points_to() {
+        let dir = scratch("link");
+        let real = dir.join("real.txt");
+        let link = dir.join("link.txt");
+        std::fs::write(&real, "old").unwrap();
+        // Making a link may need a privilege: then there is nothing to test.
+        if std::os::windows::fs::symlink_file(&real, &link).is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let path = WPath::parse(&link.to_string_lossy()).unwrap();
+        write_file(&path, b"new").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read(&real).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
     use commands::Command;
 
