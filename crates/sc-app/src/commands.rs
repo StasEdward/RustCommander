@@ -174,6 +174,8 @@ pub fn defaults() -> &'static Defaults {
 pub fn label(name: &str) -> String {
     match internal(name) {
         Some(M(cmd)) => menu::label(cmd),
+        // The button has no room for the space.
+        Some(K(BarAction::NewFolder)) => "New Folder".to_string(),
         Some(K(action)) => {
             let button = BUTTONS.iter().find(|b| b.1 == action);
             let text = button.map_or("", |b| b.0);
@@ -249,6 +251,7 @@ mod tests {
         }
         assert_eq!(label("cm_PackFiles"), "Pack");
         assert_eq!(label("cm_Copy"), "Copy");
+        assert_eq!(label("cm_MkDir"), "New Folder");
         assert_eq!(label("cm_GoToRoot"), "Root Folder");
     }
 
