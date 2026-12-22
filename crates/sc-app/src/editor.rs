@@ -802,7 +802,7 @@ pub fn open(
     {
         return Ok(());
     }
-    let (hwnd, maximized) = match create(owner, path, mode, theme, on_close.take()) {
+    let (hwnd, maximized) = match create(owner, path, mode, theme, &mut on_close) {
         Ok(created) => created,
         // A binary file is edited as bytes (when it is not too big for that).
         Err(Refusal::Unsuitable) if mode == Mode::Edit => {
@@ -827,7 +827,7 @@ fn create(
     path: &WPath,
     mode: Mode,
     theme: &Theme,
-    on_close: Option<Box<dyn FnOnce()>>,
+    on_close: &mut Option<Box<dyn FnOnce()>>,
 ) -> Result<(HWND, bool), Refusal> {
     register();
     let file = std::path::PathBuf::from(path.to_string());
@@ -896,7 +896,7 @@ fn create(
         eol: Cell::new(msg::SC_EOL_CRLF),
         wrap: Cell::new(false),
         origin: Cell::new(0),
-        on_close: RefCell::new(on_close),
+        on_close: RefCell::new(on_close.take()),
     });
     // The text goes in once the window exists (WM_CREATE reads it from here).
     PENDING.with(|p| *p.borrow_mut() = Some(text));
@@ -1359,7 +1359,7 @@ mod tests {
             &path,
             Mode::Edit,
             &theme,
-            Some(Box::new(move || flag.set(true))),
+            &mut Some(Box::new(move || flag.set(true))),
         )
         .unwrap();
         let sci = control_of(hwnd);
@@ -1426,7 +1426,7 @@ mod tests {
     fn the_viewer_cannot_be_typed_into_and_binary_files_are_refused() {
         let (file, path) = temp_file("data.json", b"{\"a\": [1, true, null]}");
         let theme = Theme::new(false, 96);
-        let (hwnd, _) = create(owner(), &path, Mode::View, &theme, None).unwrap();
+        let (hwnd, _) = create(owner(), &path, Mode::View, &theme, &mut None).unwrap();
         let sci = control_of(hwnd);
         assert_ne!(send(sci, msg::SCI_GETREADONLY, 0, 0), 0);
         assert_ne!(
@@ -1439,12 +1439,19 @@ mod tests {
         }
         let (_, blob) = temp_file("blob.bin", &[0u8, 1, 2, 3, 0, 0, 255, 254, 0, 0]);
         assert!(matches!(
-            create(owner(), &blob, Mode::Edit, &theme, None),
+            create(owner(), &blob, Mode::Edit, &theme, &mut None),
             Err(Refusal::Unsuitable)
         ));
+        // A refusal leaves the handler for the window that takes the file instead.
+        let mut kept: Option<Box<dyn FnOnce()>> = Some(Box::new(|| {}));
+        assert!(matches!(
+            create(owner(), &blob, Mode::Edit, &theme, &mut kept),
+            Err(Refusal::Unsuitable)
+        ));
+        assert!(kept.is_some(), "a refused file must not eat on_close");
         let missing = WPath::parse(&file.with_file_name("none.txt").to_string_lossy()).unwrap();
         assert!(matches!(
-            create(owner(), &missing, Mode::Edit, &theme, None),
+            create(owner(), &missing, Mode::Edit, &theme, &mut None),
             Err(Refusal::Failed(_))
         ));
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
@@ -1455,7 +1462,7 @@ mod tests {
     fn open_text(name: &str, text: &str) -> (HWND, std::path::PathBuf) {
         let (file, path) = temp_file(name, text.as_bytes());
         let theme = Theme::new(true, 96);
-        let (hwnd, _) = create(owner(), &path, Mode::Edit, &theme, None).unwrap();
+        let (hwnd, _) = create(owner(), &path, Mode::Edit, &theme, &mut None).unwrap();
         (hwnd, file)
     }
 
@@ -1607,7 +1614,7 @@ mod tests {
         finish(hwnd, file);
         let (file, path) = temp_file("v.txt", b"a b\n");
         let theme = Theme::new(false, 96);
-        let (hwnd, _) = create(owner(), &path, Mode::View, &theme, None).unwrap();
+        let (hwnd, _) = create(owner(), &path, Mode::View, &theme, &mut None).unwrap();
         let ed = state(hwnd).unwrap();
         ed.run(Command::DeleteLine);
         ed.run(Command::Upper);

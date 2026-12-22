@@ -7,7 +7,9 @@
 //! Win32 editors); otherwise Windows draws its normal light bar.
 
 use crate::cmdbar::{BUTTONS, BarAction};
+use crate::commands::{Internal, name_of};
 use crate::theme::Theme;
+use sc_core::hotkeys::Keymap;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, DT_CENTER, DT_HIDEPREFIX, DT_SINGLELINE, DT_VCENTER, DrawTextW, FillRect,
@@ -74,7 +76,7 @@ pub enum Cmd {
     Hotkeys,
 }
 
-const ALL: [Cmd; 45] = [
+pub const ALL: [Cmd; 45] = [
     Cmd::Attributes,
     Cmd::Properties,
     Cmd::CalcSpace,
@@ -138,36 +140,33 @@ enum Item {
 }
 use Item::{Cmd as C, Sep};
 
-/// Menu layout: top-level title and items. `\t` separates the shortcut shown on the right.
+/// Menu layout: top-level title and items. `show_keys` adds the shortcuts on the right.
 const MENUS: &[(&str, &[Item])] = &[
     (
         "&Files",
         &[
             C(Cmd::Attributes, "Change &Attributes..."),
-            C(Cmd::Properties, "&Properties...\tAlt+Enter"),
-            C(Cmd::CalcSpace, "Calculate &Occupied Space\tCtrl+L"),
-            C(Cmd::CompareFiles, "Compare by &Content...\tCtrl+Shift+F3"),
-            C(Cmd::Pack, "Pac&k...\tAlt+F5"),
+            C(Cmd::Properties, "&Properties..."),
+            C(Cmd::CalcSpace, "Calculate &Occupied Space"),
+            C(Cmd::CompareFiles, "Compare by &Content..."),
+            C(Cmd::Pack, "Pac&k..."),
             Sep,
-            C(Cmd::CutToClipboard, "Cu&t to Clipboard\tCtrl+X"),
-            C(Cmd::CopyToClipboard, "Cop&y to Clipboard\tCtrl+C"),
-            C(Cmd::PasteFromClipboard, "Pa&ste from Clipboard...\tCtrl+V"),
+            C(Cmd::CutToClipboard, "Cu&t to Clipboard"),
+            C(Cmd::CopyToClipboard, "Cop&y to Clipboard"),
+            C(Cmd::PasteFromClipboard, "Pa&ste from Clipboard..."),
             Sep,
-            C(Cmd::Quit, "&Quit\tAlt+F4"),
+            C(Cmd::Quit, "&Quit"),
         ],
     ),
     (
         "&Mark",
         &[
-            C(Cmd::SelectGroup, "Select &Group...\tNum +"),
-            C(Cmd::UnselectGroup, "&Unselect Group...\tNum -"),
-            C(Cmd::SelectAll, "Select &All\tCtrl+A"),
-            C(Cmd::UnselectAll, "U&nselect All\tCtrl+Num -"),
-            C(Cmd::InvertSelection, "&Invert Selection\tNum *"),
-            C(
-                Cmd::SelectSameExt,
-                "Select All with Same &Extension\tAlt+Num +",
-            ),
+            C(Cmd::SelectGroup, "Select &Group..."),
+            C(Cmd::UnselectGroup, "&Unselect Group..."),
+            C(Cmd::SelectAll, "Select &All"),
+            C(Cmd::UnselectAll, "U&nselect All"),
+            C(Cmd::InvertSelection, "&Invert Selection"),
+            C(Cmd::SelectSameExt, "Select All with Same &Extension"),
             Sep,
             C(Cmd::CopyNames, "&Copy Selected Names to Clipboard"),
             C(Cmd::CopyPaths, "Copy Names with &Path to Clipboard"),
@@ -176,43 +175,43 @@ const MENUS: &[(&str, &[Item])] = &[
     (
         "&Commands",
         &[
-            C(Cmd::Search, "&Search...\tAlt+F7"),
-            C(Cmd::GoBack, "Go &Back\tAlt+Left"),
-            C(Cmd::GoForward, "Go &Forward\tAlt+Right"),
+            C(Cmd::Search, "&Search..."),
+            C(Cmd::GoBack, "Go &Back"),
+            C(Cmd::GoForward, "Go &Forward"),
             Sep,
-            C(Cmd::NewTab, "New &Tab\tCtrl+T"),
-            C(Cmd::CloseTab, "&Close Tab\tCtrl+W"),
+            C(Cmd::NewTab, "New &Tab"),
+            C(Cmd::CloseTab, "&Close Tab"),
             Sep,
-            C(Cmd::CommandPrompt, "Open Command &Prompt Window\tF11"),
+            C(Cmd::CommandPrompt, "Open Command &Prompt Window"),
             C(Cmd::Desktop, "Open &Desktop Folder"),
             Sep,
-            C(Cmd::SwapPanels, "Source <-> Tar&get\tCtrl+U"),
+            C(Cmd::SwapPanels, "Source <-> Tar&get"),
             C(Cmd::TargetEqualsSource, "Target = Sou&rce"),
             Sep,
-            C(Cmd::CompareFolders, "Co&mpare Folders\tShift+F2"),
-            C(Cmd::SyncFolders, "S&ynchronize Folders...\tCtrl+Shift+F2"),
+            C(Cmd::CompareFolders, "Co&mpare Folders"),
+            C(Cmd::SyncFolders, "S&ynchronize Folders..."),
         ],
     ),
     (
         "&Show",
         &[
-            C(Cmd::SortName, "Sort by &Name\tCtrl+F3"),
-            C(Cmd::SortExt, "Sort by &Extension\tCtrl+F4"),
-            C(Cmd::SortDate, "Sort by &Date/Time\tCtrl+F5"),
-            C(Cmd::SortSize, "Sort by &Size\tCtrl+F6"),
+            C(Cmd::SortName, "Sort by &Name"),
+            C(Cmd::SortExt, "Sort by &Extension"),
+            C(Cmd::SortDate, "Sort by &Date/Time"),
+            C(Cmd::SortSize, "Sort by &Size"),
             C(Cmd::SortReverse, "&Reverse Order"),
             Sep,
-            C(Cmd::HiddenFiles, "&Hidden Files\tCtrl+H"),
+            C(Cmd::HiddenFiles, "&Hidden Files"),
             C(Cmd::SystemFiles, "S&ystem Files"),
             C(Cmd::ButtonBar, "B&utton Bar"),
             Sep,
-            C(Cmd::Refresh, "Re&fresh\tCtrl+R"),
+            C(Cmd::Refresh, "Re&fresh"),
         ],
     ),
     (
         "C&onfiguration",
         &[
-            C(Cmd::Options, "&Options...\tCtrl+,"),
+            C(Cmd::Options, "&Options..."),
             C(Cmd::EditButtonBar, "&Button Bar..."),
             C(
                 Cmd::ImportButtonBar,
@@ -228,7 +227,7 @@ const MENUS: &[(&str, &[Item])] = &[
         &[
             C(Cmd::Hotkeys, "&Keyboard Shortcuts..."),
             C(Cmd::CheckUpdates, "Check for &Updates..."),
-            C(Cmd::About, "&About\tF1"),
+            C(Cmd::About, "&About"),
         ],
     ),
 ];
@@ -260,6 +259,36 @@ pub fn build() -> Result<HMENU> {
     }
 }
 
+/// The text of an item with the first key of its command, if it has one, on the right.
+fn item_text(text: &str, cmd: Cmd, map: &Keymap) -> String {
+    match map.keys(name_of(Internal::Menu(cmd))).first() {
+        Some(key) => format!("{text}\t{key}"),
+        None if cmd == Cmd::Quit => format!("{text}\tAlt+F4"), // Windows' own
+        None => text.to_string(),
+    }
+}
+
+/// Writes the keys that `map` has into the items of the menu bar.
+pub fn show_keys(bar: HMENU, map: &Keymap) {
+    for item in MENUS.iter().flat_map(|m| m.1) {
+        let C(cmd, text) = item else {
+            continue;
+        };
+        let mut text = wide(&item_text(text, *cmd, map));
+        let mii = MENUITEMINFOW {
+            cbSize: size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_STRING,
+            dwTypeData: PWSTR(text.as_mut_ptr()),
+            ..Default::default()
+        };
+        // SAFETY: valid menu; the menu copies the text, which outlives the call. Finding an
+        // item by its command searches the popups too. The check mark stays as it is.
+        unsafe {
+            let _ = SetMenuItemInfoW(bar, cmd.id(), false, &mii);
+        }
+    }
+}
+
 pub fn set_checked(menu: HMENU, cmd: Cmd, checked: bool) {
     let flags = if checked { MF_CHECKED } else { MF_UNCHECKED };
     // SAFETY: valid menu; by-command lookup also searches the popups.
@@ -270,91 +299,19 @@ pub fn set_checked(menu: HMENU, cmd: Cmd, checked: bool) {
 
 // ----- commands by name (button bar) ------------------------------------------------------
 
-/// What a `cm_...` command of the button bar does: a menu item or a key of the bottom bar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Internal {
-    Menu(Cmd),
-    Key(BarAction),
+/// A text of the menus without its mnemonic and dots.
+fn plain(text: &str) -> String {
+    text.replace('&', "").trim_end_matches("...").to_string()
 }
 
-/// The name of a menu command for the button bar: Total Commander's, so that buttons
-/// imported from it work as they are.
-fn cmd_name(cmd: Cmd) -> &'static str {
-    match cmd {
-        Cmd::Attributes => "cm_SetAttrib",
-        Cmd::Properties => "cm_VersionInfo",
-        Cmd::CalcSpace => "cm_GetFileSpace",
-        Cmd::Quit => "cm_Exit",
-        Cmd::SelectGroup => "cm_SpreadSelection",
-        Cmd::UnselectGroup => "cm_ShrinkSelection",
-        Cmd::SelectAll => "cm_SelectAll",
-        Cmd::UnselectAll => "cm_ClearAll",
-        Cmd::InvertSelection => "cm_ExchangeSelection",
-        Cmd::SelectSameExt => "cm_SelectCurrentExtension",
-        Cmd::CopyNames => "cm_CopyNamesToClip",
-        Cmd::CopyPaths => "cm_CopyFullNamesToClip",
-        Cmd::Search => "cm_SearchFor",
-        Cmd::GoBack => "cm_GotoPreviousDir",
-        Cmd::GoForward => "cm_GotoNextDir",
-        Cmd::NewTab => "cm_OpenNewTab",
-        Cmd::CloseTab => "cm_CloseCurrentTab",
-        Cmd::CommandPrompt => "cm_ExecuteDOS",
-        Cmd::Desktop => "cm_OpenDesktop",
-        Cmd::SwapPanels => "cm_Exchange",
-        Cmd::TargetEqualsSource => "cm_MatchSrc",
-        Cmd::SortName => "cm_SrcByName",
-        Cmd::SortExt => "cm_SrcByExt",
-        Cmd::SortDate => "cm_SrcByDateTime",
-        Cmd::SortSize => "cm_SrcBySize",
-        Cmd::SortReverse => "cm_SrcNegOrder",
-        Cmd::HiddenFiles => "cm_SwitchHidSys",
-        Cmd::Refresh => "cm_RereadSource",
-        Cmd::Options => "cm_Config",
-        Cmd::DarkMode => "cm_SwitchDarkmode",
-        Cmd::SaveSettings => "cm_ConfigSaveSettings",
-        Cmd::About => "cm_About",
-        Cmd::CompareFolders => "cm_CompareDirs",
-        Cmd::SyncFolders => "cm_FileSync",
-        Cmd::CompareFiles => "cm_CompareFilesByContent",
-        Cmd::Pack => "cm_PackFiles",
-        Cmd::ButtonBar => "cm_VisButtonBar",
-        Cmd::EditButtonBar => "cm_ButtonConfig",
-        Cmd::ImportButtonBar => "cm_ImportButtonBar",
-        Cmd::SystemFiles => "cm_SwitchSystemFiles",
-        Cmd::CheckUpdates => "cm_CheckForUpdates",
-        Cmd::CutToClipboard => "cm_CutToClipboard",
-        Cmd::CopyToClipboard => "cm_CopyToClipboard",
-        Cmd::PasteFromClipboard => "cm_PasteFromClipboard",
-        Cmd::Hotkeys => "cm_ShowHotkeys",
-    }
-}
-
-fn key_name(action: BarAction) -> &'static str {
-    match action {
-        BarAction::View => "cm_List",
-        BarAction::Edit => "cm_Edit",
-        BarAction::Copy => "cm_Copy",
-        BarAction::Move => "cm_RenMov",
-        BarAction::NewFolder => "cm_MkDir",
-        BarAction::Delete => "cm_Delete",
-        BarAction::Cmd => "cm_ExecuteDOS",
-        BarAction::PowerShell => "cm_PowerShell",
-        BarAction::Exit => "cm_Exit",
-    }
-}
-
-/// The command a button bar command names (`cm_SearchFor`), in any case.
-pub fn internal(name: &str) -> Option<Internal> {
-    let menu = ALL
-        .iter()
-        .find(|c| cmd_name(**c).eq_ignore_ascii_case(name))
-        .map(|c| Internal::Menu(*c));
-    menu.or_else(|| {
-        BUTTONS
-            .iter()
-            .find(|(_, a)| key_name(*a).eq_ignore_ascii_case(name))
-            .map(|(_, a)| Internal::Key(*a))
-    })
+/// A command as its menu item names it.
+pub fn label(cmd: Cmd) -> String {
+    let mut items = MENUS.iter().flat_map(|m| m.1);
+    let text = items.find_map(|it| match it {
+        C(c, text) if *c == cmd => Some(*text),
+        _ => None,
+    });
+    plain(text.unwrap_or_default())
 }
 
 /// A command for a button: its name and its label.
@@ -362,21 +319,17 @@ pub type Choice = (&'static str, String);
 
 /// Every command a button can have, in the groups of the menu bar, for a menu to pick from.
 pub fn choices() -> Vec<(String, Vec<Choice>)> {
-    let plain = |text: &str| {
-        let text = text.split('\t').next().unwrap_or_default();
-        text.replace('&', "").trim_end_matches("...").to_string()
-    };
     let keys = BUTTONS
         .iter()
         .filter(|(_, a)| !matches!(a, BarAction::Cmd | BarAction::Exit)) // in the menus
-        .map(|(label, a)| (key_name(*a), (*label).to_string()))
+        .map(|(label, a)| (name_of(Internal::Key(*a)), (*label).to_string()))
         .collect();
     let mut out = vec![("Keys".to_string(), keys)];
     for (title, items) in MENUS {
         let cmds = items
             .iter()
             .filter_map(|it| match it {
-                C(cmd, text) => Some((cmd_name(*cmd), plain(text))),
+                C(cmd, text) => Some((name_of(Internal::Menu(*cmd)), plain(text))),
                 Sep => None,
             })
             .collect();
@@ -534,6 +487,8 @@ pub fn paint_bar_line(hwnd: HWND, theme: &Theme) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::{self, internal};
+    use sc_core::hotkeys::Hotkeys;
 
     #[test]
     fn ids_roundtrip_and_unique() {
@@ -547,7 +502,11 @@ mod tests {
     #[test]
     fn bar_commands_by_name() {
         for c in ALL {
-            assert_eq!(internal(cmd_name(c)), Some(Internal::Menu(c)), "{c:?}");
+            assert_eq!(
+                internal(name_of(Internal::Menu(c))),
+                Some(Internal::Menu(c)),
+                "{c:?}"
+            );
         }
         // The names Total Commander writes differ in case now and then.
         assert_eq!(
@@ -562,6 +521,15 @@ mod tests {
                 assert!(!label.contains(['&', '\t']), "{label}");
             }
         }
+    }
+
+    #[test]
+    fn items_show_their_key() {
+        let map = Keymap::new(commands::defaults(), &Hotkeys::default());
+        assert_eq!(item_text("Pac&k...", Cmd::Pack, &map), "Pac&k...\tAlt+F5");
+        let text = "Target = Sou&rce";
+        assert_eq!(item_text(text, Cmd::TargetEqualsSource, &map), text);
+        assert_eq!(item_text("&Quit", Cmd::Quit, &map), "&Quit\tAlt+F4");
     }
 
     #[test]

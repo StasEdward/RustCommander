@@ -3,8 +3,10 @@
 //! The combo box is a real control (editing, IME, clipboard, history dropdown for free);
 //! the prompt and the buttons are painted by the main window so they follow the theme.
 
+use crate::commands::{self, Internal};
 use crate::darkmode::DarkMode;
 use crate::theme::Theme;
+use sc_core::hotkeys::Keymap;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DrawTextW, FillRect, HDC, SetTextColor,
@@ -30,17 +32,36 @@ pub enum BarAction {
     Exit,
 }
 
+/// The captions and actions of the buttons. The key before a caption is in `labels`.
 pub const BUTTONS: [(&str, BarAction); 9] = [
-    ("F3 View", BarAction::View),
-    ("F4 Edit", BarAction::Edit),
-    ("F5 Copy", BarAction::Copy),
-    ("F6 Move", BarAction::Move),
-    ("F7 NewFolder", BarAction::NewFolder),
-    ("F8 Delete", BarAction::Delete),
-    ("F11 CMD", BarAction::Cmd),
-    ("F12 PowerShell", BarAction::PowerShell),
-    ("Alt+F4 Exit", BarAction::Exit),
+    ("View", BarAction::View),
+    ("Edit", BarAction::Edit),
+    ("Copy", BarAction::Copy),
+    ("Move", BarAction::Move),
+    ("NewFolder", BarAction::NewFolder),
+    ("Delete", BarAction::Delete),
+    ("CMD", BarAction::Cmd),
+    ("PowerShell", BarAction::PowerShell),
+    ("Exit", BarAction::Exit),
 ];
+
+/// The texts of the buttons: the first key of the command, if it has one, and the caption.
+/// Alt+F4 is Windows' own and always there.
+pub fn labels(map: &Keymap) -> [String; BUTTONS.len()] {
+    BUTTONS.map(|(caption, action)| {
+        let key = match action {
+            BarAction::Exit => Some("Alt+F4".to_string()),
+            _ => {
+                let name = commands::name_of(Internal::Key(action));
+                map.keys(name).first().map(|k| k.to_string())
+            }
+        };
+        match key {
+            Some(key) => format!("{key} {caption}"),
+            None => caption.to_string(),
+        }
+    })
+}
 
 fn send(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize {
     // SAFETY: callers pass plain values or pointers to locals that outlive this call.
@@ -188,6 +209,7 @@ pub fn button_rects(row: RECT) -> [RECT; BUTTONS.len()] {
 pub fn paint_buttons(
     hdc: HDC,
     row: RECT,
+    labels: &[String; BUTTONS.len()],
     theme: &Theme,
     hot: Option<usize>,
     pressed: Option<usize>,
@@ -228,7 +250,7 @@ pub fn paint_buttons(
                 FillRect(hdc, &sep, b.splitter);
             }
             SetTextColor(hdc, fg);
-            let mut label: Vec<u16> = BUTTONS[i].0.encode_utf16().collect();
+            let mut label: Vec<u16> = labels[i].encode_utf16().collect();
             DrawTextW(
                 hdc,
                 &mut label,
@@ -242,6 +264,33 @@ pub fn paint_buttons(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sc_core::hotkeys::{Chord, Hotkeys};
+
+    #[test]
+    fn labels_name_the_first_key() {
+        let chord = |s| Chord::parse(s).unwrap();
+        let mut own = Hotkeys::default();
+        let map = |own: &Hotkeys| Keymap::new(commands::defaults(), own);
+        assert_eq!(
+            labels(&map(&own)),
+            [
+                "F3 View",
+                "F4 Edit",
+                "F5 Copy",
+                "F6 Move",
+                "F7 NewFolder",
+                "F8 Delete",
+                "F11 CMD",
+                "F12 PowerShell",
+                "Alt+F4 Exit",
+            ]
+        );
+        own.remove(commands::defaults(), "cm_Copy", chord("F5"));
+        own.assign(commands::defaults(), "cm_Exit", chord("F9"));
+        let labels = labels(&map(&own));
+        assert_eq!(labels[2], "Copy");
+        assert_eq!(labels[8], "Alt+F4 Exit");
+    }
 
     #[test]
     fn rects_cover_row_without_gaps() {

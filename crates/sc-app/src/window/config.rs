@@ -39,6 +39,7 @@ impl MainWindow {
             show_button_bar: s.show_button_bar,
             fonts: s.fonts.clone(),
             colors: s.colors.clone(),
+            hotkeys: s.hotkeys.clone(),
         }
     }
 
@@ -61,6 +62,7 @@ impl MainWindow {
             s.update.check_at_startup = new.check_updates;
             s.fonts = new.fonts.clone();
             s.colors = new.colors.clone();
+            s.hotkeys = new.hotkeys.clone();
         }
         if changes.theme || changes.look {
             self.refresh_theme(true);
@@ -82,6 +84,9 @@ impl MainWindow {
                 listview::invalidate(panel.list());
                 listview::invalidate_header(panel.list());
             }
+        }
+        if changes.hotkeys {
+            self.hotkeys_changed();
         }
         if changes.button_bar {
             self.set_bar_shown(new.show_button_bar);

@@ -1206,7 +1206,7 @@ pub fn open(
     theme: &Theme,
     on_close: &mut Option<Box<dyn FnOnce()>>,
 ) -> Result<(), Refusal> {
-    let (hwnd, maximized) = create(owner, path, mode, theme, on_close.take())?;
+    let (hwnd, maximized) = create(owner, path, mode, theme, on_close)?;
     // SAFETY: valid HWND of a window made just now.
     unsafe {
         let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOW });
@@ -1221,7 +1221,7 @@ fn create(
     path: &WPath,
     mode: Mode,
     theme: &Theme,
-    on_close: Option<Box<dyn FnOnce()>>,
+    on_close: &mut Option<Box<dyn FnOnce()>>,
 ) -> Result<(HWND, bool), Refusal> {
     register();
     let file = std::path::PathBuf::from(path.to_string());
@@ -1285,7 +1285,7 @@ fn create(
             sel_bg: p.active_bg,
             sel_text: p.active_text,
         },
-        on_close: RefCell::new(on_close),
+        on_close: RefCell::new(on_close.take()),
     });
     // SAFETY: valid HWND.
     let dpi = unsafe { GetDpiForWindow(owner) };
@@ -1773,6 +1773,43 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_file_keeps_the_close_handler() {
+        let dir = std::env::temp_dir().join(format!("sc_hexedit_bad_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("broken.hex");
+        std::fs::write(
+            &file,
+            ":10010000214601360121470136007EFE09D2190100\r\n:00000001FF\r\n",
+        )
+        .unwrap();
+        let path = WPath::parse(&file.to_string_lossy()).unwrap();
+        let theme = Theme::new(true, 96);
+        let mut kept: Option<Box<dyn FnOnce()>> = Some(Box::new(|| {}));
+        // SAFETY: plain window creation on the test thread.
+        let owner = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_OVERLAPPED,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let r = create(owner, &path, Mode::Edit, &theme, &mut kept);
+        assert!(r.is_err(), "the file does not parse");
+        assert!(kept.is_some(), "a refused file must not eat on_close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_hex_window_opens_edits_and_saves_a_dump() {
         let hex = ":10010000214601360121470136007EFE09D2190140\r\n:00000001FF\r\n";
         let dir = std::env::temp_dir().join(format!("sc_hexedit_{}", std::process::id()));
@@ -1799,7 +1836,7 @@ mod tests {
             )
             .unwrap()
         };
-        let (hwnd, _) = create(owner, &path, Mode::Edit, &theme, None).unwrap();
+        let (hwnd, _) = create(owner, &path, Mode::Edit, &theme, &mut None).unwrap();
         let h = state(hwnd).unwrap();
         assert_eq!(h.format.get(), Format::IntelHex);
         assert_eq!(h.cursor.get(), 0x100);
@@ -1860,7 +1897,7 @@ mod tests {
         let path = WPath::parse(&file.to_string_lossy()).unwrap();
         let theme = Theme::new(true, 96);
         assert!(matches!(
-            create(HWND::default(), &path, Mode::View, &theme, None),
+            create(HWND::default(), &path, Mode::View, &theme, &mut None),
             Err(Refusal::Unsuitable)
         ));
         assert!(is_dump(&path));
