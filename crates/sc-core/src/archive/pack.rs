@@ -316,7 +316,7 @@ fn solid_groups(sizes: &[u64], cap: u64) -> Vec<std::ops::Range<usize>> {
 
 /// A 7z writer error as an HRESULT: one of the disk as it is (`io` makes it), anything
 /// else as a failure to write, never as damage.
-fn writer_error(e: sevenz_rust2::Error, io: &dyn Fn(&std::io::Error) -> i32) -> i32 {
+pub(crate) fn writer_error(e: sevenz_rust2::Error, io: &dyn Fn(&std::io::Error) -> i32) -> i32 {
     match e {
         sevenz_rust2::Error::Io(e, _) => io(&e),
         _ => super::E_PACK_FAILED,
@@ -329,21 +329,44 @@ fn write_7z(
     options: &PackOptions,
     sources: &Sources<'_>,
 ) -> Result<std::fs::File, i32> {
-    use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
-    use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderMethod};
+    use sevenz_rust2::ArchiveWriter;
     let err7 = |e| writer_error(e, &|e| sources.hr(e));
     let mut w = ArchiveWriter::new(out).map_err(err7)?;
+    let level = options.level.lzma2();
+    w.set_content_methods(methods_7z(options.password.as_ref(), level));
+    w.set_encrypt_header(options.password.is_some());
+    push_items(&mut w, items, sources)?;
+    let out = w.finish().map_err(|e| sources.hr(&e))?;
+    out.into_file()
+}
+
+/// The coders of a new block: LZMA2 at `preset` (None: stored), encrypted with `password`.
+pub(crate) fn methods_7z(
+    password: Option<&Password>,
+    preset: Option<u32>,
+) -> Vec<sevenz_rust2::EncoderConfiguration> {
+    use sevenz_rust2::EncoderMethod;
+    use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
     let mut methods = Vec::new();
-    if let Some(p) = &options.password {
+    if let Some(p) = password {
         let text = zeroize::Zeroizing::new(String::from_utf8_lossy(p.bytes()).into_owned());
         methods.push(AesEncoderOptions::new(text.as_str().into()).into());
     }
-    methods.push(match options.level.lzma2() {
+    methods.push(match preset {
         Some(preset) => Lzma2Options::from_level(preset).into(),
         None => EncoderMethod::COPY.into(),
     });
-    w.set_content_methods(methods);
-    w.set_encrypt_header(options.password.is_some());
+    methods
+}
+
+/// Adds `items` to `w` with the coders set there.
+pub(crate) fn push_items(
+    w: &mut sevenz_rust2::ArchiveWriter<Out>,
+    items: &[PackItem],
+    sources: &Sources<'_>,
+) -> Result<(), i32> {
+    use sevenz_rust2::ArchiveEntry;
+    let err7 = |e| writer_error(e, &|e| sources.hr(e));
     let entry = |item: &PackItem| {
         let name = item.inner.replace('\\', "/");
         let mut e = if item.source.is_some() {
@@ -388,8 +411,7 @@ fn write_7z(
             .collect();
         w.push_archive_entries(entries, readers).map_err(err7)?;
     }
-    let out = w.finish().map_err(|e| sources.hr(&e))?;
-    out.into_file()
+    Ok(())
 }
 
 fn write_tar(
@@ -467,7 +489,7 @@ impl<R: Read> Read for ShortFill<R> {
 }
 
 /// The archive file being written.
-type Out = std::io::BufWriter<std::fs::File>;
+pub(crate) type Out = std::io::BufWriter<std::fs::File>;
 
 /// The file under a writer, flushed, to be synced.
 trait IntoFile {

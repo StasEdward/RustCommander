@@ -283,6 +283,11 @@ impl<'a> Keys<'a> {
         found.into_iter().map(|c| c.1).collect()
     }
 
+    /// The entry shown as `n` is copied within the archive.
+    pub(crate) fn copied(&self, n: &str) -> bool {
+        self.copied.contains_key(n) || Self::tops(n).any(|t| self.copied_trees.contains_key(t))
+    }
+
     /// Some change reaches the entry shown as `n`.
     pub(crate) fn touched(&self, n: &str) -> bool {
         self.dropped(n, false)
@@ -291,6 +296,35 @@ impl<'a> Keys<'a> {
             || Self::tops(n)
                 .any(|t| self.renamed_trees.contains_key(t) || self.copied_trees.contains_key(t))
     }
+}
+
+/// `E_DUPLICATE_NAMES` when a change touches one of several `entries` with one name, or
+/// names differing only in case: matching by name could not tell them apart. Several
+/// headers of one folder are one entry.
+pub(crate) fn refuse_clashes(entries: &[(String, Stored)], keys: &Keys) -> Result<(), i32> {
+    let mut count: HashMap<String, usize> = HashMap::new();
+    let mut dirs: HashSet<String> = HashSet::new();
+    for (name, kind) in entries {
+        let Some(n) = norm(name) else { continue };
+        if *kind != Stored::Dir || dirs.insert(n.clone()) {
+            *count.entry(n).or_default() += 1;
+        }
+    }
+    if count.iter().any(|(n, k)| *k > 1 && keys.touched(n)) {
+        return Err(super::E_DUPLICATE_NAMES);
+    }
+    Ok(())
+}
+
+/// `mtime`, or now for 0 (FILETIME).
+pub(crate) fn time_or_now(mtime: u64) -> u64 {
+    if mtime != 0 {
+        return mtime;
+    }
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    (since + 11_644_473_600) * 10_000_000
 }
 
 /// What a rewrite did beyond its changes.

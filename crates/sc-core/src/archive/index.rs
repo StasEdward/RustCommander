@@ -2,6 +2,8 @@
 //! parent folders synthesized, name collisions resolved, links classified. Built once per
 //! archive (see `cache`), then every folder listing is a hash lookup.
 
+use super::change::{Change, Keys};
+use super::sevenz_reader::SevenBlocks;
 use super::{E_NOT_ARCHIVE, Format, detect_by_content, names};
 use crate::entry::Entry;
 use crate::path::WPath;
@@ -128,6 +130,8 @@ pub struct ArchiveIndex {
     pub stamp: Vec<(WPath, super::FileStamp)>,
     /// The archive's names are encrypted: listing it needs the password.
     pub headers_encrypted: bool,
+    /// The compressed blocks (7z only).
+    pub blocks: Option<SevenBlocks>,
     /// A solid archive: a file can only be read after those before it.
     pub solid: bool,
     /// The largest RAR5/7 dictionary a member uses (0 for other formats).
@@ -171,6 +175,60 @@ fn join(parent: &[u16], name: &[u16]) -> Vec<u16> {
 }
 
 impl ArchiveIndex {
+    /// Something in the archive is encrypted: its names or a file.
+    pub fn encrypted(&self) -> bool {
+        self.headers_encrypted
+            || self.blocks.as_ref().map_or_else(
+                || {
+                    self.folders
+                        .values()
+                        .any(|f| f.entries.iter().any(|e| e.encrypted))
+                },
+                |b| b.blocks.iter().any(|b| b.encrypted),
+            )
+    }
+
+    /// Making `changes` needs the archive's password: a 7z whose names are encrypted, or
+    /// one with encrypted files that gets new ones or has to unpack some. Zip and tar
+    /// never need it.
+    pub fn write_needs_password(&self, changes: &[Change]) -> bool {
+        let Some(b) = &self.blocks else {
+            return false;
+        };
+        if self.headers_encrypted {
+            return true;
+        }
+        if !self.encrypted() {
+            return false;
+        }
+        if changes.iter().any(|c| matches!(c, Change::AddFile { .. })) {
+            return true;
+        }
+        let keys = Keys::new(changes);
+        let mut dropped = vec![0u32; b.blocks.len()];
+        for (folder, f) in &self.folders {
+            for e in &f.entries {
+                let Locator::SevenZ(i) = e.locator else {
+                    continue;
+                };
+                let Some(block) = b.block_of.get(i).copied().flatten() else {
+                    continue;
+                };
+                let block = block as usize;
+                let n = String::from_utf16_lossy(&join(folder, &e.entry.name)).to_uppercase();
+                if keys.dropped(&n, false) {
+                    dropped[block] += 1;
+                } else if b.blocks[block].encrypted && keys.copied(&n) {
+                    return true;
+                }
+            }
+        }
+        b.blocks
+            .iter()
+            .zip(dropped)
+            .any(|(b, gone)| b.encrypted && gone < b.files && (gone > 0 || !b.raw))
+    }
+
     /// Entries of the folder `inner` (components joined by `\`, "" = root).
     pub fn list(&self, inner: &[u16]) -> Option<&[IndexEntry]> {
         self.folders
@@ -283,10 +341,12 @@ fn build_unguarded(
         return Ok(index);
     }
     if format == Format::SevenZ {
-        let (raw, names_encrypted) = super::sevenz_reader::read_7z(path, password, cancel)?;
+        let ((raw, blocks), names_encrypted) =
+            super::sevenz_reader::read_7z(path, password, cancel)?;
         let mut index = from_raw(format, raw);
         index.stamp = vec![(path.clone(), stamp)];
         index.headers_encrypted = names_encrypted;
+        index.blocks = Some(blocks);
         return Ok(index);
     }
     let raw = match format {
@@ -366,6 +426,7 @@ pub(crate) fn from_raw(format: Format, raw: Vec<RawEntry>) -> ArchiveIndex {
         folders,
         stamp: Vec::new(),
         headers_encrypted: false,
+        blocks: None,
         solid: false,
         max_dictionary: 0,
         volumes: Vec::new(),

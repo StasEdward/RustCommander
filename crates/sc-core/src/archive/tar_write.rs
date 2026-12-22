@@ -7,14 +7,16 @@
 //! entry; everything, to write the new one; and once more for copies made inside the
 //! archive, which go to the end.
 
-use super::change::{Change, Keys, Rewritten, added_bytes, norm, stored_folders, stored_name};
+use super::change::{
+    Change, Keys, Rewritten, added_bytes, refuse_clashes, stored_folders, stored_name, time_or_now,
+};
 use super::extract::{ArchiveHr, CHUNK};
 use super::index::{Stored, shown_paths};
 use super::pack::{PackItem, Sources, entry_header};
 use super::streams::{Input, Output, XZ_THREADS, bzip2_level};
 use super::swap::Rewrite;
 use super::tar_raw::{Item, Kind, Skip, Walk, new_head, with_link, with_name, write_hr};
-use super::{E_DAMAGED, E_DUPLICATE_NAMES, E_SOURCE_CHANGED, E_TRAILING_DATA, Format, io_hr};
+use super::{E_DAMAGED, E_SOURCE_CHANGED, E_TRAILING_DATA, Format, io_hr};
 use crate::copy::file::{Control, Counters, E_ABORTED};
 use crate::path::WPath;
 use std::collections::hash_map::Entry as Slot;
@@ -181,28 +183,8 @@ fn link_targets(entries: &[Entry]) -> HashMap<usize, (usize, usize)> {
     out
 }
 
-/// `E_DUPLICATE_NAMES` when a change touches one of several entries with one name, or
-/// names differing only in case. Several headers of one folder are one entry.
-fn refuse_clashes(entries: &[Entry], keys: &Keys) -> Result<(), i32> {
-    let mut count: HashMap<String, usize> = HashMap::new();
-    let mut dirs: HashSet<String> = HashSet::new();
-    for e in entries.iter().filter(|e| e.kind != Kind::Global) {
-        let Some(n) = norm(&String::from_utf8_lossy(&e.name)) else {
-            continue;
-        };
-        if e.kind != Kind::Dir || dirs.insert(n.clone()) {
-            *count.entry(n).or_default() += 1;
-        }
-    }
-    if count.iter().any(|(n, k)| *k > 1 && keys.touched(n)) {
-        return Err(E_DUPLICATE_NAMES);
-    }
-    Ok(())
-}
-
 fn plan(entries: &[Entry], changes: &[Change]) -> Result<Plan, i32> {
     let keys = Keys::new(changes);
-    refuse_clashes(entries, &keys)?;
     let kind = |k| match k {
         Kind::Dir => Stored::Dir,
         Kind::Special => Stored::Special,
@@ -219,6 +201,7 @@ fn plan(entries: &[Entry], changes: &[Change]) -> Result<Plan, i32> {
             (name, kind(e.kind))
         })
         .collect();
+    refuse_clashes(&listed, &keys)?;
     let shown = shown_paths(&listed);
     drop(listed);
     let stored: Vec<(String, Stored)> = entries
@@ -353,17 +336,6 @@ fn level_of(file: &File, format: Format) -> Result<Option<u32>, i32> {
         }
         _ => None,
     })
-}
-
-/// `mtime`, or now for 0 (FILETIME).
-pub(crate) fn time_or_now(mtime: u64) -> u64 {
-    if mtime != 0 {
-        return mtime;
-    }
-    let since = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    (since + 11_644_473_600) * 10_000_000
 }
 
 /// Rewrites the tar `archive` with `changes`. The caller holds the archive's write gate
@@ -514,6 +486,7 @@ fn add_new(
 
 #[cfg(test)]
 mod tests {
+    use super::super::E_DUPLICATE_NAMES;
     use super::super::tar_raw::tests::{end, global, header, items, pax, raw};
     use super::*;
     use crate::archive::index::tests::{TempDir, wpath};

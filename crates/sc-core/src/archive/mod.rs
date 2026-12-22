@@ -11,6 +11,8 @@ pub mod pack;
 mod rar_extract;
 mod rar_reader;
 mod sevenz_reader;
+#[allow(dead_code)] // until `write` is in
+mod sevenz_write;
 mod streams;
 mod swap;
 mod tar_raw;
@@ -22,6 +24,7 @@ pub mod zip_write;
 
 pub use cache::{cached_index, forget_password, index_for};
 pub use index::{ArchiveIndex, IndexEntry, LinkKind, Locator, build_index};
+pub use sevenz_reader::SevenBlocks;
 
 use crate::path::WPath;
 
