@@ -7,6 +7,7 @@
 //! Win32 editors); otherwise Windows draws its normal light bar.
 
 use crate::cmdbar::{BUTTONS, BarAction};
+use crate::commands::{Internal, name_of};
 use crate::theme::Theme;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -73,7 +74,7 @@ pub enum Cmd {
     Pack,
 }
 
-const ALL: [Cmd; 44] = [
+pub const ALL: [Cmd; 44] = [
     Cmd::Attributes,
     Cmd::Properties,
     Cmd::CalcSpace,
@@ -267,90 +268,21 @@ pub fn set_checked(menu: HMENU, cmd: Cmd, checked: bool) {
 
 // ----- commands by name (button bar) ------------------------------------------------------
 
-/// What a `cm_...` command of the button bar does: a menu item or a key of the bottom bar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Internal {
-    Menu(Cmd),
-    Key(BarAction),
+/// A text of the menus without its mnemonic, shortcut and dots.
+fn plain(text: &str) -> String {
+    let text = text.split('\t').next().unwrap_or_default();
+    text.replace('&', "").trim_end_matches("...").to_string()
 }
 
-/// The name of a menu command for the button bar: Total Commander's, so that buttons
-/// imported from it work as they are.
-fn cmd_name(cmd: Cmd) -> &'static str {
-    match cmd {
-        Cmd::Attributes => "cm_SetAttrib",
-        Cmd::Properties => "cm_VersionInfo",
-        Cmd::CalcSpace => "cm_GetFileSpace",
-        Cmd::Quit => "cm_Exit",
-        Cmd::SelectGroup => "cm_SpreadSelection",
-        Cmd::UnselectGroup => "cm_ShrinkSelection",
-        Cmd::SelectAll => "cm_SelectAll",
-        Cmd::UnselectAll => "cm_ClearAll",
-        Cmd::InvertSelection => "cm_ExchangeSelection",
-        Cmd::SelectSameExt => "cm_SelectCurrentExtension",
-        Cmd::CopyNames => "cm_CopyNamesToClip",
-        Cmd::CopyPaths => "cm_CopyFullNamesToClip",
-        Cmd::Search => "cm_SearchFor",
-        Cmd::GoBack => "cm_GotoPreviousDir",
-        Cmd::GoForward => "cm_GotoNextDir",
-        Cmd::NewTab => "cm_OpenNewTab",
-        Cmd::CloseTab => "cm_CloseCurrentTab",
-        Cmd::CommandPrompt => "cm_ExecuteDOS",
-        Cmd::Desktop => "cm_OpenDesktop",
-        Cmd::SwapPanels => "cm_Exchange",
-        Cmd::TargetEqualsSource => "cm_MatchSrc",
-        Cmd::SortName => "cm_SrcByName",
-        Cmd::SortExt => "cm_SrcByExt",
-        Cmd::SortDate => "cm_SrcByDateTime",
-        Cmd::SortSize => "cm_SrcBySize",
-        Cmd::SortReverse => "cm_SrcNegOrder",
-        Cmd::HiddenFiles => "cm_SwitchHidSys",
-        Cmd::Refresh => "cm_RereadSource",
-        Cmd::Options => "cm_Config",
-        Cmd::DarkMode => "cm_SwitchDarkmode",
-        Cmd::SaveSettings => "cm_ConfigSaveSettings",
-        Cmd::About => "cm_About",
-        Cmd::CompareFolders => "cm_CompareDirs",
-        Cmd::SyncFolders => "cm_FileSync",
-        Cmd::CompareFiles => "cm_CompareFilesByContent",
-        Cmd::Pack => "cm_PackFiles",
-        Cmd::ButtonBar => "cm_VisButtonBar",
-        Cmd::EditButtonBar => "cm_ButtonConfig",
-        Cmd::ImportButtonBar => "cm_ImportButtonBar",
-        Cmd::SystemFiles => "cm_SwitchSystemFiles",
-        Cmd::CheckUpdates => "cm_CheckForUpdates",
-        Cmd::CutToClipboard => "cm_CutToClipboard",
-        Cmd::CopyToClipboard => "cm_CopyToClipboard",
-        Cmd::PasteFromClipboard => "cm_PasteFromClipboard",
-    }
-}
-
-fn key_name(action: BarAction) -> &'static str {
-    match action {
-        BarAction::View => "cm_List",
-        BarAction::Edit => "cm_Edit",
-        BarAction::Copy => "cm_Copy",
-        BarAction::Move => "cm_RenMov",
-        BarAction::NewFolder => "cm_MkDir",
-        BarAction::Delete => "cm_Delete",
-        BarAction::Cmd => "cm_ExecuteDOS",
-        BarAction::PowerShell => "cm_PowerShell",
-        BarAction::Exit => "cm_Exit",
-    }
-}
-
-/// The command a button bar command names (`cm_SearchFor`), in any case.
-pub fn internal(name: &str) -> Option<Internal> {
-    let menu = ALL
-        .iter()
-        .find(|c| cmd_name(**c).eq_ignore_ascii_case(name))
-        .map(|c| Internal::Menu(*c));
-    menu.or_else(|| {
-        BUTTONS
-            .iter()
-            .find(|(_, a)| key_name(*a).eq_ignore_ascii_case(name))
-            .map(|(_, a)| Internal::Key(*a))
-    })
+/// A command as its menu item names it.
+#[allow(dead_code)] // until the Hotkeys page is there
+pub fn label(cmd: Cmd) -> String {
+    let mut items = MENUS.iter().flat_map(|m| m.1);
+    let text = items.find_map(|it| match it {
+        C(c, text) if *c == cmd => Some(*text),
+        _ => None,
+    });
+    plain(text.unwrap_or_default())
 }
 
 /// A command for a button: its name and its label.
@@ -358,21 +290,17 @@ pub type Choice = (&'static str, String);
 
 /// Every command a button can have, in the groups of the menu bar, for a menu to pick from.
 pub fn choices() -> Vec<(String, Vec<Choice>)> {
-    let plain = |text: &str| {
-        let text = text.split('\t').next().unwrap_or_default();
-        text.replace('&', "").trim_end_matches("...").to_string()
-    };
     let keys = BUTTONS
         .iter()
         .filter(|(_, a)| !matches!(a, BarAction::Cmd | BarAction::Exit)) // in the menus
-        .map(|(label, a)| (key_name(*a), (*label).to_string()))
+        .map(|(label, a)| (name_of(Internal::Key(*a)), (*label).to_string()))
         .collect();
     let mut out = vec![("Keys".to_string(), keys)];
     for (title, items) in MENUS {
         let cmds = items
             .iter()
             .filter_map(|it| match it {
-                C(cmd, text) => Some((cmd_name(*cmd), plain(text))),
+                C(cmd, text) => Some((name_of(Internal::Menu(*cmd)), plain(text))),
                 Sep => None,
             })
             .collect();
@@ -530,6 +458,7 @@ pub fn paint_bar_line(hwnd: HWND, theme: &Theme) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::internal;
 
     #[test]
     fn ids_roundtrip_and_unique() {
@@ -543,7 +472,11 @@ mod tests {
     #[test]
     fn bar_commands_by_name() {
         for c in ALL {
-            assert_eq!(internal(cmd_name(c)), Some(Internal::Menu(c)), "{c:?}");
+            assert_eq!(
+                internal(name_of(Internal::Menu(c))),
+                Some(Internal::Menu(c)),
+                "{c:?}"
+            );
         }
         // The names Total Commander writes differ in case now and then.
         assert_eq!(

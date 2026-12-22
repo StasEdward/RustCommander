@@ -25,6 +25,7 @@ use crate::archive_temp;
 use crate::bar_dialog;
 use crate::caption;
 use crate::cmdbar::{self, BUTTONS, BarAction};
+use crate::commands::{Internal, ListCmd};
 use crate::copy_dialog::{self, folder_text};
 use crate::copy_window;
 use crate::crash;
@@ -7284,6 +7285,55 @@ impl MainWindow {
         let idx = self.active.get();
         // The action works on the panel, so the panel gets the focus back first.
         self.activate(idx);
+        self.run_internal(idx, Internal::Key(action));
+    }
+
+    /// Runs a command in panel `idx`, the active one. The focus stays where it is.
+    fn run_internal(&self, idx: usize, what: Internal) {
+        match what {
+            Internal::Menu(cmd) => self.on_menu(cmd),
+            Internal::Key(action) => self.run_bar(idx, action),
+            Internal::List(cmd) => self.run_list(idx, cmd),
+        }
+    }
+
+    fn run_list(&self, idx: usize, cmd: ListCmd) {
+        match cmd {
+            ListCmd::NewFile => self.new_file(idx),
+            ListCmd::Rename => self.rename(idx),
+            ListCmd::DeletePermanently => self.delete(idx, true),
+            ListCmd::ParentFolder => self.go_up(idx),
+            ListCmd::RootFolder => self.go_root(idx),
+            ListCmd::OpenAsArchive => self.enter_archive_by_content(idx),
+            ListCmd::LeftDrives => self.drive_menu(0),
+            ListCmd::RightDrives => self.drive_menu(1),
+            ListCmd::NextTab => self.cycle_tab(idx, false),
+            ListCmd::PrevTab => self.cycle_tab(idx, true),
+            ListCmd::QuickFilter => self.toggle_filter(idx),
+            ListCmd::FolderSizes => self.calc_dir_sizes(idx, None),
+            ListCmd::ContextMenu => self.context_menu_at_cursor(idx),
+            ListCmd::NameToCmdLine => self.cmd_insert_cursor(idx, false),
+            ListCmd::PathToCmdLine => self.cmd_insert_cursor(idx, true),
+            ListCmd::CmdHistory => {
+                self.focus_cmd_line();
+                cmdbar::show_dropdown(self.combo.get());
+            }
+        }
+    }
+
+    /// Types into the quick filter, or, the second time, stops that and keeps it applied.
+    fn toggle_filter(&self, idx: usize) {
+        let on = self.panels[idx].st().filter_mode;
+        if on {
+            self.panels[idx].st_mut().filter_mode = false;
+            self.invalidate_chrome(idx);
+        } else {
+            let text = self.panels[idx].st().model.filter_text().to_string();
+            self.set_filter(idx, Some(text));
+        }
+    }
+
+    fn run_bar(&self, idx: usize, action: BarAction) {
         match action {
             BarAction::View => self.view_cursor(idx),
             BarAction::Edit => self.edit_cursor(idx),
