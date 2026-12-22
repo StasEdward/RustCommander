@@ -13,6 +13,7 @@ pub mod dirsize;
 pub mod entry;
 pub mod filediff;
 pub mod filename;
+pub mod firmware;
 pub mod format;
 pub mod hotkeys;
 pub mod ini;

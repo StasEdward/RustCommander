@@ -123,6 +123,7 @@ pub(super) fn message(p: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
 struct Maps {
     panels: Keymap,
     editor: Keymap,
+    hex: Keymap,
 }
 
 impl Maps {
@@ -131,6 +132,7 @@ impl Maps {
         Maps {
             panels: of("cm_"),
             editor: of("ed_"),
+            hex: of("hx_"),
         }
     }
 
@@ -138,6 +140,7 @@ impl Maps {
     fn of(&self, name: &str) -> &Keymap {
         match name.get(..3) {
             Some("ed_") => &self.editor,
+            Some("hx_") => &self.hex,
             _ => &self.panels,
         }
     }

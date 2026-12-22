@@ -4865,7 +4865,7 @@ impl MainWindow {
             let st = self.panels[i].st();
             st.archive.is_none() && st.feed.is_none()
         };
-        let hint = "Compare: mark two files, or put the cursor on a file in each panel";
+        let hint = "Compare: mark two files, or mark one and put the cursor on the other, or put the cursor on a file in each panel";
         if !on_disk(idx) {
             self.set_error(idx, "Compare works with files on disk".into());
             return;
@@ -4890,6 +4890,11 @@ impl MainWindow {
         let pair = if marked_any {
             match marked.as_slice() {
                 [a, b] => Some((a.clone(), b.clone())),
+                // One marked, and the cursor on another file of the same folder.
+                [a] => self
+                    .cursor_entry(idx)
+                    .filter(|(p, dir, _)| !dir && p != a)
+                    .map(|(p, _, _)| (a.clone(), p)),
                 _ => None,
             }
         } else {

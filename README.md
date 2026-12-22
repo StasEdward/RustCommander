@@ -114,6 +114,20 @@ RAR archives, the files of SSH servers, and consoles.
   the raw text and back. It opens where the last one was, with the same size, also after a
   restart. Other text files (up to 32 MiB) open in the built-in editor window, read only,
   with syntax colors (see below); binary and huge files stay in the viewer.
+- **Hex editor** for dumps of microcontrollers and memory chips. F3 or F4 on an Intel HEX
+  (`.hex`, `.ihx`) or Motorola S-record (`.mot`, `.srec`, `.s19`, `.s28`, `.s37`) file opens it
+  as the memory it describes: real addresses, 16 bytes a row with their characters, gaps between
+  the parts of an image shown as gaps (a bootloader and a settings page far apart do not cost
+  megabytes of filler), checksums of the lines verified (a bad record is named by its line;
+  the file then opens as text). F4 on a binary file edits its bytes (up to 64 MB). Type hex
+  digits over a byte, or characters in the text pane (Tab switches panes); undo and redo; Ctrl+G
+  goes to an address, Ctrl+F finds bytes (`DE AD BE EF`) or text (`"Boot"`), Ctrl+C / Ctrl+Shift+C
+  / Ctrl+V copy as hex / text and paste over; Shift+arrows or the mouse select, and the status
+  line shows the byte as 8/16/32 bits, the CRC-32 and sum of the selection and of the whole
+  image, the start address and the size. Ctrl+S saves in the format the file had; Ctrl+Shift+S
+  saves under another name and converts by the extension (`.bin`, `.hex`, `.mot`; a binary file
+  asks for the address of its first byte). The right button opens a menu (fill a selection with
+  a byte, and the rest). F3 on a binary file stays in the memory-mapped viewer (H: hex).
 - **Built-in editor** (F4, Shift+F4 for a new file): a Scintilla control with Lexilla syntax
   colors for about 40 languages and config formats (C/C++, Rust, Python, JSON, YAML, TOML, INI,
   HTML, CSS, shell, SQL, Markdown, diff and more), chosen by the file name. **Logs** (`.log`,
@@ -141,7 +155,7 @@ RAR archives, the files of SSH servers, and consoles.
   folder trees: it shows what goes each way, then copies the items that exist only on one
   side and the newer files in both directions with the copy engine. Nothing is deleted;
   files with the same time and another size are left alone.
-- **File compare** (Ctrl+Shift+F3): two files side by side. Text files as a line diff
+- **File compare** (Ctrl+Shift+F3): two files side by side (mark two files in one panel, or mark one and put the cursor on the other, or use a file in each panel; `.hex`, `.mot` and `.bin` of the same firmware are compared by address, as images). Text files as a line diff
   (removed, added and changed lines highlighted, aligned with gaps), binary or very large
   files by offset in hex with the differing bytes highlighted (H switches). N / Shift+N jump
   to the next / previous difference. The two marked files of a panel are compared, or the
@@ -256,7 +270,8 @@ RAR archives, the files of SSH servers, and consoles.
   cm_Copy=
   ```
 
-  The built-in editor (`ed_Find`, `ed_Save`...) is on the same page. Its keys are its own: Ctrl+S may save in the editor and filter in the panels. Help >
+  The built-in editor (`ed_Find`, `ed_Save`...) and the hex editor (`hx_GoTo`...) are on the same
+  page. Their keys are their own: Ctrl+S may save in the editor and filter in the panels. Help >
   Keyboard Shortcuts shows the keys as they are now.
 
 - **Per-monitor DPI aware** (Per-Monitor V2), and long paths (`\\?\`) are supported.

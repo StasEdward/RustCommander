@@ -174,11 +174,12 @@ pub fn defaults() -> &'static Defaults {
 
 // ----- the commands of the editors ----------------------------------------------------------
 //
-// The built-in editor has keys of its own, so that it may use the ones of the panels
-// (Ctrl+S, F3, Ctrl+H...) as well. Its commands are in the table of the Hotkeys page under
-// their names (`ed_Find`, `ed_Save`), and the window has a map of its own.
+// The built-in editor and the hex editor have keys of their own, so that they may use the
+// ones of the panels (Ctrl+S, F3, Ctrl+H...) as well. Their commands are in the table of the
+// Hotkeys page under their names (`ed_Find`, `hx_GoTo`), and each window has a map of its own.
 
 const EDITOR_PREFIX: &str = "ed_";
+const HEX_PREFIX: &str = "hx_";
 
 struct Group {
     /// Name, default keys.
@@ -195,12 +196,15 @@ fn group(defs: Vec<(&'static str, &'static str, &'static str)>) -> Group {
 }
 
 static EDITOR: LazyLock<Group> = LazyLock::new(|| group(crate::editor::key_defs()));
+static HEX: LazyLock<Group> = LazyLock::new(|| group(crate::hexedit::key_defs()));
 
-/// The commands of all windows, in the order of the Hotkeys page: the panels, the editor.
+/// The commands of all windows, in the order of the Hotkeys page: the panels, the editor,
+/// the hex editor.
 pub fn all_defaults() -> &'static Defaults {
     static LIST: LazyLock<Vec<(&str, &str)>> = LazyLock::new(|| {
         let mut all = defaults().to_vec();
         all.extend(&EDITOR.defaults);
+        all.extend(&HEX.defaults);
         all
     });
     &LIST
@@ -211,14 +215,17 @@ pub fn all_defaults() -> &'static Defaults {
 pub fn scope_defaults(name: &str) -> &'static Defaults {
     if name.starts_with(EDITOR_PREFIX) {
         &EDITOR.defaults
+    } else if name.starts_with(HEX_PREFIX) {
+        &HEX.defaults
     } else {
         defaults()
     }
 }
 
-/// The keys of the editor, as Options has them.
+/// The keys of the two editors, as Options has them.
 struct EditorMaps {
     editor: Keymap,
+    hex: Keymap,
 }
 
 static MAPS: RwLock<Option<EditorMaps>> = RwLock::new(None);
@@ -227,6 +234,7 @@ static MAPS: RwLock<Option<EditorMaps>> = RwLock::new(None);
 pub fn set_editor_keys(own: &Hotkeys) {
     let maps = EditorMaps {
         editor: Keymap::new(&EDITOR.defaults, own),
+        hex: Keymap::new(&HEX.defaults, own),
     };
     if let Ok(mut slot) = MAPS.write() {
         *slot = Some(maps);
@@ -242,12 +250,18 @@ fn with_maps<T>(f: impl FnOnce(&EditorMaps) -> T) -> T {
     // Before the settings are known: the defaults.
     f(&EditorMaps {
         editor: Keymap::new(&EDITOR.defaults, &Hotkeys::default()),
+        hex: Keymap::new(&HEX.defaults, &Hotkeys::default()),
     })
 }
 
 /// What a key does in the editor.
 pub fn editor_find(chord: Chord) -> Found {
     with_maps(|m| m.editor.find(chord))
+}
+
+/// What a key does in the hex editor.
+pub fn hex_find(chord: Chord) -> Found {
+    with_maps(|m| m.hex.find(chord))
 }
 
 fn keys_text(keys: &[Chord]) -> String {
@@ -264,11 +278,14 @@ pub fn editor_keys_text(name: &str) -> String {
 /// has keys now, from the keys of the user.
 pub fn help_rows(panels: &Keymap, own: &Hotkeys) -> Vec<(String, String, String)> {
     let editor = Keymap::new(&EDITOR.defaults, own);
+    let hex = Keymap::new(&HEX.defaults, own);
     let mut rows: Vec<(String, String, String)> = Vec::new();
     let mut last = "";
     for (name, _) in all_defaults() {
         let (area, map) = if name.starts_with(EDITOR_PREFIX) {
             ("Editor", &editor)
+        } else if name.starts_with(HEX_PREFIX) {
+            ("Hex editor", &hex)
         } else {
             ("Panels", panels)
         };
@@ -288,9 +305,14 @@ pub fn help_rows(panels: &Keymap, own: &Hotkeys) -> Vec<(String, String, String)
 
 /// A command as the user reads it.
 pub fn label(name: &str) -> String {
-    if name.starts_with(EDITOR_PREFIX) {
-        let label = EDITOR.labels.iter().find(|l| l.0 == name);
-        return format!("Editor: {}", label.map_or("", |l| l.1));
+    for (prefix, group, area) in [
+        (EDITOR_PREFIX, &EDITOR, "Editor"),
+        (HEX_PREFIX, &HEX, "Hex editor"),
+    ] {
+        if name.starts_with(prefix) {
+            let label = group.labels.iter().find(|l| l.0 == name);
+            return format!("{area}: {}", label.map_or("", |l| l.1));
+        }
     }
     match internal(name) {
         Some(M(cmd)) => menu::label(cmd),
@@ -457,9 +479,11 @@ mod tests {
         let own = Hotkeys::default();
         let panels = Keymap::new(scope_defaults("cm_Copy"), &own);
         let editor = Keymap::new(scope_defaults("ed_Save"), &own);
-        // Ctrl+S: Quick filter in the panels, Save in the editor.
+        let hex = Keymap::new(scope_defaults("hx_Save"), &own);
+        // Ctrl+S: Quick filter in the panels, Save in both editors.
         assert_eq!(panels.find(c("Ctrl+S")), Found::Command("cm_QuickFilter"));
         assert_eq!(editor.find(c("Ctrl+S")), Found::Command("ed_Save"));
+        assert_eq!(hex.find(c("Ctrl+S")), Found::Command("hx_Save"));
     }
 
     #[test]
@@ -473,9 +497,11 @@ mod tests {
             editor.keys("ed_Duplicate").is_empty(),
             "taken from the line command"
         );
-        // The panels and their keys are as they were.
+        // The panels, the hex editor and their keys are as they were.
         let panels = Keymap::new(defaults(), &own);
         assert_eq!(panels.find(c("Ctrl+L")), Found::Command("cm_GetFileSpace"));
+        let hex = Keymap::new(scope_defaults("hx_Find"), &own);
+        assert_eq!(hex.find(c("Ctrl+F")), Found::Command("hx_Find"));
         // It is kept in the settings file and read back.
         let mut ini = sc_core::ini::Ini::new();
         own.write(&mut ini);

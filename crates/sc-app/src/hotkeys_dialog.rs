@@ -33,6 +33,13 @@ const FIXED: &[(&str, &str, &str)] = &[
     ("", "Ctrl+wheel / Ctrl+0", "Zoom / reset the zoom"),
     ("", "Right button", "Menu: line operations, view, line ends"),
     ("", "Esc", "Close (asks when there are unsaved changes)"),
+    (
+        "Hex editor",
+        "Hex digits / characters",
+        "Type over the byte (the hex pane, or the text pane after Tab)",
+    ),
+    ("", "Tab", "Switch between the hex and the text pane"),
+    ("", "Shift+arrows, mouse", "Select"),
 ];
 
 struct State<'a> {
@@ -270,6 +277,7 @@ mod tests {
             assert!(!key.is_empty() && !action.is_empty());
         }
         assert!(rows.iter().any(|r| r.0 == "Editor"));
+        assert!(rows.iter().any(|r| r.0 == "Hex editor"));
         let mut own = Hotkeys::default();
         let panels = crate::commands::defaults();
         own.assign(

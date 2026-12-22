@@ -39,6 +39,8 @@ mod edit_session;
 mod editor;
 #[cfg(windows)]
 mod filecompare;
+#[cfg(windows)]
+mod hexedit;
 mod hotkeys_dialog;
 #[cfg(windows)]
 mod icons;

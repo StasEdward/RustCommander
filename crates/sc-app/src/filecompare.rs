@@ -19,6 +19,7 @@ use crate::theme::{Theme, mono_font};
 use crate::util::{app_icons, scale, wide};
 use crate::viewer::{self, Data, Encoding, Part};
 use sc_core::filediff::{self, DIFF_DEADLINE, Row, Step};
+use sc_core::firmware;
 use sc_core::format::group_thousands;
 use sc_core::path::WPath;
 use sc_core::settings::FontSpec;
@@ -181,6 +182,11 @@ struct Loaded {
     blocks: Vec<usize>,
     identical: bool,
     first_diff: Option<usize>,
+    /// The address of the first byte, when the files are memory images (`.hex`, `.mot`):
+    /// both are laid out from the lowest address of the two, and the offsets show addresses.
+    base: u64,
+    /// What the images are (Intel HEX, S-record, binary), when they are.
+    image: Option<&'static str>,
 }
 
 impl Loaded {
@@ -190,7 +196,11 @@ impl Loaded {
 
     fn summary(&self, mode: Mode) -> String {
         let blocks = (mode == Mode::Text).then_some(self.blocks.len());
-        summary(self.identical, blocks, self.first_diff)
+        summary(
+            self.identical,
+            blocks,
+            self.first_diff.map(|off| off + self.base as usize),
+        )
     }
 }
 
@@ -294,13 +304,13 @@ fn hex_byte_col(i: usize) -> (usize, usize) {
 }
 
 /// One hex row of a file, as in the viewer.
-fn hex_line(bytes: &[u8], row: usize) -> Vec<u16> {
+fn hex_line(bytes: &[u8], row: usize, base: u64) -> Vec<u16> {
     let start = row * HEX_BYTES;
     let chunk = &bytes[start.min(bytes.len())..(start + HEX_BYTES).min(bytes.len())];
     if chunk.is_empty() {
         return Vec::new();
     }
-    let mut s = format!("{start:010X}  ");
+    let mut s = format!("{:010X}  ", start as u64 + base);
     for i in 0..HEX_BYTES {
         match chunk.get(i) {
             Some(b) => s.push_str(&format!("{b:02X} ")),
@@ -436,13 +446,57 @@ fn diff_sides(a: &Side, b: &Side) -> (Vec<Row>, bool) {
     filediff::diff_rows_checked(&whole(a), &whole(b), DIFF_DEADLINE)
 }
 
+/// A file of records (Intel HEX, S-record) read as the memory image it is, as long as it
+/// is not big; None for any other file (it is compared as it is).
+fn memory_image(side: &Side) -> Option<(firmware::Memory, firmware::Format)> {
+    const IMAGE_LIMIT: u64 = 64 << 20;
+    if side.part != Part::Whole || side.file_size > IMAGE_LIMIT {
+        return None;
+    }
+    let bytes = side.data.bytes();
+    let format = firmware::sniff(&bytes[..bytes.len().min(4096)]);
+    if format == firmware::Format::Binary {
+        return None;
+    }
+    firmware::parse(format, bytes).ok().map(|m| (m, format))
+}
+
 /// Loads and compares the two files (on the worker). Ok(None) when cancelled.
 fn compute(a: &WPath, b: &WPath, cancel: &AtomicBool) -> Result<Option<Loaded>, String> {
-    let sa = load_side(a).map_err(|e| format!("{a}: {e}"))?;
+    let mut sa = load_side(a).map_err(|e| format!("{a}: {e}"))?;
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
     }
-    let sb = load_side(b).map_err(|e| format!("{b}: {e}"))?;
+    let mut sb = load_side(b).map_err(|e| format!("{b}: {e}"))?;
+    // Two dumps in `.hex` or `.mot` are compared by address, as the memory they describe, and
+    // so is one of them with a `.bin` (which starts where the image does).
+    let (ima, imb) = (memory_image(&sa), memory_image(&sb));
+    let mut base = 0u64;
+    let mut image = None;
+    if ima.is_some() || imb.is_some() {
+        base = [&ima, &imb]
+            .into_iter()
+            .flatten()
+            .map(|(m, _)| m.base())
+            .min()
+            .unwrap_or(0);
+        for (side, im) in [(&mut sa, &ima), (&mut sb, &imb)] {
+            if let Some((m, _)) = im {
+                let flat = m.flatten(base, 0xFF)?;
+                side.data = Data::Owned(flat);
+                side.no_text = Some(NoText::Binary);
+                side.lines = Vec::new();
+            } else {
+                // A binary file against an image: no text either.
+                side.no_text = Some(NoText::Binary);
+                side.lines = Vec::new();
+            }
+        }
+        image = Some(match (&ima, &imb) {
+            (Some((_, f)), _) | (None, Some((_, f))) => f.name(),
+            _ => unreachable!("one of them is an image"),
+        });
+    }
     let Ok(first_diff) = filediff::first_difference_until(sa.data.bytes(), sb.data.bytes(), cancel)
     else {
         return Ok(None);
@@ -466,6 +520,8 @@ fn compute(a: &WPath, b: &WPath, cancel: &AtomicBool) -> Result<Option<Loaded>, 
         blocks,
         identical,
         first_diff,
+        base,
+        image,
     }))
 }
 
@@ -920,8 +976,12 @@ fn paint(c: &Compare, hwnd: HWND) {
                     Mode::Text => format!("Text {} / {}", l.a.encoding.name(), l.b.encoding.name()),
                     Mode::Hex => "Hex".to_string(),
                 };
-                let note = note(l.no_text, l.approximate && c.mode.get() == Mode::Text)
-                    .map_or_else(String::new, |n| format!("   ({n})"));
+                let note = match l.image {
+                    Some(kind) => Some(format!("{kind} images, by address")),
+                    None => note(l.no_text, l.approximate && c.mode.get() == Mode::Text)
+                        .map(str::to_string),
+                }
+                .map_or_else(String::new, |n| format!("   ({n})"));
                 format!(
                     "{}   {mode}{note}   N/Shift+N: next/previous difference   {}Esc: close",
                     l.summary(c.mode.get()),
@@ -1019,7 +1079,7 @@ unsafe fn paint_rows(
                             fill(mem, &band(x), k.changed);
                         }
                         SetTextColor(mem, if differs { k.diff_text } else { k.text });
-                        let line = hex_line(bytes, i);
+                        let line = hex_line(bytes, i, l.base);
                         text_at(mem, x, cw, 0, y, fit(&line, cols));
                         if !differs || line.is_empty() {
                             continue;
@@ -1610,12 +1670,55 @@ mod tests {
 
     #[test]
     fn hex_columns_match_the_row() {
-        let line = String::from_utf16_lossy(&hex_line(b"0123456789ABCDEF", 0));
+        let line = String::from_utf16_lossy(&hex_line(b"0123456789ABCDEF", 0, 0));
         for i in [0usize, 7, 8, 15] {
             let (hc, ac) = hex_byte_col(i);
             let byte = b"0123456789ABCDEF"[i];
             assert_eq!(&line[hc..hc + 2], format!("{byte:02X}"), "hex of byte {i}");
             assert_eq!(line.as_bytes()[ac], byte, "ascii of byte {i}");
         }
+    }
+
+    #[test]
+    fn a_hex_file_and_the_binary_of_it_are_the_same_image() {
+        let dir = std::env::temp_dir().join(format!("sc_cmp_img_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin: Vec<u8> = (0..=255u8).cycle().take(300).collect();
+        let mut m = firmware::Memory::from_flat(0x0800_0000, bin.clone());
+        m.line_len = 32;
+        let write = |name: &str, bytes: &[u8]| {
+            let f = dir.join(name);
+            std::fs::write(&f, bytes).unwrap();
+            WPath::parse(&f.to_string_lossy()).unwrap()
+        };
+        let hex = write("a.hex", firmware::write_ihex(&m).as_bytes());
+        let binf = write("a.bin", &bin);
+        let cancel = AtomicBool::new(false);
+        let l = compute(&hex, &binf, &cancel).unwrap().unwrap();
+        assert!(l.identical, "same bytes");
+        assert_eq!(l.base, 0x0800_0000);
+        assert_eq!(l.image, Some("Intel HEX"));
+        // One byte changed in the binary is found, and told by its address.
+        let mut other = bin.clone();
+        other[0x20] ^= 0xFF;
+        let binf2 = write("b.bin", &other);
+        let l = compute(&hex, &binf2, &cancel).unwrap().unwrap();
+        assert!(!l.identical);
+        assert_eq!(l.first_diff, Some(0x20));
+        assert!(
+            l.summary(Mode::Hex).contains("0x8000020"),
+            "{}",
+            l.summary(Mode::Hex)
+        );
+        // The same image in the S-record form is the same too.
+        let mot = write("a.mot", firmware::write_srec(&m).as_bytes());
+        let l = compute(&hex, &mot, &cancel).unwrap().unwrap();
+        assert!(l.identical);
+        // Plain text files are compared as they were.
+        let t1 = write("1.txt", b"one\ntwo\n");
+        let t2 = write("2.txt", b"one\n2\n");
+        let l = compute(&t1, &t2, &cancel).unwrap().unwrap();
+        assert!(l.image.is_none() && l.text_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

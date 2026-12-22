@@ -804,7 +804,20 @@ pub fn open(
     theme: &Theme,
     mut on_close: Option<Box<dyn FnOnce()>>,
 ) -> Result<(), Refusal> {
-    let (hwnd, maximized) = create(owner, path, mode, theme, &mut on_close)?;
+    // A dump of a chip (Intel HEX, S-record) is memory, not text: it has its own window.
+    if crate::hexedit::is_dump(path)
+        && crate::hexedit::open(owner, path, mode, theme, &mut on_close).is_ok()
+    {
+        return Ok(());
+    }
+    let (hwnd, maximized) = match create(owner, path, mode, theme, &mut on_close) {
+        Ok(created) => created,
+        // A binary file is edited as bytes (when it is not too big for that).
+        Err(Refusal::Unsuitable) if mode == Mode::Edit => {
+            return crate::hexedit::open(owner, path, mode, theme, &mut on_close);
+        }
+        Err(e) => return Err(e),
+    };
     // SAFETY: valid HWND of a window made just now.
     unsafe {
         let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOW });
