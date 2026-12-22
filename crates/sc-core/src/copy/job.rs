@@ -1423,9 +1423,7 @@ fn run_archive_write_with(
             continue;
         }
         let Some(mut target) = inner_of(&archive, &f.target) else {
-            summary
-                .failed
-                .push((f.source.clone(), crate::archive::E_READ_ONLY));
+            summary.failed.push((f.source.clone(), E_PATH_NOT_FOUND));
             continue;
         };
         let from = if within {

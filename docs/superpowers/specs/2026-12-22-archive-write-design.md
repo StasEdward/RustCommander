@@ -115,6 +115,8 @@ file in it. This is the last open archive item of the README's roadmap.
 - Untouched entries are copied as stored: header blocks, extended (GNU and PAX) headers, data.
 - Added files get what Alt+F5 gives them: a GNU header, mode 0644 (0444 for read-only files),
   folders 0755, owner 0, the modification time in whole seconds.
+- A file that takes the place of another one (F5 over it, F4 save-back) keeps the mode, owner and
+  group of that one; a read-only source takes the write bits away. It moves to the end.
 - A rename changes the stored name only, with a long-name header where it does not fit.
 - **Hard links.** When a file that hard links point to is deleted, replaced or moved out, its
   data goes to the first remaining link, which becomes the file; the others point to it. When

@@ -16,8 +16,8 @@ use super::streams::{XZ_BLOCK, XZ_THREADS};
 use super::swap::{Rewrite, extended};
 use super::tar_raw::write_hr;
 use super::{
-    E_DAMAGED, E_PASSWORD_REQUIRED, E_TRAILING_DATA, E_UNSUPPORTED, E_WRONG_PASSWORD_OR_DAMAGED,
-    PASS_BUFFER, Password, io_hr,
+    E_DAMAGED, E_PASSWORD_REQUIRED, E_PASSWORD_UNCHECKED, E_TRAILING_DATA, E_UNSUPPORTED,
+    E_WRONG_PASSWORD_OR_DAMAGED, PASS_BUFFER, Password, io_hr,
 };
 use crate::copy::file::{Control, Counters, E_ABORTED};
 use crate::path::WPath;
@@ -324,12 +324,23 @@ fn repack(
 }
 
 /// Fails unless `password` opens the archive's encrypted blocks: a mistyped one must not
-/// encrypt new files. Unpacks the smallest of them that uses a method the app knows.
+/// encrypt new files. Unpacks the smallest of them that uses a method the app knows and can
+/// tell: one with checksums, or a compressed one, which another password makes nonsense of.
 fn check_password(src: &Source<'_>) -> Result<(), i32> {
-    let mut blocks: Vec<usize> = (0..src.archive.blocks.len())
-        .filter(|&b| src.encrypted(b))
+    let summed: HashSet<usize> = (0..src.archive.files.len())
+        .filter(|&i| src.archive.files[i].has_crc)
+        .filter_map(|i| block_of(src.archive, i))
         .collect();
-    blocks.sort_by_key(|&b| src.archive.blocks[b].get_unpack_size());
+    let mut blocks: Vec<usize> = (0..src.archive.blocks.len())
+        .filter(|&b| src.encrypted(b) && (summed.contains(&b) || !src.stored(b)))
+        .collect();
+    if blocks.is_empty() {
+        return Err(E_PASSWORD_UNCHECKED);
+    }
+    blocks.sort_by_key(|&b| {
+        let size = src.archive.blocks[b].get_unpack_size();
+        (!summed.contains(&b), size)
+    });
     let mut result = Ok(());
     for b in blocks {
         let (to, _from) = sync_channel(AHEAD);
@@ -1381,5 +1392,80 @@ mod tests {
             (least..least + 2 * PASS_BUFFER).contains(&done),
             "{done} {least}"
         );
+    }
+
+    /// Takes the checksum of the one file with `data` out of the header.
+    fn without_crc(p: &Path, data: &[u8]) {
+        let crc = |b: &[u8]| {
+            let mut c = flate2::Crc::new();
+            c.update(b);
+            c.sum().to_le_bytes()
+        };
+        let mut b = std::fs::read(p).unwrap();
+        let at = 32 + u64::from_le_bytes(b[12..20].try_into().unwrap()) as usize;
+        assert_eq!(b[at], 1, "a header that is not packed");
+        let record = [&[0x0A, 1][..], &crc(data)].concat();
+        let found = b[at..].windows(6).position(|w| w == record).unwrap();
+        b.drain(at + found..at + found + 6);
+        let len = (b.len() - at) as u64;
+        b[20..28].copy_from_slice(&len.to_le_bytes());
+        let sum = crc(&b[at..]);
+        b[28..32].copy_from_slice(&sum);
+        let sum = crc(&b[12..32]);
+        b[8..12].copy_from_slice(&sum);
+        std::fs::write(p, b).unwrap();
+    }
+
+    #[test]
+    fn a_password_nothing_can_check_changes_nothing() {
+        let t = TempDir::new("7w-nocrc");
+        let p = t.file("a.7z");
+        let (_s, src) = source(b"new");
+        let stored = |blocks: &[Files<'_>]| make_at(&p, blocks, &[], Some("k"), false, None);
+        stored(&[&[("a", b"0123456789")]]);
+        without_crc(&p, b"0123456789");
+        for key in ["no", "k"] {
+            let changes = [add("n", &src)];
+            fails(
+                &t,
+                &p,
+                &changes,
+                Some(key),
+                super::super::E_PASSWORD_UNCHECKED,
+            );
+        }
+        // Such a block cannot be copied as it is, but it can go.
+        go(&p, &[delete("a"), mkdir("f")], None).unwrap();
+        assert_eq!(top(&p, None), ["f"]);
+
+        // One file with a checksum can tell.
+        stored(&[&[("a", b"0123456789"), ("b", &[7; 100])]]);
+        without_crc_of_two(&p, b"0123456789", &[7; 100]);
+        let wrong = E_WRONG_PASSWORD_OR_DAMAGED;
+        fails(&t, &p, &[add("n", &src)], Some("no"), wrong);
+        go(&p, &[add("n", &src)], Some("k")).unwrap();
+    }
+
+    /// As `without_crc` for the first of two files, the second keeping its checksum.
+    fn without_crc_of_two(p: &Path, first: &[u8], second: &[u8]) {
+        let crc = |b: &[u8]| {
+            let mut c = flate2::Crc::new();
+            c.update(b);
+            c.sum().to_le_bytes()
+        };
+        let mut b = std::fs::read(p).unwrap();
+        let at = 32 + u64::from_le_bytes(b[12..20].try_into().unwrap()) as usize;
+        assert_eq!(b[at], 1, "a header that is not packed");
+        let record = [&[0x0A, 1][..], &crc(first), &crc(second)].concat();
+        let found = b[at..].windows(10).position(|w| w == record).unwrap();
+        let new = [&[0x0A, 0, 0b0100_0000][..], &crc(second)].concat();
+        b.splice(at + found..at + found + 10, new);
+        let len = (b.len() - at) as u64;
+        b[20..28].copy_from_slice(&len.to_le_bytes());
+        let sum = crc(&b[at..]);
+        b[28..32].copy_from_slice(&sum);
+        let sum = crc(&b[12..32]);
+        b[8..12].copy_from_slice(&sum);
+        std::fs::write(p, b).unwrap();
     }
 }

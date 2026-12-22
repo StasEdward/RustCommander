@@ -205,6 +205,74 @@ pub(crate) struct Item {
     pub data: u64,
 }
 
+/// Whose an entry is and what they may do with it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Owner {
+    /// The permission bits; None: what a new file gets.
+    pub mode: Option<u32>,
+    pub uid: u64,
+    pub gid: u64,
+    pub user: Vec<u8>,
+    pub group: Vec<u8>,
+}
+
+impl Item {
+    /// The owner in the main header, or in PAX records, which come first.
+    pub(crate) fn owner(&self) -> Owner {
+        let mut at = 0;
+        let mut pax: &[u8] = &[];
+        while let Some(b) = self.head.get(at..at + 512) {
+            let block: &[u8; 512] = b.try_into().expect("512 bytes");
+            if !matches!(b[156], b'L' | b'K' | b'x') || !recognized(block) {
+                break;
+            }
+            let size = header_number(&b[124..136]).unwrap_or(0);
+            if b[156] == b'x' {
+                let end = (at + 512 + size as usize).min(self.head.len());
+                pax = &self.head[at + 512..end];
+            }
+            at += 512 + padded(size) as usize;
+        }
+        let Some(b) = self.head.get(at..at + 512) else {
+            return Owner::default();
+        };
+        let id = |key: &[u8], field: &[u8]| {
+            pax_text(pax, key)
+                .and_then(|v| std::str::from_utf8(v).ok()?.parse().ok())
+                .or_else(|| header_number(field))
+                .unwrap_or(0)
+        };
+        let name = |key: &[u8], field: &[u8]| match pax_text(pax, key) {
+            Some(v) => v.to_vec(),
+            // Headers before ustar have no names.
+            None if &b[257..262] == b"ustar" => until_nul(field).to_vec(),
+            None => Vec::new(),
+        };
+        Owner {
+            mode: header_number(&b[100..108]).map(|m| (m & 0o7777) as u32),
+            uid: id(b"uid", &b[108..116]),
+            gid: id(b"gid", &b[116..124]),
+            user: name(b"uname", &b[265..297]),
+            group: name(b"gname", &b[297..329]),
+        }
+    }
+}
+
+/// `header` with `owner` in it. A name longer than its field is left out: the number counts.
+pub(crate) fn set_owner(header: &mut tar::Header, owner: &Owner, read_only: bool) {
+    if let Some(mode) = owner.mode {
+        header.set_mode(if read_only { mode & !0o222 } else { mode });
+    }
+    header.set_uid(owner.uid);
+    header.set_gid(owner.gid);
+    let b = header.as_mut_bytes();
+    for (name, field) in [(&owner.user, 265..297), (&owner.group, 297..329)] {
+        if name.len() < field.len() {
+            b[field][..name.len()].copy_from_slice(name);
+        }
+    }
+}
+
 fn until_nul(field: &[u8]) -> &[u8] {
     &field[..field.iter().position(|&b| b == 0).unwrap_or(field.len())]
 }

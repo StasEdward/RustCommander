@@ -236,6 +236,7 @@ the time the whole change takes.
 
 - xz and LZMA2 pack on 4 threads in blocks of 8 MB. The libraries offer no way to stop a finish, so a
   Cancel then waits for the blocks in hand. With 24 MB blocks it waited 19.6 s for the 7z (on random
-  letters, which pack several times slower than text). How much larger 8 MB blocks make the result
-  than 24 MB ones was not measured.
+  letters, which pack several times slower than text). On 100 MB of Rust
+  source text the smaller blocks make the result 3% larger (level 6: 9.65 MB against 9.36 MB; level 5:
+  9.92 MB against 9.64 MB).
 - Data that packs slower than text makes that wait longer in proportion.

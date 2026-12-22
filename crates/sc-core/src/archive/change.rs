@@ -246,6 +246,11 @@ impl<'a> Keys<'a> {
             })
     }
 
+    /// A new file takes the place of the entry shown as `n`.
+    pub(crate) fn replaced(&self, n: &str) -> bool {
+        self.replaced.contains(n)
+    }
+
     /// The new stored name of the entry shown as `n` (stored as `stored`), if renamed.
     pub(crate) fn renamed(
         &self,

@@ -63,7 +63,8 @@ RAR archives, the files of SSH servers, and consoles.
   a temp file next to the old one and swaps it in with `ReplaceFileW`, so a failure or Cancel
   leaves the original as it was. What is not touched is copied as it is: zip entries, tar entries
   with their modes, owners and links, and whole compressed blocks of a 7z. A 7z block that loses
-  a file is packed again, and a compressed tar is packed again as a whole, which takes longer. In
+  a file is packed again, and a compressed tar is packed again as a whole, which takes longer. A
+  file changed with F4 or replaced in a tar keeps its mode and owner. In
   a zip, overwriting an encrypted entry is always asked about: the new version is not encrypted.
   A 7z stays encrypted: files added to it get its password. RAR stays read-only; attributes and
   properties inside an archive are refused.

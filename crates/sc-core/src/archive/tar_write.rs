@@ -16,7 +16,9 @@ use super::index::{Stored, shown_paths};
 use super::pack::{PackItem, Sources, entry_header};
 use super::streams::{Input, Output, XZ_THREADS, bzip2_level};
 use super::swap::Rewrite;
-use super::tar_raw::{Item, Kind, Skip, Walk, new_head, with_link, with_name, write_hr};
+use super::tar_raw::{
+    Item, Kind, Owner, Skip, Walk, new_head, set_owner, with_link, with_name, write_hr,
+};
 use super::{E_DAMAGED, E_SOURCE_CHANGED, E_TRAILING_DATA, Format, io_hr};
 use crate::copy::file::{Control, Counters, E_ABORTED};
 use crate::path::WPath;
@@ -151,6 +153,9 @@ struct Plan {
     kept: Vec<String>,
     /// Folders to add that are there already.
     there: HashSet<String>,
+    /// Entries a new file takes the place of → that file's name (upper-cased): it keeps
+    /// their mode and owner.
+    replaced: HashMap<usize, String>,
 }
 
 /// The file or link of an earlier entry that each hard link names: the entry named, and
@@ -314,8 +319,16 @@ fn plan(entries: &[Entry], changes: &[Change]) -> Result<Plan, i32> {
         _ => None,
     });
     let there = refuse_taken(changes, &folders, moved.chain(copied), stay)?;
+    let replaced = entries
+        .iter()
+        .zip(&shown)
+        .enumerate()
+        .filter(|(_, (e, _))| matches!(e.kind, Kind::File | Kind::HardLink))
+        .filter_map(|(i, (_, n))| Some((i, n.clone().filter(|n| keys.replaced(n))?)))
+        .collect();
     Ok(Plan {
         there,
+        replaced,
         fates,
         copies,
         folders,
@@ -377,7 +390,13 @@ pub(crate) fn rewrite(
 
     let mut w = walk(&file, format, ctl, Some(counters))?;
     let mut fates = std::mem::take(&mut plan.fates).into_iter();
+    let mut owners: HashMap<String, Owner> = HashMap::new();
+    let mut at = 0;
     while let Some(item) = w.next()? {
+        if let Some(name) = plan.replaced.remove(&at) {
+            owners.insert(name, item.owner());
+        }
+        at += 1;
         // The file is closed to writers: there are as many entries as before.
         let Fate::Keep { name, link } = fates.next().ok_or(E_DAMAGED)? else {
             continue;
@@ -385,7 +404,15 @@ pub(crate) fn rewrite(
         write_item(&mut w, item, name.as_deref(), link.as_deref(), &mut out)?;
     }
     drop(w);
-    add_new(changes, &plan.folders, &plan.there, ctl, counters, &mut out)?;
+    add_new(
+        changes,
+        &plan.folders,
+        &plan.there,
+        &owners,
+        ctl,
+        counters,
+        &mut out,
+    )?;
     // The data can be read only once a pass: one copy of each entry in each.
     while !plan.copies.is_empty() {
         let mut w = walk(&file, format, ctl, None)?;
@@ -437,6 +464,7 @@ fn add_new(
     changes: &[Change],
     folders: &HashMap<String, String>,
     there: &HashSet<String>,
+    owners: &HashMap<String, Owner>,
     ctl: &Control,
     counters: &Counters,
     out: &mut Output,
@@ -476,7 +504,14 @@ fn add_new(
             },
             _ => continue,
         };
-        let head = new_head(&entry_header(&item), &bytes_of(&item.inner));
+        let mut header = entry_header(&item);
+        let owner = match c {
+            Change::AddFile { inner, .. } => owners.get(&upper(inner)),
+            _ => None,
+        };
+        let new = Owner::default();
+        set_owner(&mut header, owner.unwrap_or(&new), item.attrs & 1 != 0);
+        let head = new_head(&header, &bytes_of(&item.inner));
         out.write_all(&head).map_err(|e| write_hr(&e))?;
         let Some(source) = &item.source else {
             continue;
@@ -1193,5 +1228,61 @@ mod tests {
         assert_eq!(o.stdout, [&[0; 4096][..], b"DATA"].concat());
         go(&p, Format::Tar, &[delete("k\\new")]).unwrap();
         assert_eq!(items(&std::fs::read(&p).unwrap()).len(), 1);
+    }
+
+    #[test]
+    fn a_replaced_file_keeps_its_mode_and_owner() {
+        let (_t, src) = source("mode.sh", b"new");
+        let add = |inner: &str, attrs| Change::AddFile {
+            inner: inner.into(),
+            source: src.clone(),
+            mtime: 133_000_000_000_000_000,
+            attrs,
+        };
+        let big = [
+            pax(&[("uid", "3000000"), ("gid", "3000001"), ("uname", "longer")]),
+            file("big", b"old"),
+        ]
+        .concat();
+        let mut link = header(T::Link, "ustar", 0);
+        link.set_link_name("run.sh").unwrap();
+        let tar = tar_of(&[
+            file("run.sh", b"old"),
+            raw(link, "link.sh", b""),
+            big,
+            file("ro.sh", b"old"),
+        ]);
+        let changes = [
+            add("RUN.SH", 0x20),
+            add("big", 0x20),
+            add("ro.sh", 1),
+            add("other", 0x20),
+        ];
+        for tar in each_format("mode", &tar, &changes) {
+            let mut a = tar::Archive::new(&tar[..]);
+            let got: Vec<_> = a
+                .entries()
+                .unwrap()
+                .map(|e| {
+                    let e = e.unwrap();
+                    let h = e.header();
+                    let user = h.username().unwrap().unwrap_or("").to_string();
+                    let name = e.path().unwrap().to_string_lossy().into_owned();
+                    let (mode, uid, gid) = (h.mode(), h.uid(), h.gid());
+                    (name, mode.unwrap(), uid.unwrap(), gid.unwrap(), user)
+                })
+                .collect();
+            let want = [
+                ("link.sh", 0o755, 1000, 1001, "stas"),
+                ("RUN.SH", 0o755, 1000, 1001, "stas"),
+                ("big", 0o755, 3_000_000, 3_000_001, "longer"),
+                ("ro.sh", 0o555, 1000, 1001, "stas"),
+                ("other", 0o644, 0, 0, ""),
+            ];
+            assert_eq!(
+                got,
+                want.map(|(n, m, u, g, s)| (n.to_string(), m, u, g, s.to_string()))
+            );
+        }
     }
 }
