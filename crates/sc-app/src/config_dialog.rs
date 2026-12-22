@@ -4,10 +4,12 @@
 mod color_page;
 mod font_page;
 mod frame;
+mod hotkey_page;
 mod pages;
 
 pub use frame::show;
 
+use sc_core::hotkeys::Hotkeys;
 use sc_core::settings::{Colors, DEFAULT_EDITOR, Fonts, ThemeMode};
 
 /// What the configuration window edits.
@@ -24,6 +26,7 @@ pub struct Values {
     pub show_button_bar: bool,
     pub fonts: Fonts,
     pub colors: Colors,
+    pub hotkeys: Hotkeys,
 }
 
 /// What the main window has to redo after a change of values.
@@ -41,6 +44,8 @@ pub struct Changes {
     pub button_bar: bool,
     /// Fonts or colors: everything is painted anew and the panels are laid out anew.
     pub look: bool,
+    /// Keys of commands: the panels, the menus and the bottom row take them over.
+    pub hotkeys: bool,
     /// Anything at all: the settings are saved.
     pub any: bool,
 }
@@ -54,6 +59,7 @@ impl Changes {
             ext_after_name: old.ext_after_name != new.ext_after_name,
             button_bar: old.show_button_bar != new.show_button_bar,
             look: old.fonts != new.fonts || old.colors != new.colors,
+            hotkeys: old.hotkeys != new.hotkeys,
             any: old != new,
         }
     }
@@ -77,17 +83,19 @@ pub enum Section {
     Color,
     Operation,
     EditView,
+    Hotkeys,
     Updates,
 }
 
 /// The sections in the order of the list.
-pub const SECTIONS: [Section; 7] = [
+pub const SECTIONS: [Section; 8] = [
     Section::Layout,
     Section::Display,
     Section::Font,
     Section::Color,
     Section::Operation,
     Section::EditView,
+    Section::Hotkeys,
     Section::Updates,
 ];
 
@@ -100,6 +108,7 @@ impl Section {
             Section::Color => "Color",
             Section::Operation => "Operation",
             Section::EditView => "Edit/View",
+            Section::Hotkeys => "Hotkeys",
             Section::Updates => "Updates",
         }
     }
@@ -140,6 +149,8 @@ impl Applied {
 mod tests {
     use super::pages::PAGES;
     use super::*;
+    use crate::commands;
+    use sc_core::hotkeys::Chord;
     use sc_core::settings::FontSpec;
 
     fn base() -> Values {
@@ -155,6 +166,7 @@ mod tests {
             show_button_bar: true,
             fonts: Fonts::default(),
             colors: Colors::default(),
+            hotkeys: Hotkeys::default(),
         }
     }
 
@@ -214,6 +226,14 @@ mod tests {
         let look = only(Changes { look: true, ..none });
         assert_eq!(with(|v| v.fonts.list = FontSpec::parse("Arial,12")), look);
         assert_eq!(with(|v| v.colors.dark = vec![("Marked", 1)]), look);
+        let keys = only(Changes {
+            hotkeys: true,
+            ..none
+        });
+        let f9 = Chord::parse("F9").unwrap();
+        let mut v = base();
+        v.hotkeys.assign(commands::defaults(), "cm_Copy", f9);
+        assert_eq!(Changes::between(&b, &v), keys);
         // Saved, nothing to redraw.
         let saved_only: [fn(&mut Values); 3] = [
             |v| v.editor = "x".into(),
@@ -243,11 +263,12 @@ mod tests {
                 "Color",
                 "Operation",
                 "Edit/View",
+                "Hotkeys",
                 "Updates"
             ]
         );
         let indents: Vec<_> = SECTIONS.iter().map(|s| s.indent()).collect();
-        assert_eq!(indents, [0, 0, 1, 1, 0, 1, 0]);
+        assert_eq!(indents, [0, 0, 1, 1, 0, 1, 0, 0]);
         assert_eq!(Section::default(), Section::Layout);
     }
 
@@ -262,7 +283,7 @@ mod tests {
             let shown = PAGES.iter().filter(|p| p.section == s.page()).count();
             assert_eq!(shown, 1, "{s:?}");
         }
-        assert_eq!(PAGES.len(), 6);
+        assert_eq!(PAGES.len(), 7);
     }
 
     #[test]
@@ -314,6 +335,9 @@ mod tests {
             assert!(ids(Section::Color).contains(&id), "{id}");
         }
         assert!(ids(Section::EditView).contains(&740));
+        for id in 780..=785 {
+            assert!(ids(Section::Hotkeys).contains(&id), "{id}");
+        }
         assert!(ids(Section::Updates).contains(&750));
     }
 }

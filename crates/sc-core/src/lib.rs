@@ -13,6 +13,7 @@ pub mod entry;
 pub mod filediff;
 pub mod filename;
 pub mod format;
+pub mod hotkeys;
 pub mod ini;
 pub mod listing;
 pub mod mask;

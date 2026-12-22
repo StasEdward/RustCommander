@@ -203,6 +203,18 @@ RAR archives, the files of SSH servers, and consoles.
   Marked=#FFD75F
   ```
 
+- **Your keys.** The Hotkeys page of the same window gives any command of the app other keys: choose
+  the command, press the combination in the Key field, then Assign. The page says which command
+  has a key already, and Assign takes it from there. Menus and the bottom row show the new keys.
+  The changed ones are kept in `RustCommander.ini`; a line holds all keys of its command, and an
+  empty one leaves it without:
+
+  ```ini
+  [Hotkeys]
+  cm_PackFiles=Alt+F5 | F9
+  cm_Copy=
+  ```
+
 - **Per-monitor DPI aware** (Per-Monitor V2), and long paths (`\\?\`) are supported.
 - **Portable:** settings are stored in `RustCommander.ini` next to the exe. If that folder is
   not writable, the app uses `%APPDATA%\RustCommander`. Settings saved by earlier versions
@@ -280,6 +292,11 @@ to the branch, so the version in the repository is the floor, and the tags are t
 Pull requests get the same checks and build, with the exe attached to the run as an artifact.
 
 ## Keyboard shortcuts
+
+These are the defaults; *Configuration > Options > Hotkeys* changes them. Fixed are plain letters
+and digits, the arrows, Home, End, PgUp, PgDn, Enter, Space, Backspace, Esc, Tab and Insert on their
+own, Alt and Ctrl+Alt with a letter, what Windows uses itself (Alt+F4), and the keys of the
+consoles, the viewer and the dialogs.
 
 | Key | Action |
 |---|---|

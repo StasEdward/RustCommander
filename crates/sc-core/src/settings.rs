@@ -11,6 +11,7 @@
 
 use crate::buttonbar::{self, BarButton};
 use crate::command::MAX_CMD_HISTORY;
+use crate::hotkeys::Hotkeys;
 use crate::ini::Ini;
 use crate::remote::{self, Server};
 use crate::sort::SortSpec;
@@ -328,6 +329,8 @@ pub struct Settings {
     /// Fonts and theme colors the user chose (`[Fonts]`, `[Colors.Light]`, `[Colors.Dark]`).
     pub fonts: Fonts,
     pub colors: Colors,
+    /// The keys the user changed (`[Hotkeys]`).
+    pub hotkeys: Hotkeys,
 }
 
 /// Default F4 editor: present on every Windows 10/11.
@@ -357,6 +360,7 @@ impl Default for Settings {
             update: UpdateSettings::default(),
             fonts: Fonts::default(),
             colors: Colors::default(),
+            hotkeys: Hotkeys::default(),
         }
     }
 }
@@ -679,6 +683,7 @@ impl Settings {
                 light: read_colors(ini, SEC_COLORS_LIGHT),
                 dark: read_colors(ini, SEC_COLORS_DARK),
             },
+            hotkeys: Hotkeys::read(ini),
         }
     }
 
@@ -731,6 +736,7 @@ impl Settings {
         }
         write_update(ini, &self.update);
         write_look(ini, &self.fonts, &self.colors);
+        self.hotkeys.write(ini);
     }
 
     /// Loads settings. A missing file gives defaults and is created with them.
@@ -1041,6 +1047,20 @@ mod tests {
         }
         assert_eq!(ini.get("Mine", "x"), Some("1"), "the sections after stay");
         assert_eq!(ini.get(SEC_THEME, KEY_MODE), Some("system"));
+    }
+
+    #[test]
+    fn hotkeys_round_trip() {
+        let s = Settings::from_ini(&Ini::parse("[Hotkeys]\ncm_Copy=F9\n"));
+        assert_ne!(s.hotkeys, Hotkeys::default());
+        let mut out = Ini::new();
+        s.write_to(&mut out);
+        let out = Ini::parse(&out.to_string());
+        assert_eq!(out.get("Hotkeys", "cm_Copy"), Some("F9"));
+        assert_eq!(Settings::from_ini(&out).hotkeys, s.hotkeys);
+        let mut out = Ini::new();
+        Settings::default().write_to(&mut out);
+        assert!(!out.to_string().contains("[Hotkeys]"));
     }
 
     #[test]
