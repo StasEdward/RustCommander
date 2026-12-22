@@ -30,6 +30,7 @@ impl MainWindow {
             theme_mode: s.theme_mode,
             undocumented_dark_mode: s.undocumented_dark_mode,
             editor: s.editor.clone(),
+            adb: s.adb.clone(),
             show_hidden: s.show_hidden,
             show_system: s.show_system,
             special_folder_icons: s.special_folder_icons,
@@ -53,6 +54,7 @@ impl MainWindow {
             s.theme_mode = new.theme_mode;
             s.undocumented_dark_mode = new.undocumented_dark_mode;
             s.editor = new.editor.clone();
+            s.adb = new.adb.clone();
             s.show_hidden = new.show_hidden;
             s.show_system = new.show_system;
             s.special_folder_icons = new.special_folder_icons;

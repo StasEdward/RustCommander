@@ -811,6 +811,7 @@ dependencies = [
  "memchr",
  "pulldown-cmark",
  "sc-core",
+ "sc-scintilla",
  "sc-shell",
  "windows",
  "zeroize",
@@ -833,6 +834,14 @@ dependencies = [
  "windows",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "sc-scintilla"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "windows",
 ]
 
 [[package]]

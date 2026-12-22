@@ -112,8 +112,27 @@ RAR archives, the files of SSH servers, and consoles.
   as hex digits. Markdown files (`.md`, up to 8 MB) open rendered: headings, emphasis, lists,
   code, links, quotes and tables, wrapped to the window, in the same monospace font; M shows
   the raw text and back. It opens where the last one was, with the same size, also after a
-  restart. F4 opens the file in an external editor, Notepad by default; Shift+F4 asks for a
-  name and opens a new (or existing) file of that name in it.
+  restart. Other text files (up to 32 MiB) open in the built-in editor window, read only,
+  with syntax colors (see below); binary and huge files stay in the viewer.
+- **Built-in editor** (F4, Shift+F4 for a new file): a Scintilla control with Lexilla syntax
+  colors for about 40 languages and config formats (C/C++, Rust, Python, JSON, YAML, TOML, INI,
+  HTML, CSS, shell, SQL, Markdown, diff and more), chosen by the file name. **Logs** (`.log`,
+  `.out`, `.trace`, `app.log.1`) get colors of their own for any program: times, levels, `[tags]`,
+  paths, URLs, GUIDs, numbers, `key=value`, quoted text, and the text of a line with an error or
+  a warning in it. The editor reads and writes UTF-8, UTF-16 and the ANSI code page (BOM and line
+  endings are kept) and needs nothing installed. Besides the usual keys (Ctrl+S, Ctrl+Z/Y, the
+  clipboard) it has: Ctrl+F / Ctrl+H, a find and replace dialog that stays open (match case,
+  whole word, regular expressions with `\1` groups, wrap around, find next / previous, replace,
+  replace all in one undo step, count), F3 / Shift+F3, Ctrl+G go to a line, Ctrl+D duplicate
+  line, Ctrl+L delete line, Ctrl+Shift+Up/Down move line, Ctrl+/ (or Ctrl+Q) toggle line
+  comment, Ctrl+U / Ctrl+Shift+U lower / upper case, Ctrl+Shift+W show spaces, tabs and line
+  ends, Alt+Z word wrap, Ctrl+0 reset zoom. Enter keeps the indent, brackets show their pair,
+  Tab / Shift+Tab indent the selection. The right button opens a menu with all of this, trimming
+  trailing spaces, indentation guides and conversion of line endings (CR LF / LF / CR). Esc
+  closes (it asks when there are unsaved changes). Files from archives, SSH and ADB are edited
+  and put back the same way. Options → Edit/View: `builtin` (default) or the path of an
+  external program (`notepad.exe` opens Notepad). Scintilla and Lexilla are vendored in `third_party/` (their license
+  is in the folders).
 - **Folder compare and synchronization.** Shift+F2 colors the entries of both panels by how
   they compare with the other side: only here (blue), newer (green), same time but another
   size (orange), older (dim); folders on both sides are compared with all their contents on
@@ -164,6 +183,15 @@ RAR archives, the files of SSH servers, and consoles.
   go to the program in it but [a few](#in-a-console). The × on the tab or Ctrl+Shift+W closes
   it, and asks first if its program still runs. The buttons of the button bar work there too.
   It needs Windows 10 version 1809 or later.
+- **Android devices over ADB.** The `adb` button lists the connected devices; a device > Files shows
+  its files in a tab of the panel, a device > Console opens `adb shell` in a tab. Files work like those
+  of an SSH server (F3 view, F4 edit and put back, F5/F6 copy and move both ways, F7, Shift+F6, F8; F11
+  opens a shell in the folder), and `adb-<serial>:/sdcard` is a path like any other. The panel starts in
+  `/sdcard`. It talks to the ADB server (`127.0.0.1:5037`) itself and starts it with `adb.exe` when it is
+  not running. `adb.exe` is looked for in Configuration > Options > Edit/View, `RUSTCOMMANDER_ADB`, the
+  `PATH`, and the Android SDK (`ANDROID_HOME`, Android Studio's folder). The device must have USB
+  debugging on and have allowed the computer. Only what the `shell` user may reach is shown; setting a
+  file's time works where the device's `touch` can.
 - **SSH connections** are made by Windows' own `ssh.exe` (the OpenSSH Client), so your keys and
   settings work. The `ssh` button lists the hosts of `~/.ssh/config`; `ssh` > Servers... adds
   servers of your own. A password is asked for once for each connection and never saved. An
@@ -227,6 +255,9 @@ RAR archives, the files of SSH servers, and consoles.
   cm_PackFiles=Alt+F5 | F9
   cm_Copy=
   ```
+
+  The built-in editor (`ed_Find`, `ed_Save`...) is on the same page. Its keys are its own: Ctrl+S may save in the editor and filter in the panels. Help >
+  Keyboard Shortcuts shows the keys as they are now.
 
 - **Per-monitor DPI aware** (Per-Monitor V2), and long paths (`\\?\`) are supported.
 - **Portable:** settings are stored in `RustCommander.ini` next to the exe. If that folder is
@@ -322,7 +353,7 @@ consoles, the viewer and the dialogs.
 | Alt+Left / Alt+Right | Back / forward |
 | Alt+F1 / Alt+F2 | Drive menu for the left / right panel (SSH and consoles too) |
 | F3 | View file (on a folder: calculate its size) |
-| F4 | Edit file in the external editor |
+| F4 | Edit file in the built-in editor (or the external one set in Options) |
 | Shift+F4 | New file: asks for a name, creates the file if needed, opens it in the editor |
 | F5 | Copy |
 | Alt+F5 | Pack into an archive |
@@ -395,6 +426,7 @@ crates/
               button bar
   sc-shell/   Windows shell COM wrappers: IFileOperation, context menu, drag and drop,
               files on the clipboard, shortcuts, COM apartment
+  sc-scintilla/ Scintilla + Lexilla compiled in (syntax-colored text control)
   sc-app/     The executable: main window, panels, tabs, menus, dialogs, viewer, search
               window, drive bar, button bar, consoles, SSH connections, command line,
               dark mode

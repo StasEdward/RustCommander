@@ -118,10 +118,38 @@ pub(super) fn message(p: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
     }
 }
 
-/// The keys as they are on the page now.
-fn keymap(p: HWND) -> Keymap {
+/// The keys as they are on the page now: of each window, as a command's key may be another
+/// command's in another window.
+struct Maps {
+    panels: Keymap,
+    editor: Keymap,
+}
+
+impl Maps {
+    fn new(own: &Hotkeys) -> Maps {
+        let of = |name: &str| Keymap::new(commands::scope_defaults(name), own);
+        Maps {
+            panels: of("cm_"),
+            editor: of("ed_"),
+        }
+    }
+
+    /// The map of the window the command belongs to.
+    fn of(&self, name: &str) -> &Keymap {
+        match name.get(..3) {
+            Some("ed_") => &self.editor,
+            _ => &self.panels,
+        }
+    }
+
+    fn keys_text(&self, name: &str) -> String {
+        keys_text(self.of(name), name)
+    }
+}
+
+fn keymap(p: HWND) -> Maps {
     let own = draft(p, |d| d.hotkeys.clone());
-    Keymap::new(commands::defaults(), &own)
+    Maps::new(&own)
 }
 
 fn keys_text(map: &Keymap, name: &str) -> String {
@@ -130,25 +158,25 @@ fn keys_text(map: &Keymap, name: &str) -> String {
 }
 
 /// The commands to list: those with `find` in the label or the keys, in any case.
-fn rows(map: &Keymap, find: &str) -> Vec<&'static str> {
+fn rows(map: &Maps, find: &str) -> Vec<&'static str> {
     let find = find.trim().to_lowercase();
     let has = |text: String| text.to_lowercase().contains(&find);
-    let names = commands::defaults().iter().map(|d| d.0);
+    let names = commands::all_defaults().iter().map(|d| d.0);
     names
-        .filter(|name| has(commands::label(name)) || has(keys_text(map, name)))
+        .filter(|name| has(commands::label(name)) || has(map.keys_text(name)))
         .collect()
 }
 
 /// What to say about the key in the field, and whether it can be assigned to the chosen
 /// command and removed from it.
-fn status(map: &Keymap, chosen: &str, chord: Option<Chord>) -> (String, bool, bool) {
+fn status(map: &Maps, chosen: &str, chord: Option<Chord>) -> (String, bool, bool) {
     let Some(chord) = chord else {
         return (String::new(), false, false);
     };
     if let Some(why) = chord.refusal() {
         return (why.to_string(), false, false);
     }
-    match map.find(chord) {
+    match map.of(chosen).find(chord) {
         Found::Command(owner) if owner == chosen => (String::new(), false, true),
         Found::Command(owner) => (format!("Used by: {}", commands::label(owner)), true, false),
         Found::Freed | Found::None => ("Free".to_string(), true, false),
@@ -160,7 +188,7 @@ fn chosen(p: HWND) -> Option<&'static str> {
     let list = item_hwnd(p, ID_COMMANDS);
     let row = usize::try_from(send(list, LB_GETCURSEL, 0, 0)).ok()?;
     let at = usize::try_from(send(list, LB_GETITEMDATA, row, 0)).ok()?;
-    commands::defaults().get(at).map(|d| d.0)
+    commands::all_defaults().get(at).map(|d| d.0)
 }
 
 /// The key in the field.
@@ -179,10 +207,10 @@ fn refill(p: HWND) {
     send(list, WM_SETREDRAW, 0, 0);
     send(list, LB_RESETCONTENT, 0, 0);
     for name in &listed {
-        let text = format!("{}\t{}", commands::label(name), keys_text(&map, name));
+        let text = format!("{}\t{}", commands::label(name), map.keys_text(name));
         let text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
         let row = send(list, LB_ADDSTRING, 0, text.as_ptr() as isize);
-        let at = commands::defaults().iter().position(|d| d.0 == *name);
+        let at = commands::all_defaults().iter().position(|d| d.0 == *name);
         if let (Ok(row), Some(at)) = (usize::try_from(row), at) {
             send(list, LB_SETITEMDATA, row, at as isize);
         }
@@ -208,7 +236,7 @@ fn refill(p: HWND) {
 /// Puts the first key of the chosen command into the field.
 fn show_first_key(p: HWND) {
     let map = keymap(p);
-    let first = chosen(p).and_then(|name| map.keys(name).first().copied());
+    let first = chosen(p).and_then(|name| map.of(name).keys(name).first().copied());
     let text = first.map(|k| k.to_string()).unwrap_or_default();
     set_item_text(p, ID_KEY, &text);
     refresh(p);
@@ -238,7 +266,7 @@ fn refresh(p: HWND) {
 fn change(p: HWND, how: fn(&mut Hotkeys, &sc_core::hotkeys::Defaults, &str, Chord)) {
     if let (Some(name), Some(chord)) = (chosen(p), chord_of(p)) {
         draft(p, |d| {
-            how(&mut d.hotkeys, commands::defaults(), name, chord)
+            how(&mut d.hotkeys, commands::scope_defaults(name), name, chord)
         });
         refill(p);
     }
@@ -386,8 +414,8 @@ mod tests {
     use super::*;
     use sc_core::hotkeys::Hotkeys;
 
-    fn map() -> Keymap {
-        Keymap::new(commands::defaults(), &Hotkeys::default())
+    fn map() -> Maps {
+        Maps::new(&Hotkeys::default())
     }
 
     fn chord(text: &str) -> Chord {
@@ -399,7 +427,7 @@ mod tests {
         let map = map();
         assert!(rows(&map, "PACK").contains(&"cm_PackFiles"));
         assert_eq!(rows(&map, "alt+f5"), ["cm_PackFiles"]);
-        let all: Vec<&str> = commands::defaults().iter().map(|d| d.0).collect();
+        let all: Vec<&str> = commands::all_defaults().iter().map(|d| d.0).collect();
         assert_eq!(rows(&map, ""), all);
         assert!(rows(&map, "no such command").is_empty());
     }

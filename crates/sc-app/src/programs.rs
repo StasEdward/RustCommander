@@ -138,6 +138,33 @@ pub fn ssh() -> Option<String> {
         .or_else(|| locate("ssh.exe", None))
 }
 
+/// adb.exe: the one `configured` names (Options), else `RUSTCOMMANDER_ADB`, else one on the
+/// `PATH`, else the one of the Android SDK (`ANDROID_HOME`, `ANDROID_SDK_ROOT`, or where
+/// Android Studio puts it).
+pub fn adb(configured: &str) -> Option<String> {
+    let configured = configured.trim().trim_matches('"');
+    let chosen = std::env::var("RUSTCOMMANDER_ADB").ok();
+    let sdk = |var: &str| {
+        std::env::var(var)
+            .ok()
+            .map(|d| format!(r"{}\platform-tools\adb.exe", d.trim_end_matches('\\')))
+    };
+    let studio = std::env::var("LOCALAPPDATA")
+        .ok()
+        .map(|d| format!(r"{d}\Android\Sdk\platform-tools\adb.exe"));
+    [Some(configured.to_string()), chosen]
+        .into_iter()
+        .flatten()
+        .find(|p| !p.is_empty() && is_file_path(p))
+        .or_else(|| locate("adb.exe", None))
+        .or_else(|| {
+            [sdk("ANDROID_HOME"), sdk("ANDROID_SDK_ROOT"), studio]
+                .into_iter()
+                .flatten()
+                .find(|p| is_file_path(p))
+        })
+}
+
 /// cmd.exe: `%ComSpec%` when it is a full path to a file, else the system's own.
 pub fn comspec() -> Option<String> {
     std::env::var("ComSpec")

@@ -1217,8 +1217,13 @@ pub fn set_placement(p: Option<WindowPlacement>) {
     PLACEMENT.set(p);
 }
 
+/// Where the next viewer or editor opens (the place of the one moved or resized last).
+pub(crate) fn saved_placement() -> Option<WindowPlacement> {
+    PLACEMENT.get()
+}
+
 /// Records where the window `hwnd` is. A maximized one keeps the frame it returns to.
-fn remember_placement(hwnd: HWND) {
+pub(crate) fn remember_placement(hwnd: HWND) {
     // SAFETY: valid HWND and out pointer.
     let (minimized, maximized, rc) = unsafe {
         let mut rc = RECT::default();
