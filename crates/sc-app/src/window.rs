@@ -894,6 +894,8 @@ struct CopyJob {
     /// Target folder, and the new name of a single item ("copy under this name").
     dest: WPath,
     new_name: Option<Vec<u16>>,
+    /// Renamed in an archive (Multi-Rename): marks and cursor follow once it is done.
+    renamed: Vec<sc_core::multirename::run::Pair>,
     /// The drop this job serves keeps its source's files until the job has finished.
     hold: Option<sc_shell::dnd::AsyncDrop>,
 }
@@ -6198,6 +6200,7 @@ impl MainWindow {
                 base,
                 dest,
                 new_name,
+                renamed: Vec::new(),
                 hold: None,
             },
         );
@@ -6234,6 +6237,10 @@ impl MainWindow {
         let idx = job.panel;
         self.request_drive_info(0);
         self.request_drive_info(1);
+        if summary.state == JobState::Done && !job.renamed.is_empty() {
+            self.on_renamed_in_archive(idx, job.base, &job.renamed);
+            return;
+        }
         if summary.state == JobState::Done {
             let mut st = self.panels[idx].st_mut();
             if st.model.path() == Some(&job.base) {

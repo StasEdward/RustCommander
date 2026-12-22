@@ -1,5 +1,5 @@
 # Multi-Rename smoke test: Ctrl+M on marked files, the new names while typing, names that cannot be
-# given, Rename, Undo, a swap by Find, a hidden neighbour, a failure, marks kept, Esc. Ctrl is held
+# given, in a zip and a 7z, Rename, Undo, a swap by Find, a hidden neighbour, a failure, marks kept, Esc. Ctrl is held
 # in the key state of the thread of the app alone, not on the keyboard. Uses target\m4\release;
 # files only in %TEMP%\sc-smoke-multirename. With -Shots <folder> it saves pictures of the window.
 param([string]$Shots = '', [string]$Theme = 'dark')
@@ -11,6 +11,13 @@ $t = Join-Path $env:TEMP 'sc-smoke-multirename'
 Remove-Item $t -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory "$t\p", "$t\q" | Out-Null
 foreach ($n in 'a', 'b', 'c') { [IO.File]::WriteAllText("$t\p\$n.txt", $n) }
+$tar = "$env:SystemRoot\System32\tar.exe"
+foreach ($x in 'zip', '7z') {
+  New-Item -ItemType Directory "$t\$x" | Out-Null
+  & $tar -a -cf "$t\$x\s.$x" -C "$t\p" a.txt b.txt c.txt
+}
+New-Item -ItemType Directory "$t\rar" | Out-Null
+Copy-Item "$root\crates\sc-core\tests\data\rar\stored.rar" "$t\rar\s.rar"
 [IO.File]::WriteAllText("$t\p\hidden.txt", 'h'); (Get-Item "$t\p\hidden.txt").Attributes = 'Hidden'
 $hadIni = Test-Path $ini
 if (Test-Path "$ini.bak") { throw "$ini.bak exists, left by an interrupted run: put it back as $ini or delete it, then run again" }
@@ -27,9 +34,12 @@ ShowSystem=0
 CheckAtStartup=0
 
 [LeftTabs]
-Count=1
+Count=4
 Active=0
 Tab0=$t\p
+Tab1=$t\zip
+Tab2=$t\7z
+Tab3=$t\rar
 
 [RightTabs]
 Count=1
@@ -45,6 +55,7 @@ Add-Type -ReferencedAssemblies System.Drawing -Namespace W -Name U -UsingNamespa
 [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowExW(IntPtr p, IntPtr a, string c, string t);
 [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr d, int id);
 [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
 [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr h);
 [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
 [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint f);
@@ -119,6 +130,7 @@ function Column($col) {
 }
 function Files { (Get-ChildItem "$t\p" -Force | Sort-Object Name | ForEach-Object { "$($_.Name)=$([IO.File]::ReadAllText($_.FullName))" }) -join ' ' }
 function Shot($name) { if ($Shots) { [W.U]::Shot($d, (Join-Path $Shots "$name.png")) } }
+function Panel-Key($vk) { [void][W.U]::PostMessageW($l1, 0x100, [IntPtr]$vk, [IntPtr]1); Start-Sleep -Milliseconds 200 }
 function Find-Dialog {
   $x = [IntPtr]::Zero
   while (($x = [W.U]::FindWindowExW([IntPtr]::Zero, $x, '#32770', 'Multi-Rename')) -ne [IntPtr]::Zero) {
@@ -216,6 +228,30 @@ try {
   SetField $Name 'y[C]'
   [void][W.U]::PostMessageW((Item $Name), 0x100, [IntPtr]0x1B, [IntPtr]1); Start-Sleep -Milliseconds 400
   Check 'Esc closes and renames nothing' "$([W.U]::IsWindow($d)) $(Files)" 'False hidden.txt=h x1.txt=a x2.txt=b x3.txt=c'
+
+  # In archives: one job, no Undo; the RAR cannot be changed.
+  foreach ($x in 'zip', '7z') {
+    [W.U]::Chord($l1, 0x09, 0x11); Start-Sleep -Milliseconds 700 # Ctrl+Tab
+    Panel-Key 0x28; Panel-Key 0x0D; Start-Sleep -Milliseconds 700
+    [W.U]::Chord($l1, 0x41, 0x11)
+    Open-It
+    Check "$x`: the files of the archive" (Column 0) 'a.txt|b.txt|c.txt'
+    Check "$x`: no Undo" ([W.U]::IsWindowVisible((Item $Undo))) 'False'
+    SetField $Name '[C]'; Push $Ok
+    Check "$x`: Rename closes the window" ([W.U]::IsWindow($d)) 'False'
+    for ($i = 0; $i -lt 50; $i++) { $names = (& $tar -tf "$t\$x\s.$x") -join ' '; if ($names -like '*1.txt*') { break }; Start-Sleep -Milliseconds 100 }
+    Check "$x`: renamed in the archive" ($names.Split(' ') | Sort-Object) '1.txt 2.txt 3.txt'
+    Check "$x`: with their contents" ((1..3 | ForEach-Object { & $tar -xOf "$t\$x\s.$x" "$_.txt" }) -join '') 'abc'
+    Start-Sleep -Milliseconds 700
+    Open-It
+    Check "$x`: the marks are on the new names" (Column 0) '1.txt|2.txt|3.txt'
+    Push $Close
+  }
+  [W.U]::Chord($l1, 0x09, 0x11); Start-Sleep -Milliseconds 700
+  Panel-Key 0x28; Panel-Key 0x0D; Start-Sleep -Milliseconds 700
+  Panel-Key 0x28; [W.U]::Chord($l1, 0x4D, 0x11); Start-Sleep -Milliseconds 500
+  Check 'a RAR is refused' (Find-Dialog) '0'
+  [W.U]::Chord($l1, 0x09, 0x11); Start-Sleep -Milliseconds 700 # the first tab again
 
   # Smaller and larger.
   Open-It

@@ -1,6 +1,7 @@
 //! The Multi-Rename window (Ctrl+M): masks, find and replace, case and counter on top, below
 //! them the list of old and new names, made again with every key. It renames on a
-//! thread, shows what became of each item and can take it back until it is closed.
+//! thread, shows what became of each item and can take it back until it is closed; for an
+//! archive it only gives back the new names.
 
 use crate::copy_dialog::{add_string, text_of, theme_control};
 use crate::darkmode::DarkMode;
@@ -81,7 +82,8 @@ const SIZE: (i16, i16) = (440, 260);
 const MIN: (i32, i32) = (380, 160);
 
 pub struct Init {
-    pub folder: WPath,
+    /// None for an archive: the caller renames there.
+    pub folder: Option<WPath>,
     pub sources: Vec<Source>,
     pub all: Neighbours,
 }
@@ -131,10 +133,12 @@ struct State<'a> {
     work: RefCell<Option<Work>>,
     /// Something was renamed or tried.
     ran: Cell<bool>,
+    /// To be renamed in the archive.
+    chosen: RefCell<Option<Vec<Pair>>>,
 }
 
 /// The window over `owner`; returns when it is closed. None when nothing was tried, else
-/// what is called otherwise than before, after any Undo.
+/// what is called otherwise than before, after any Undo; for an archive what to rename.
 pub fn show(owner: HWND, dark: &DarkMode, theme: &Theme, init: &Init) -> Option<Vec<Pair>> {
     let state = State {
         dark,
@@ -148,6 +152,7 @@ pub fn show(owner: HWND, dark: &DarkMode, theme: &Theme, init: &Init) -> Option<
         names: RefCell::new(init.sources.iter().map(|s| s.name.clone()).collect()),
         work: RefCell::new(None),
         ran: Cell::new(false),
+        chosen: RefCell::new(None),
     };
     let template = build_template();
     // SAFETY: a valid DWORD-aligned template; `state` outlives the modal loop, which runs
@@ -161,7 +166,8 @@ pub fn show(owner: HWND, dark: &DarkMode, theme: &Theme, init: &Init) -> Option<
             LPARAM(&raw const state as isize),
         );
     }
-    state.ran.get().then(|| state.standing())
+    let chosen = state.chosen.take();
+    chosen.or_else(|| state.ran.get().then(|| state.standing()))
 }
 
 /// The controls; `layout` places them. Their order is the tab order.
@@ -319,6 +325,12 @@ fn init_dialog(dlg: HWND, st: &State) {
     layout(dlg, st);
     st.ready.set(true);
     show_preview(dlg, st);
+    if st.init.folder.is_none() {
+        // SAFETY: valid HWND.
+        unsafe {
+            let _ = ShowWindow(item_hwnd(dlg, ID_UNDO), SW_HIDE);
+        }
+    }
     focus_name(dlg);
 }
 
@@ -634,7 +646,9 @@ fn command(dlg: HWND, st: &State, id: i32, code: u32) -> isize {
         _ if id == IDOK.0 && st.phase.get() == Phase::Edit => rename(dlg, st),
         ID_UNDO if st.phase.get() == Phase::Done => {
             let (at, pairs) = taking_back(&st.before(), &st.names.borrow());
-            start(dlg, st, at, pairs, true);
+            if let Some(folder) = &st.init.folder {
+                start(dlg, st, folder, at, pairs, true);
+            }
         }
         _ if id == IDCANCEL.0 => {
             if let Some(work) = &*st.work.borrow() {
@@ -676,11 +690,17 @@ fn rename(dlg: HWND, st: &State) {
             (i, Pair { old, new })
         })
         .unzip();
-    start(dlg, st, at, pairs, false);
+    match &st.init.folder {
+        Some(folder) => start(dlg, st, folder, at, pairs, false),
+        None => {
+            st.chosen.replace(Some(pairs));
+            end(dlg);
+        }
+    }
 }
 
 /// Renames `pairs` on a thread; `on_timer` follows it.
-fn start(dlg: HWND, st: &State, at: Vec<usize>, pairs: Vec<Pair>, undo: bool) {
+fn start(dlg: HWND, st: &State, folder: &WPath, at: Vec<usize>, pairs: Vec<Pair>, undo: bool) {
     let (tx, end) = channel();
     let work = Work {
         at,
@@ -689,7 +709,7 @@ fn start(dlg: HWND, st: &State, at: Vec<usize>, pairs: Vec<Pair>, undo: bool) {
         cancel: Arc::default(),
         end,
     };
-    let (folder, pairs) = (st.init.folder.clone(), work.pairs.clone());
+    let (folder, pairs) = (folder.clone(), work.pairs.clone());
     let (done, cancel) = (work.done.clone(), work.cancel.clone());
     let thread = std::thread::Builder::new()
         .name("sc-multirename".into())
