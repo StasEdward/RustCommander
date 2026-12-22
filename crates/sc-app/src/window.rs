@@ -150,6 +150,8 @@ const WM_APP_EXTRACTED: u32 = WM_APP + 10;
 const WM_APP_EDIT_DONE: u32 = WM_APP + 11;
 /// Folder compare / synchronization results are waiting in `cmp_rx`.
 const WM_APP_COMPARE: u32 = WM_APP + 12;
+/// The devices of the ADB server (asked on a thread) are waiting in `adb_rx`.
+const WM_APP_ADB: u32 = WM_APP + 18;
 /// List view timers (ids chosen not to clash with the control's own).
 const TIMER_LONG_PRESS: usize = 0x5C01;
 const TIMER_SLOW_CLICK: usize = 0x5C02;
@@ -548,14 +550,9 @@ impl TabState {
         }
     }
 
-    /// The title as the tab control gets it: a console's tab has room for a ×.
+    /// The title as the tab control gets it: every tab has room for a ×.
     fn strip_title(&self) -> String {
-        let room = if self.terminal.is_some() {
-            tabs::CLOSE_ROOM
-        } else {
-            ""
-        };
-        self.title() + room
+        self.title() + tabs::CLOSE_ROOM
     }
 
     /// Name of the entry under `row`, if it is a real entry (not "..").
@@ -686,6 +683,10 @@ struct MainWindow {
     size_rx: Receiver<SizeEvent>,
     info_tx: Sender<(usize, Option<DriveInfo>)>,
     info_rx: Receiver<(usize, Option<DriveInfo>)>,
+    adb_tx: Sender<console::AdbAnswer>,
+    adb_rx: Receiver<console::AdbAnswer>,
+    /// An ADB request is under way: a second click waits for it.
+    adb_busy: Cell<bool>,
     /// Drives shown in the drive bars; refreshed on navigation and device changes.
     drives: RefCell<Vec<Drive>>,
     drive_icons: IconCache,
@@ -994,6 +995,7 @@ pub fn run() -> Result<()> {
     let (size_tx, size_rx) = channel();
     let (cmp_tx, cmp_rx) = channel();
     let (info_tx, info_rx) = channel();
+    let (adb_tx, adb_rx) = channel();
     let (job_tx, job_rx) = channel();
     let theme = Theme::styled(is_dark, system_dpi, &settings.fonts, &settings.colors);
     let keymap = Keymap::new(commands::defaults(), &settings.hotkeys);
@@ -1023,6 +1025,9 @@ pub fn run() -> Result<()> {
         size_rx,
         info_tx,
         info_rx,
+        adb_tx,
+        adb_rx,
+        adb_busy: Cell::new(false),
         drives: RefCell::new(drivebar::list_drives()),
         drive_icons: IconCache::default(),
         hot_top: Cell::new(None),
@@ -1901,6 +1906,13 @@ impl MainWindow {
                 }
                 LRESULT(0)
             }
+            WM_APP_ADB => {
+                let answers: Vec<console::AdbAnswer> = self.adb_rx.try_iter().collect();
+                for a in answers {
+                    self.on_adb_answer(a);
+                }
+                LRESULT(0)
+            }
             WM_APP_DRIVEINFO => {
                 let results: Vec<(usize, Option<DriveInfo>)> = self.info_rx.try_iter().collect();
                 for (idx, info) in results {
@@ -2689,8 +2701,10 @@ impl MainWindow {
 
     fn current_slot(&self, idx: usize) -> Option<DriveSlot> {
         let st = self.panels[idx].try_st()?;
-        if st.shown_path()?.is_remote() {
-            return Some(DriveSlot::Ssh);
+        if let Some(place) = st.shown_path().filter(|p| p.is_remote()) {
+            let adb =
+                sc_core::remote::split_place(place).is_some_and(|(key, _)| key.starts_with("adb-"));
+            return Some(if adb { DriveSlot::Adb } else { DriveSlot::Ssh });
         }
         let root = st.shown_path()?.root().to_string();
         if root.starts_with(r"\\") {
@@ -2734,6 +2748,10 @@ impl MainWindow {
             DriveSlot::Network => self.go(idx, WPath::network()),
             DriveSlot::Ssh => {
                 self.ssh_menu(idx);
+                return;
+            }
+            DriveSlot::Adb => {
+                self.adb_button(idx);
                 return;
             }
             DriveSlot::Drive(letter) => {
@@ -5710,7 +5728,10 @@ impl MainWindow {
         let panel = &self.panels[idx];
         let strip = panel.tab_strip.get();
         let tab = tabs::hit_test(strip, pt)?;
-        let console = panel.tabs.try_borrow().ok()?.get(tab)?.terminal.is_some();
+        let tabs_ = panel.tabs.try_borrow().ok()?;
+        // A × on every tab, but the last one of a files tab cannot be closed.
+        let closes = tabs_.get(tab)?.terminal.is_some() || tabs_.len() > 1;
+        drop(tabs_);
         let mut client = RECT::default();
         // SAFETY: valid HWND and out pointer.
         unsafe { GetClientRect(strip, &mut client) }.ok()?;
@@ -5720,7 +5741,7 @@ impl MainWindow {
             ..tabs::item_rect(strip, tab)?
         };
         let x = tabs::close_rect(r, scale(TAB_CLOSE_SIZE, self.dpi()));
-        (console && contains(&x, pt)).then_some(tab)
+        (closes && contains(&x, pt)).then_some(tab)
     }
 
     /// The mouse moved over the tab strip of panel `idx`.
@@ -5755,10 +5776,12 @@ impl MainWindow {
         };
         // Each title, and whether its tab has a ×.
         let titles: Vec<(String, bool)> = match panel.tabs.try_borrow() {
-            Ok(t) => t
-                .iter()
-                .map(|t| (t.title(), t.terminal.is_some()))
-                .collect(),
+            Ok(t) => {
+                let several = t.len() > 1;
+                t.iter()
+                    .map(|t| (t.title(), t.terminal.is_some() || several))
+                    .collect()
+            }
             Err(_) => return,
         };
         let active = panel.active_tab.get();
@@ -9226,7 +9249,7 @@ fn drive_menu_path(slot: DriveSlot) -> Option<Vec<u16>> {
                 .encode_utf16()
                 .collect(),
         ),
-        DriveSlot::Network | DriveSlot::Ssh => None,
+        DriveSlot::Network | DriveSlot::Ssh | DriveSlot::Adb => None,
     }
 }
 

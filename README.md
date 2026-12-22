@@ -164,6 +164,15 @@ RAR archives, the files of SSH servers, and consoles.
   go to the program in it but [a few](#in-a-console). The × on the tab or Ctrl+Shift+W closes
   it, and asks first if its program still runs. The buttons of the button bar work there too.
   It needs Windows 10 version 1809 or later.
+- **Android devices over ADB.** The `adb` button lists the connected devices; a device > Files shows
+  its files in a tab of the panel, a device > Console opens `adb shell` in a tab. Files work like those
+  of an SSH server (F3 view, F4 edit and put back, F5/F6 copy and move both ways, F7, Shift+F6, F8; F11
+  opens a shell in the folder), and `adb-<serial>:/sdcard` is a path like any other. The panel starts in
+  `/sdcard`. It talks to the ADB server (`127.0.0.1:5037`) itself and starts it with `adb.exe` when it is
+  not running. `adb.exe` is looked for in Configuration > Options > Edit/View, `RUSTCOMMANDER_ADB`, the
+  `PATH`, and the Android SDK (`ANDROID_HOME`, Android Studio's folder). The device must have USB
+  debugging on and have allowed the computer. Only what the `shell` user may reach is shown; setting a
+  file's time works where the device's `touch` can.
 - **SSH connections** are made by Windows' own `ssh.exe` (the OpenSSH Client), so your keys and
   settings work. The `ssh` button lists the hosts of `~/.ssh/config`; `ssh` > Servers... adds
   servers of your own. A password is asked for once for each connection and never saved. An

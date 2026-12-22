@@ -289,15 +289,9 @@ struct Inner {
     _keep: Box<dyn Any + Send + Sync>,
 }
 
-/// A connection. Cheap to clone; it ends with its last clone.
+/// A connection over SFTP. Cheap to clone; it ends with its last clone.
 #[derive(Clone)]
-pub struct Sftp(Arc<Inner>);
-
-impl fmt::Debug for Sftp {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Sftp")
-    }
-}
+pub struct Ssh(Arc<Inner>);
 
 /// A request sent, whose answer is still to come.
 struct Pending {
@@ -334,14 +328,14 @@ impl Pending {
     }
 }
 
-impl Sftp {
+impl Ssh {
     /// Greets the server on the other end of the streams. `keep` is dropped when the
     /// connection ends.
     pub fn connect(
         mut reader: impl Read + Send + 'static,
         mut writer: impl Write + Send + 'static,
         keep: impl Any + Send + Sync,
-    ) -> Result<Sftp> {
+    ) -> Result<Ssh> {
         let lost = |e: io::Error| Error::Lost(e.to_string());
         let mut hello = Vec::new();
         put_u32(&mut hello, 5);
@@ -393,7 +387,7 @@ impl Sftp {
                 w.asked.clear(); // whoever waits learns it now
             })
             .map_err(lost)?;
-        Ok(Sftp(Arc::new(Inner {
+        Ok(Ssh(Arc::new(Inner {
             writer: Mutex::new(Box::new(writer)),
             waiting,
             next: AtomicU32::new(1),
@@ -582,8 +576,8 @@ impl Sftp {
     }
 
     /// Opens a file for reading from its beginning.
-    pub fn reader(&self, path: &[u8]) -> Result<Reader> {
-        Ok(Reader {
+    fn reader(&self, path: &[u8]) -> Result<SshReader> {
+        Ok(SshReader {
             handle: self.open(path, OPEN_READ)?,
             next: 0,
             asked: VecDeque::new(),
@@ -594,8 +588,8 @@ impl Sftp {
     }
 
     /// Creates a file, which must not exist, for writing.
-    pub fn writer(&self, path: &[u8]) -> Result<Writer> {
-        Ok(Writer {
+    fn writer(&self, path: &[u8]) -> Result<SshWriter> {
+        Ok(SshWriter {
             handle: self.open(path, OPEN_WRITE | OPEN_CREATE | OPEN_EXCLUSIVE)?,
             next: 0,
             sent: VecDeque::new(),
@@ -606,7 +600,7 @@ impl Sftp {
 /// A file or folder open on the server; closed when it is dropped.
 struct Handle {
     id: Vec<u8>,
-    sftp: Sftp,
+    sftp: Ssh,
 }
 
 impl Drop for Handle {
@@ -618,7 +612,7 @@ impl Drop for Handle {
 }
 
 /// Reads a file, asking well ahead.
-pub struct Reader {
+pub struct SshReader {
     handle: Handle,
     /// Where the next request begins.
     next: u64,
@@ -629,7 +623,7 @@ pub struct Reader {
     ended: bool,
 }
 
-impl Reader {
+impl SshReader {
     fn ask(&self, at: u64, len: usize) -> Result<(u64, usize, Pending)> {
         let mut body = Vec::new();
         put_str(&mut body, &self.handle.id);
@@ -677,7 +671,7 @@ impl Reader {
     }
 }
 
-impl Read for Reader {
+impl Read for SshReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -693,14 +687,14 @@ impl Read for Reader {
     }
 }
 
-/// Writes a file. Errors may show at a later write; [`Writer::finish`] tells the last ones.
-pub struct Writer {
+/// Writes a file. Errors may show at a later write; [`SshWriter::finish`] tells the last ones.
+pub struct SshWriter {
     handle: Handle,
     next: u64,
     sent: VecDeque<Pending>,
 }
 
-impl Writer {
+impl SshWriter {
     /// Waits until the server has everything.
     pub fn finish(mut self) -> Result<()> {
         while let Some(p) = self.sent.pop_front() {
@@ -710,7 +704,7 @@ impl Writer {
     }
 }
 
-impl Write for Writer {
+impl Write for SshWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let part = &buf[..buf.len().min(CHUNK)];
         if part.is_empty() {
@@ -735,6 +729,188 @@ impl Write for Writer {
             p.done()?;
         }
         Ok(())
+    }
+}
+
+// ----- the connection, to a server or to a device ---------------------------------------------
+
+/// A connection to the files of another machine: an SSH server (over SFTP) or an Android
+/// device (through ADB). What the panels and the copy jobs ask of it is the same. Cheap to
+/// clone; it ends with its last clone.
+#[derive(Clone)]
+pub enum Sftp {
+    Ssh(Ssh),
+    Adb(crate::adb::Adb),
+}
+
+impl fmt::Debug for Sftp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Sftp::Ssh(_) => f.write_str("Sftp"),
+            Sftp::Adb(a) => a.fmt(f),
+        }
+    }
+}
+
+macro_rules! either {
+    ($self:ident, $c:ident => $call:expr) => {
+        match $self {
+            Sftp::Ssh($c) => $call,
+            Sftp::Adb($c) => $call,
+        }
+    };
+}
+
+impl Sftp {
+    /// Greets the server on the other end of the streams. `keep` is dropped when the
+    /// connection ends.
+    pub fn connect(
+        reader: impl Read + Send + 'static,
+        writer: impl Write + Send + 'static,
+        keep: impl Any + Send + Sync,
+    ) -> Result<Sftp> {
+        Ssh::connect(reader, writer, keep).map(Sftp::Ssh)
+    }
+
+    /// The files of the Android device with this serial.
+    pub fn adb(serial: &str) -> Result<Sftp> {
+        crate::adb::Adb::connect(serial).map(Sftp::Adb)
+    }
+
+    /// The connection still stands, as far as is known.
+    pub fn alive(&self) -> bool {
+        either!(self, c => c.alive())
+    }
+
+    /// As `alive`, but never waits for the network: an ADB link is taken for standing (its
+    /// next request tells otherwise). For the UI thread.
+    pub fn seems_alive(&self) -> bool {
+        match self {
+            Sftp::Ssh(c) => c.alive(),
+            Sftp::Adb(_) => true,
+        }
+    }
+
+    /// The full path of `path`, links followed (`.`: where the server starts, the home).
+    pub fn real_path(&self, path: &[u8]) -> Result<Vec<u8>> {
+        either!(self, c => c.real_path(path))
+    }
+
+    /// What is at `path`, a link followed.
+    pub fn stat(&self, path: &[u8]) -> Result<Attrs> {
+        either!(self, c => c.stat(path))
+    }
+
+    /// What is at `path` itself.
+    pub fn lstat(&self, path: &[u8]) -> Result<Attrs> {
+        either!(self, c => c.lstat(path))
+    }
+
+    /// What the links among `paths` lead to, asked all at once. Errors (a broken link) give
+    /// None.
+    pub fn stat_all(&self, paths: &[Vec<u8>]) -> Vec<Option<Attrs>> {
+        either!(self, c => c.stat_all(paths))
+    }
+
+    /// The entries of a folder, without `.` and `..`, handed to `each` as they come; it
+    /// says whether to go on.
+    pub fn read_dir(&self, path: &[u8], each: &mut dyn FnMut(Vec<DirEntry>) -> bool) -> Result<()> {
+        either!(self, c => c.read_dir(path, each))
+    }
+
+    pub fn make_dir(&self, path: &[u8]) -> Result<()> {
+        either!(self, c => c.make_dir(path))
+    }
+
+    /// Removes an empty folder.
+    pub fn remove_dir(&self, path: &[u8]) -> Result<()> {
+        either!(self, c => c.remove_dir(path))
+    }
+
+    /// Removes a file, or a link (not what it leads to).
+    pub fn remove_file(&self, path: &[u8]) -> Result<()> {
+        either!(self, c => c.remove_file(path))
+    }
+
+    /// Renames or moves. Fails when `to` exists.
+    pub fn rename(&self, from: &[u8], to: &[u8]) -> Result<()> {
+        either!(self, c => c.rename(from, to))
+    }
+
+    /// Renames the file `from` in place of `to`, which may exist.
+    pub fn replace(&self, from: &[u8], to: &[u8]) -> Result<()> {
+        either!(self, c => c.replace(from, to))
+    }
+
+    pub fn set_mode(&self, path: &[u8], mode: u32) -> Result<()> {
+        either!(self, c => c.set_mode(path, mode))
+    }
+
+    pub fn set_mtime(&self, path: &[u8], mtime: u32) -> Result<()> {
+        either!(self, c => c.set_mtime(path, mtime))
+    }
+
+    /// Opens a file for reading from its beginning.
+    pub fn reader(&self, path: &[u8]) -> Result<Reader> {
+        Ok(match self {
+            Sftp::Ssh(c) => Reader::Ssh(c.reader(path)?),
+            Sftp::Adb(c) => Reader::Adb(c.reader(path)?),
+        })
+    }
+
+    /// Creates a file, which must not exist, for writing.
+    pub fn writer(&self, path: &[u8]) -> Result<Writer> {
+        Ok(match self {
+            Sftp::Ssh(c) => Writer::Ssh(c.writer(path)?),
+            Sftp::Adb(c) => Writer::Adb(c.writer(path)?),
+        })
+    }
+}
+
+/// Reads a file.
+pub enum Reader {
+    Ssh(SshReader),
+    Adb(crate::adb::Reader),
+}
+
+impl Read for Reader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Reader::Ssh(r) => r.read(buf),
+            Reader::Adb(r) => r.read(buf),
+        }
+    }
+}
+
+/// Writes a file. Errors may show at a later write; [`Writer::finish`] tells the last ones.
+pub enum Writer {
+    Ssh(SshWriter),
+    Adb(crate::adb::Writer),
+}
+
+impl Writer {
+    /// Waits until the other end has everything.
+    pub fn finish(self) -> Result<()> {
+        match self {
+            Writer::Ssh(w) => w.finish(),
+            Writer::Adb(w) => w.finish(),
+        }
+    }
+}
+
+impl Write for Writer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Writer::Ssh(w) => w.write(buf),
+            Writer::Adb(w) => w.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Writer::Ssh(w) => w.flush(),
+            Writer::Adb(w) => w.flush(),
+        }
     }
 }
 

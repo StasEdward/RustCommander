@@ -301,6 +301,9 @@ pub struct Settings {
     pub right_tabs: PanelSession,
     /// External editor for F4 (program name or full path; the file is passed quoted).
     pub editor: String,
+    /// Full path of adb.exe for the `adb` button; empty: found on the PATH or in the
+    /// Android SDK.
+    pub adb: String,
     /// Command line history, most recent first.
     pub cmd_history: Vec<String>,
     /// F5/F6 target history, most recent first, at most [`MAX_COPY_HISTORY`] entries.
@@ -346,6 +349,7 @@ impl Default for Settings {
             left_tabs: PanelSession::default(),
             right_tabs: PanelSession::default(),
             editor: DEFAULT_EDITOR.to_string(),
+            adb: String::new(),
             cmd_history: Vec::new(),
             copy_history: Vec::new(),
             show_hidden: true,
@@ -382,6 +386,7 @@ const KEY_SPECIAL_ICONS: &str = "SpecialFolderIcons";
 const KEY_EXT_AFTER_NAME: &str = "ExtAfterName";
 const SEC_TOOLS: &str = "Tools";
 const KEY_EDITOR: &str = "Editor";
+const KEY_ADB: &str = "Adb";
 const SEC_CMD_HISTORY: &str = "CommandHistory";
 const SEC_COPY_HISTORY: &str = "CopyHistory";
 const SEC_WINDOW: &str = "Window";
@@ -650,6 +655,10 @@ impl Settings {
                 .filter(|e| !e.is_empty())
                 .unwrap_or(DEFAULT_EDITOR)
                 .to_string(),
+            adb: ini
+                .get(SEC_TOOLS, KEY_ADB)
+                .map(|a| a.trim().to_string())
+                .unwrap_or_default(),
             cmd_history: read_cmd_history(ini),
             copy_history: read_copy_history(ini),
             show_hidden,
@@ -722,6 +731,9 @@ impl Settings {
             if self.ext_after_name { "1" } else { "0" },
         );
         ini.set(SEC_TOOLS, KEY_EDITOR, &self.editor);
+        if !self.adb.is_empty() {
+            ini.set(SEC_TOOLS, KEY_ADB, &self.adb);
+        }
         write_cmd_history(ini, &self.cmd_history);
         write_copy_history(ini, &self.copy_history);
         buttonbar::write(ini, &self.buttons, self.show_button_bar);
@@ -1079,6 +1091,16 @@ mod tests {
         assert_eq!(Settings::from_ini(&Ini::new()), Settings::default());
         let ini = Ini::parse("[Theme]\nMode=purple\nUndocumentedDarkMode=maybe\n");
         assert_eq!(Settings::from_ini(&ini), Settings::default());
+    }
+
+    #[test]
+    fn adb_path_roundtrip_and_default_is_empty() {
+        let mut s = Settings::default();
+        assert!(s.adb.is_empty());
+        s.adb = r"C:\platform-tools\adb.exe".into();
+        let mut ini = Ini::new();
+        s.write_to(&mut ini);
+        assert_eq!(Settings::from_ini(&ini).adb, s.adb);
     }
 
     #[test]
