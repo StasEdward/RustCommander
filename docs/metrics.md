@@ -240,3 +240,8 @@ the time the whole change takes.
   source text the smaller blocks make the result 3% larger (level 6: 9.65 MB against 9.36 MB; level 5:
   9.92 MB against 9.64 MB).
 - Data that packs slower than text makes that wait longer in proportion.
+
+## Multi-Rename (2026-12-22)
+Release exe, same profile: 6,842,880 bytes on `main` before, 6,950,400 with it (+105 KB, archives not counted). The new
+names of 10,000 items with `[YMD]_[N1-9]_[C]`, find and replace, made again with every key: 26 ms
+(`cargo test --release -p sc-app preview_speed -- --ignored --nocapture`).

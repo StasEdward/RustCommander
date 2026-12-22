@@ -17,6 +17,7 @@ mod clipboard;
 mod config;
 mod console;
 mod drag;
+mod multirename;
 mod pack;
 mod server;
 mod updates;
@@ -204,6 +205,8 @@ struct NavOpts {
     /// Refresh: restore the marks and the cursor's name as they are when the new listing
     /// is swapped in, not as they were when the refresh started (see `restore_after`).
     keep_live: bool,
+    /// Refresh: mark these names instead of the ones marked now.
+    marks: Option<NameSet>,
 }
 
 /// A navigation that has been requested but has not produced its first result yet.
@@ -891,6 +894,8 @@ struct CopyJob {
     /// Target folder, and the new name of a single item ("copy under this name").
     dest: WPath,
     new_name: Option<Vec<u16>>,
+    /// Renamed in an archive (Multi-Rename): marks and cursor follow once it is done.
+    renamed: Vec<sc_core::multirename::run::Pair>,
     /// The drop this job serves keeps its source's files until the job has finished.
     hold: Option<sc_shell::dnd::AsyncDrop>,
 }
@@ -4184,6 +4189,7 @@ impl MainWindow {
                 // stay untouched, with no sort and no repaint of the list. Only a name the
                 // caller asked for gets the cursor (when the listing is done).
                 st.focus_after_load = pending.opts.focus;
+                st.marks_after_load = pending.opts.marks;
                 (None, rewatch)
             } else {
                 let (focus, marks) = restore_after(
@@ -4195,7 +4201,7 @@ impl MainWindow {
                 );
                 st.model.reset(pending.path, entries);
                 st.focus_after_load = focus;
-                st.marks_after_load = marks;
+                st.marks_after_load = pending.opts.marks.or(marks);
                 st.top_after_load = pending.opts.scroll_top;
                 (Some(st.model.row_count()), rewatch)
             }
@@ -6194,6 +6200,7 @@ impl MainWindow {
                 base,
                 dest,
                 new_name,
+                renamed: Vec::new(),
                 hold: None,
             },
         );
@@ -6230,6 +6237,10 @@ impl MainWindow {
         let idx = job.panel;
         self.request_drive_info(0);
         self.request_drive_info(1);
+        if summary.state == JobState::Done && !job.renamed.is_empty() {
+            self.on_renamed_in_archive(idx, job.base, &job.renamed);
+            return;
+        }
         if summary.state == JobState::Done {
             let mut st = self.panels[idx].st_mut();
             if st.model.path() == Some(&job.base) {
@@ -7697,6 +7708,7 @@ impl MainWindow {
             Cmd::SyncFolders => self.start_sync(idx),
             Cmd::CompareFiles => self.compare_files(idx),
             Cmd::Pack => self.pack(idx),
+            Cmd::MultiRename => self.multi_rename(idx),
             Cmd::ButtonBar => self.toggle_bar(),
             Cmd::EditButtonBar => self.edit_bar(bar_dialog::Start::Edit(0)),
             Cmd::ImportButtonBar => self.import_bar(),
@@ -9250,7 +9262,7 @@ fn leaf_name(path: &WPath) -> String {
 }
 
 /// The words for an HRESULT: the archive code's own text, else Windows' message.
-fn hresult_text(hr: i32) -> String {
+pub(crate) fn hresult_text(hr: i32) -> String {
     sc_core::archive::error_text(hr).map_or_else(
         || {
             windows::core::Error::from_hresult(HRESULT(hr))

@@ -386,7 +386,12 @@ pub(crate) fn child_template(size: (i16, i16), items: &[TemplateItem]) -> Vec<u3
     )
 }
 
-fn template_of(style: u32, title: &str, size: (i16, i16), items: &[TemplateItem]) -> Vec<u32> {
+pub(crate) fn template_of(
+    style: u32,
+    title: &str,
+    size: (i16, i16),
+    items: &[TemplateItem],
+) -> Vec<u32> {
     let mut t: Vec<u16> = Vec::new();
     let push_u32 = |t: &mut Vec<u16>, v: u32| {
         t.push(v as u16);

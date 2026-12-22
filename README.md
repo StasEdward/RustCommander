@@ -76,6 +76,14 @@ RAR archives, the files of SSH servers, and consoles.
   leaves nothing behind; Move deletes the originals only then. Into an existing zip the files
   are added; an existing 7z or tar is replaced after a question (to add to it, open it and
   use F5).
+- **Multi-Rename (Ctrl+M, Files > Multi-Rename...)** gives the marked files and folders (or the
+  one under the cursor) new names by masks: `[N]` name, `[N2-5]` a part of it, `[E]`
+  extension, `[C]` counter, `[YMD]` and `[hms]` the date and time of the file, with find and
+  replace and a change of case. The new names are listed while you type; names that are
+  taken, given twice or not allowed are red and nothing can be renamed until they are gone.
+  Names can be swapped, and Undo takes everything back until the window is closed. An
+  existing file is never overwritten. In a zip, 7z or tar all names change in one rewrite of
+  the archive, without Undo.
 - **RAR archives** (RAR 1.3 to RAR 7, solid or not) open the same way, read-only, with the
   pure Rust `rars` decoder. Enter on any volume of a set (`x.part2.rar`, `x.r00`) opens the
   whole set; a file split across volumes shows once with its full size, and when a volume is
@@ -319,6 +327,7 @@ consoles, the viewer and the dialogs.
 | F5 | Copy |
 | Alt+F5 | Pack into an archive |
 | F6 / Shift+F6 | Move / rename |
+| Ctrl+M | Rename many files by masks (Multi-Rename) |
 | F7 | New folder |
 | F8, Del / Shift+Del | Delete to Recycle Bin / delete permanently (on a server: always permanently) |
 | Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut files to the clipboard / paste files from it (F5 or F6 dialog) |
@@ -412,11 +421,12 @@ Done:
 - Writing into zip, 7z and tar archives: copy, move, new folder, rename, delete, F4 save-back.
 - Packing new zip, 7z and tar archives (Alt+F5).
 - Folder compare and synchronization; file compare (text and hex).
+- Multi-Rename (Ctrl+M) on disk, with Undo, and in zip, 7z and tar archives.
+- Configurable hotkeys.
 
 Planned or not done yet:
 - NTFS MFT/USN-based instant search index.
-- Configurable hotkeys.
-- FTP, multi-rename, checksums.
+- FTP, checksums.
 
 ## Code signing policy
 

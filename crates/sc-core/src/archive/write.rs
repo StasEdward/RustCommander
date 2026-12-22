@@ -128,6 +128,24 @@ mod tests {
         }
     }
 
+    fn content(p: &std::path::Path, inner: &str) -> String {
+        let ix = build_index(&wpath(p), None, &AtomicBool::new(false)).unwrap();
+        let out = p.with_extension("out");
+        let _ = std::fs::remove_file(&out);
+        crate::archive::extract::extract_entry_with(
+            &wpath(p),
+            &ix,
+            &inner.encode_utf16().collect::<Vec<u16>>(),
+            &wpath(&out),
+            &Control::default(),
+            &Counters::default(),
+            &Default::default(),
+            None,
+        )
+        .unwrap();
+        std::fs::read_to_string(&out).unwrap()
+    }
+
     fn run(p: &std::path::Path, changes: &[Change]) -> Result<(), i32> {
         let (ctl, counters) = (Control::default(), Counters::default());
         rewrite(
@@ -178,6 +196,63 @@ mod tests {
             };
             run(&p, &[gone, dir("t.txt")]).unwrap();
             run(&p, &[rename("dd\\f.txt", "dd\\F.TXT")]).unwrap();
+        }
+    }
+
+    #[test]
+    fn many_renames_at_once() {
+        let t = TempDir::new("w-many");
+        for p in samples(&t) {
+            let add = ["a", "b", "c", "e"].map(|n| {
+                let source = t.file(n);
+                std::fs::write(&source, n).unwrap();
+                Change::AddFile {
+                    inner: format!("dd\\{n}"),
+                    source: wpath(&source),
+                    mtime: 133_000_000_000_000_000,
+                    attrs: 0x20,
+                }
+            });
+            run(&p, &add).unwrap();
+            let file = |from: &str, to: &str| Change::Rename {
+                from: format!("dd\\{from}"),
+                to: format!("dd\\{to}"),
+            };
+            // `a` and `b` change places, `c` takes the name of `e`, which goes on to `g`.
+            let inner = [
+                file("a", "b"),
+                file("b", "a"),
+                file("c", "e"),
+                file("e", "g"),
+                file("f.txt", "F.TXT"),
+            ];
+            run(&p, &inner).unwrap();
+            // A folder and a file change names as well.
+            let outer = [
+                Change::RenameTree {
+                    from: "dd".into(),
+                    to: "t.txt".into(),
+                },
+                Change::Rename {
+                    from: "t.txt".into(),
+                    to: "dd".into(),
+                },
+            ];
+            run(&p, &outer).unwrap();
+            let ix = build_index(&wpath(&p), None, &AtomicBool::new(false)).unwrap();
+            let at = |name: &str| ix.get(&name.encode_utf16().collect::<Vec<u16>>());
+            for (name, want) in [
+                ("dd", "text"),
+                ("t.txt\\a", "b"),
+                ("t.txt\\b", "a"),
+                ("t.txt\\e", "c"),
+                ("t.txt\\g", "e"),
+                ("t.txt\\F.TXT", "text"),
+            ] {
+                assert!(at(name).is_some(), "{p:?} {name}");
+                assert_eq!(content(&p, name), want, "{p:?} {name}");
+            }
+            assert!(at("t.txt\\c").is_none(), "{p:?}");
         }
     }
 
