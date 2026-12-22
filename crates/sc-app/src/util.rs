@@ -453,6 +453,32 @@ pub fn format_filetime(ticks: u64) -> String {
     String::from_utf16_lossy(CellText::filetime(ticks).units())
 }
 
+/// A FILETIME as local date and time; None for 0 or one Windows cannot tell.
+pub fn stamp(ticks: u64) -> Option<sc_core::multirename::Stamp> {
+    if ticks == 0 {
+        return None;
+    }
+    let ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: valid in/out pointers; None means the current time zone.
+    unsafe {
+        FileTimeToSystemTime(&ft, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+    }
+    Some(sc_core::multirename::Stamp {
+        year: local.wYear,
+        month: local.wMonth,
+        day: local.wDay,
+        hour: local.wHour,
+        minute: local.wMinute,
+        second: local.wSecond,
+    })
+}
+
 /// `format_filetime` as it was first written, for the test that holds `CellText` to it.
 #[cfg(test)]
 fn format_filetime_reference(ticks: u64) -> String {

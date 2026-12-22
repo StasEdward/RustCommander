@@ -221,3 +221,8 @@ Exe: 7,221,248 bytes before, 6,215,168 after (-13.9%), with no speed change beyo
 Release exe, same profile: 6,331,904 bytes on `main` before, 6,740,480 bytes with passwords for
 zip and 7z and packing (Alt+F5): +408 KB, for AES and the zip AES encryption, the LZMA2/xz
 encoder of 7z and tar.xz, and the gzip and bzip2 encoders. Speeds of packing are not measured.
+
+## Multi-Rename (2026-12-22)
+Release exe, same profile: 6,842,880 bytes on `main` before, 6,955,008 with it (+112 KB). The new
+names of 10,000 items with `[N]_[C]`, find and replace, made again with every key: 26 ms
+(`cargo test --release -p sc-app preview_speed -- --ignored --nocapture`).

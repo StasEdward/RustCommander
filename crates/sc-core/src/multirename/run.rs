@@ -32,23 +32,6 @@ pub enum Fate {
     },
 }
 
-/// The pairs that take back what was done.
-pub fn undo_of(pairs: &[Pair], fates: &[Fate]) -> Vec<Pair> {
-    let back = |old: &[u16], new: &[u16]| Pair {
-        old: old.to_vec(),
-        new: new.to_vec(),
-    };
-    pairs
-        .iter()
-        .zip(fates)
-        .filter_map(|(p, f)| match f {
-            Fate::Done => Some(back(&p.new, &p.old)),
-            Fate::Left { temp, .. } => Some(back(temp, &p.old)),
-            Fate::Failed(_) | Fate::Skipped => None,
-        })
-        .collect()
-}
-
 /// Never replaces anything: Windows refuses a name that is there.
 fn rename(folder: &WPath, from: &[u16], to: &[u16]) -> Result<(), i32> {
     let (f, t) = (
@@ -372,27 +355,19 @@ mod tests {
         let fates = t.run(&all);
         drop(lock);
         assert_ne!(t.shown(), before);
-        let back = undo_of(&pairs(&all), &fates);
+        let back: Vec<Pair> = pairs(&all)
+            .into_iter()
+            .zip(&fates)
+            .filter(|(_, f)| **f == Fate::Done)
+            .map(|(p, _)| Pair {
+                old: p.new,
+                new: p.old,
+            })
+            .collect();
         assert_eq!(back.len(), 4);
         let fates = run(&t.path(), &back, &AtomicBool::new(false), &|_| ());
         assert_eq!(fates, vec![Fate::Done; 4]);
         assert_eq!(t.shown(), before);
-    }
-
-    #[test]
-    fn undo_of_a_name_left_over() {
-        let p = pairs(&[("a", "b"), ("c", "d"), ("e", "f")]);
-        let temp: Vec<u16> = "a.tmp".encode_utf16().collect();
-        let fates = [
-            Fate::Left {
-                hr: 5,
-                temp: temp.clone(),
-            },
-            Fate::Skipped,
-            Fate::Done,
-        ];
-        let want = pairs(&[("a.tmp", "a"), ("f", "e")]);
-        assert_eq!(undo_of(&p, &fates), want);
     }
 
     #[test]

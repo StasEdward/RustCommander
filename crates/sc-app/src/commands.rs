@@ -40,7 +40,7 @@ use Internal::{Key as K, List as L, Menu as M};
 /// Each command with its name (Total Commander's where it has the command, so that buttons
 /// imported from it work as they are) and its default keys, in the order of the Hotkeys page.
 /// Quit has no key here: Alt+F4 is Windows' own.
-const TABLE: [(Internal, &str, &str); 67] = [
+const TABLE: [(Internal, &str, &str); 68] = [
     (K(BarAction::View), "cm_List", "F3"),
     (K(BarAction::Edit), "cm_Edit", "F4"),
     (L(ListCmd::NewFile), "cm_EditNewFile", "Shift+F4"),
@@ -72,6 +72,7 @@ const TABLE: [(Internal, &str, &str); 67] = [
         "cm_CompareFilesByContent",
         "Ctrl+Shift+F3",
     ),
+    (M(Cmd::MultiRename), "cm_MultiRenameFiles", "Ctrl+M"),
     (M(Cmd::Pack), "cm_PackFiles", "Alt+F5"),
     (L(ListCmd::OpenAsArchive), "cm_OpenAsArchive", "Ctrl+PgDn"),
     (M(Cmd::CutToClipboard), "cm_CutToClipboard", "Ctrl+X"),
@@ -271,6 +272,7 @@ mod tests {
             ("Shift+F4", "cm_EditNewFile"),
             ("F5", "cm_Copy"),
             ("Alt+F5", "cm_PackFiles"),
+            ("Ctrl+M", "cm_MultiRenameFiles"),
             ("F6", "cm_RenMov"),
             ("Shift+F6", "cm_RenameOnly"),
             ("F7", "cm_MkDir"),
