@@ -73,10 +73,11 @@ pub enum Cmd {
     CopyToClipboard,
     PasteFromClipboard,
     Pack,
+    Hotkeys,
     MultiRename,
 }
 
-pub const ALL: [Cmd; 45] = [
+pub const ALL: [Cmd; 46] = [
     Cmd::Attributes,
     Cmd::Properties,
     Cmd::CalcSpace,
@@ -121,6 +122,7 @@ pub const ALL: [Cmd; 45] = [
     Cmd::CopyToClipboard,
     Cmd::PasteFromClipboard,
     Cmd::Pack,
+    Cmd::Hotkeys,
     Cmd::MultiRename,
 ];
 
@@ -226,6 +228,7 @@ const MENUS: &[(&str, &[Item])] = &[
     (
         "&Help",
         &[
+            C(Cmd::Hotkeys, "&Keyboard Shortcuts..."),
             C(Cmd::CheckUpdates, "Check for &Updates..."),
             C(Cmd::About, "&About"),
         ],

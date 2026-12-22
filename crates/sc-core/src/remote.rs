@@ -26,6 +26,9 @@ pub struct Server {
     pub key: String,
     /// From `~/.ssh/config`, not from our list.
     pub from_config: bool,
+    /// An Android device reached through ADB, not an SSH server: `host` is its key (see
+    /// `adb::Device::key`) and the other fields are not used.
+    pub adb: bool,
 }
 
 impl Server {
@@ -303,6 +306,7 @@ pub fn read(ini: &Ini) -> Vec<Server> {
                 port: get("Port").parse().ok().filter(|p| *p != 0),
                 key: get("Key"),
                 from_config: false,
+                adb: false,
             };
             s.problem().is_none().then_some(s)
         })
@@ -365,6 +369,7 @@ mod tests {
             port: Some(2222),
             key: r"C:\My Keys\id".into(),
             from_config: false,
+            adb: false,
         };
         assert_eq!(
             s.ssh_args(),
@@ -419,9 +424,11 @@ mod tests {
                 port: Some(2222),
                 key: r"C:\keys\id".into(),
                 from_config: false,
+                adb: false,
             },
             Server {
                 from_config: true,
+                adb: false,
                 ..server("nas")
             },
             server("web"),

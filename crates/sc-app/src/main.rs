@@ -36,7 +36,12 @@ mod drivebar;
 #[cfg(windows)]
 mod edit_session;
 #[cfg(windows)]
+mod editor;
+#[cfg(windows)]
 mod filecompare;
+#[cfg(windows)]
+mod hexedit;
+mod hotkeys_dialog;
 #[cfg(windows)]
 mod icons;
 #[cfg(windows)]
@@ -53,6 +58,8 @@ mod multirename_dialog;
 mod pack_dialog;
 #[cfg(windows)]
 mod programs;
+#[cfg(windows)]
+mod save;
 #[cfg(windows)]
 mod search;
 #[cfg(windows)]
