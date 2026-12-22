@@ -5,7 +5,8 @@
 //! their own, encrypted if anything in the archive is.
 
 use super::change::{
-    Change, Keys, Rewritten, added_bytes, refuse_clashes, stored_folders, stored_name, time_or_now,
+    Change, Keys, Rewritten, added_bytes, refuse_clashes, refuse_taken, stored_folders,
+    stored_name, time_or_now, upper,
 };
 use super::extract::{ArchiveHr, CHUNK, carried_hr};
 use super::index::{Stored, shown_paths};
@@ -25,7 +26,7 @@ use sevenz_rust2::{
     Archive, ArchiveEntry, ArchiveWriter, BlockDecoder, EncoderConfiguration, EncoderMethod, Error,
 };
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom};
 use std::rc::Rc;
@@ -283,7 +284,7 @@ fn repack(
 ) -> Result<(), i32> {
     let password = src.password.filter(|_| src.encrypted(block));
     w.set_content_methods(methods(password, src.stored(block)));
-    let wanted: std::collections::HashSet<usize> = entries.iter().map(|e| e.0).collect();
+    let wanted: HashSet<usize> = entries.iter().map(|e| e.0).collect();
     #[cfg(test)]
     let checks = CHECKS.with_borrow(Checks::clone);
     let (to, from) = sync_channel(AHEAD);
@@ -431,6 +432,23 @@ pub(crate) fn rewrite(
             copies.push((i, to));
         }
     }
+    let moved = kept.iter().zip(&old.files).filter_map(|(k, f)| {
+        let k = k.as_ref().filter(|k| k.name != f.name)?;
+        Some((k.name.clone(), f.is_directory))
+    });
+    let copied = copies.iter().flat_map(|(i, names)| {
+        let dir = old.files[*i].is_directory;
+        names.iter().map(move |n| (n.clone(), dir))
+    });
+    let stay = kept
+        .iter()
+        .zip(&old.files)
+        .zip(&shown)
+        .filter_map(|((k, f), n)| {
+            k.as_ref().filter(|k| k.name == f.name)?;
+            Some((n.as_deref()?, &*f.name, f.is_directory))
+        });
+    let there = refuse_taken(changes, &folders, moved.chain(copied), stay)?;
     let fates: Vec<Fate> = map
         .blocks
         .iter()
@@ -499,7 +517,7 @@ pub(crate) fn rewrite(
 
     let key = password.filter(|_| encrypted);
     w.set_content_methods(methods(key, false));
-    count += add_new(&mut w, changes, &folders, ctl, counters)?;
+    count += add_new(&mut w, changes, &folders, &there, ctl, counters)?;
     w.set_encrypt_header(names_encrypted);
     let new = w.finish().map_err(|e| write_hr(&e))?;
     let new = new.into_inner().map_err(|e| io_hr(e.error()))?;
@@ -561,12 +579,14 @@ fn add_new(
     w: &mut Writer,
     changes: &[Change],
     folders: &HashMap<String, String>,
+    there: &HashSet<String>,
     ctl: &Control,
     counters: &Counters,
 ) -> Result<usize, i32> {
     let mut items = Vec::new();
     for c in changes {
         items.push(match c {
+            Change::AddDir { inner } if there.contains(&upper(inner)) => continue,
             Change::AddDir { inner } => PackItem {
                 source: None,
                 inner: stored_name(inner, folders),

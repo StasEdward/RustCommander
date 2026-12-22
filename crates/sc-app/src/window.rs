@@ -6865,7 +6865,7 @@ impl MainWindow {
             self.new_folder_on_server(idx);
             return;
         }
-        if let Some((loc, _)) = self.writable_panel(idx) {
+        if let Some((loc, ix)) = self.writable_panel(idx) {
             let Some(name) = self.ask("New folder", "Folder name:", "", None) else {
                 return;
             };
@@ -6875,6 +6875,13 @@ impl MainWindow {
                 return;
             }
             let inner = inner_join(&loc, &name.encode_utf16().collect::<Vec<u16>>());
+            if ix
+                .get(&inner.encode_utf16().collect::<Vec<u16>>())
+                .is_some()
+            {
+                self.set_error(idx, format!("New folder: \"{name}\" already exists"));
+                return;
+            }
             self.start_archive_edit(
                 idx,
                 &loc,

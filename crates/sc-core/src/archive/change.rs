@@ -25,6 +25,7 @@ pub enum Change {
         /// DOS attributes (read-only, hidden, system, archive).
         attrs: u32,
     },
+    /// A folder; one that is there stays as it is.
     AddDir {
         inner: String,
     },
@@ -162,8 +163,10 @@ pub(crate) fn moved_name(
 /// rewrite quadratic). Where several changes apply, the first in `changes` wins, as
 /// before.
 pub(crate) struct Keys<'a> {
-    /// `AddFile` and `AddDir`: the entry of that name is replaced.
+    /// `AddFile`: the entry of that name is replaced.
     replaced: HashSet<String>,
+    /// `AddDir`.
+    made: HashSet<String>,
     deleted: HashSet<String>,
     /// Top → whether its special entries stay.
     deleted_trees: HashMap<String, bool>,
@@ -179,6 +182,7 @@ impl<'a> Keys<'a> {
     pub(crate) fn new(changes: &'a [Change]) -> Self {
         let mut k = Keys {
             replaced: HashSet::new(),
+            made: HashSet::new(),
             deleted: HashSet::new(),
             deleted_trees: HashMap::new(),
             renamed: HashMap::new(),
@@ -188,8 +192,11 @@ impl<'a> Keys<'a> {
         };
         for (i, c) in changes.iter().enumerate() {
             match c {
-                Change::AddFile { inner, .. } | Change::AddDir { inner } => {
+                Change::AddFile { inner, .. } => {
                     k.replaced.insert(upper(inner));
+                }
+                Change::AddDir { inner } => {
+                    k.made.insert(upper(inner));
                 }
                 Change::Delete { inner } => {
                     k.deleted.insert(upper(inner));
@@ -291,6 +298,7 @@ impl<'a> Keys<'a> {
     /// Some change reaches the entry shown as `n`.
     pub(crate) fn touched(&self, n: &str) -> bool {
         self.dropped(n, false)
+            || self.made.contains(n)
             || self.renamed.contains_key(n)
             || self.copied.contains_key(n)
             || Self::tops(n)
@@ -314,6 +322,62 @@ pub(crate) fn refuse_clashes(entries: &[(String, Stored)], keys: &Keys) -> Resul
         return Err(super::E_DUPLICATE_NAMES);
     }
     Ok(())
+}
+
+/// `E_NAME_TAKEN` when a new, renamed or copied entry would get the name of another one: an
+/// unpacker would write one over the other. Folders may meet. `moved` are the new stored names
+/// of entries that get one (and whether it is a folder), `kept` the entries that stay under
+/// theirs: shown path, stored name, folder. Returns the folders of `AddDir` (upper-cased)
+/// that are there already, which stay as they are.
+pub(crate) fn refuse_taken<'a>(
+    changes: &[Change],
+    folders: &HashMap<String, String>,
+    moved: impl Iterator<Item = (String, bool)>,
+    kept: impl Iterator<Item = (&'a str, &'a str, bool)>,
+) -> Result<HashSet<String>, i32> {
+    let taken = Err(super::E_NAME_TAKEN);
+    // Name → whether it is a folder.
+    let mut new: HashMap<String, bool> = HashMap::new();
+    let mut there = HashSet::new();
+    let added = changes.iter().filter_map(|c| match c {
+        Change::AddFile { inner, .. } => Some((inner, false)),
+        Change::AddDir { inner } => Some((inner, true)),
+        _ => None,
+    });
+    for (inner, dir) in added {
+        // As shown and as stored: a folder may be shown under another name than it has.
+        let shown = upper(inner);
+        let stored = norm(&stored_name(inner, folders)).filter(|s| *s != shown);
+        for n in std::iter::once(shown).chain(stored) {
+            if new.insert(n, dir).is_some_and(|d| !(d && dir)) {
+                return taken;
+            }
+        }
+    }
+    for (name, dir) in moved {
+        if let Some(n) = norm(&name)
+            && new.insert(n, dir).is_some_and(|d| !(d && dir))
+        {
+            return taken;
+        }
+    }
+    if new.is_empty() {
+        return Ok(there);
+    }
+    for (shown, stored, dir) in kept {
+        let stored = norm(stored).filter(|s| s != shown);
+        for n in std::iter::once(shown).chain(stored.as_deref()) {
+            if new.get(n).is_some_and(|d| !(*d && dir))
+                || Keys::tops(n).skip(1).any(|t| new.get(t) == Some(&false))
+            {
+                return taken;
+            }
+        }
+        if dir && new.contains_key(shown) {
+            there.insert(shown.to_string());
+        }
+    }
+    Ok(there)
 }
 
 /// `mtime`, or now for 0 (FILETIME).

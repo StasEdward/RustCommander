@@ -8,7 +8,8 @@
 //! archive, which go to the end.
 
 use super::change::{
-    Change, Keys, Rewritten, added_bytes, refuse_clashes, stored_folders, stored_name, time_or_now,
+    Change, Keys, Rewritten, added_bytes, refuse_clashes, refuse_taken, stored_folders,
+    stored_name, time_or_now, upper,
 };
 use super::extract::{ArchiveHr, CHUNK};
 use super::index::{Stored, shown_paths};
@@ -148,6 +149,8 @@ struct Plan {
     copies: HashMap<usize, Copies>,
     folders: HashMap<String, String>,
     kept: Vec<String>,
+    /// Folders to add that are there already.
+    there: HashSet<String>,
 }
 
 /// The file or link of an earlier entry that each hard link names: the entry named, and
@@ -298,7 +301,21 @@ fn plan(entries: &[Entry], changes: &[Change]) -> Result<Plan, i32> {
             *link = Some(holds.clone());
         }
     }
+    let folder = |i: usize| entries[i].kind == Kind::Dir;
+    let moved = fates.iter().enumerate().filter_map(|(i, f)| match f {
+        Fate::Keep { name: Some(n), .. } => Some((text_of(n), folder(i))),
+        _ => None,
+    });
+    let copied = copies.iter().flat_map(|(&i, c): (&usize, &Copies)| {
+        c.names.iter().map(move |n| (text_of(n), folder(i)))
+    });
+    let stay = fates.iter().enumerate().filter_map(|(i, f)| match f {
+        Fate::Keep { name: None, .. } => Some((shown[i].as_deref()?, &*stored[i].0, folder(i))),
+        _ => None,
+    });
+    let there = refuse_taken(changes, &folders, moved.chain(copied), stay)?;
     Ok(Plan {
+        there,
         fates,
         copies,
         folders,
@@ -368,7 +385,7 @@ pub(crate) fn rewrite(
         write_item(&mut w, item, name.as_deref(), link.as_deref(), &mut out)?;
     }
     drop(w);
-    add_new(changes, &plan.folders, ctl, counters, &mut out)?;
+    add_new(changes, &plan.folders, &plan.there, ctl, counters, &mut out)?;
     // The data can be read only once a pass: one copy of each entry in each.
     while !plan.copies.is_empty() {
         let mut w = walk(&file, format, ctl, None)?;
@@ -419,6 +436,7 @@ fn write_item(
 fn add_new(
     changes: &[Change],
     folders: &HashMap<String, String>,
+    there: &HashSet<String>,
     ctl: &Control,
     counters: &Counters,
     out: &mut Output,
@@ -434,6 +452,7 @@ fn add_new(
     let mut buf = vec![0u8; CHUNK];
     for c in changes {
         let item = match c {
+            Change::AddDir { inner } if there.contains(&upper(inner)) => continue,
             Change::AddDir { inner } => PackItem {
                 source: None,
                 inner: format!("{}/", stored_name(inner, folders)),
@@ -1124,5 +1143,55 @@ mod tests {
                 assert!(!checks(at).1, "{f:?}: cancelled at {at} of {all}");
             }
         }
+    }
+
+    /// A sparse file as GNU tar and Windows' tar store it in the PAX format 1.0: the map in
+    /// front of the data, the real name and size in records.
+    fn pax_sparse(real: &str, stored: &str) -> Vec<u8> {
+        let mut data = b"1\n4096\n4\n".to_vec();
+        data.resize(512, 0);
+        data.extend(b"DATA");
+        [
+            pax(&[
+                ("GNU.sparse.major", "1"),
+                ("GNU.sparse.minor", "0"),
+                ("GNU.sparse.name", real),
+                ("GNU.sparse.realsize", "4100"),
+            ]),
+            file(stored, &data),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn a_pax_sparse_file_has_its_real_name() {
+        let tar = tar_of(&[
+            pax_sparse("d/big", "d/GNUSparseFile.0/big"),
+            file("d/x", b"x"),
+        ]);
+        let t = TempDir::new("tw-sparse");
+        let p = t.file("a.tar");
+        std::fs::write(&p, &tar).unwrap();
+        let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let ix = index(&p);
+        assert!(ix.get(&w("d\\GNUSparseFile.0")).is_none());
+        assert_eq!(ix.get(&w("d\\big")).unwrap().entry.size, 4100);
+        for (change, name) in [
+            (rename("d\\big", "d\\new"), "d\\new"),
+            (rename_tree("d", "k"), "k\\new"),
+        ] {
+            go(&p, Format::Tar, &[change]).unwrap();
+            assert_eq!(index(&p).get(&w(name)).unwrap().entry.size, 4100);
+        }
+        // Windows' own tar puts the hole back.
+        let o = std::process::Command::new(r"C:\Windows\System32\tar.exe")
+            .args(["-xOf", "a.tar", "k/new"])
+            .current_dir(&t.0)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(o.stdout, [&[0; 4096][..], b"DATA"].concat());
+        go(&p, Format::Tar, &[delete("k\\new")]).unwrap();
+        assert_eq!(items(&std::fs::read(&p).unwrap()).len(), 1);
     }
 }

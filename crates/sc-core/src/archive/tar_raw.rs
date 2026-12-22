@@ -88,9 +88,9 @@ pub(crate) fn pax_size(data: &[u8]) -> Option<u64> {
     None
 }
 
-/// The value of the record `key` of PAX header contents, found as the `tar` crate finds a
-/// name: line by line, passing over malformed ones.
-fn pax_text<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+/// The records of PAX header contents, found as the `tar` crate finds a name: line by line,
+/// passing over malformed ones.
+fn pax_values(data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     data.split(|&b| b == b'\n')
         .take_while(|line| !line.is_empty())
         .filter_map(|line| {
@@ -100,8 +100,42 @@ fn pax_text<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
             let eq = kv.iter().position(|&b| b == b'=')?;
             (line.len() + 1 == len).then_some((&kv[..eq], &kv[eq + 1..]))
         })
-        .find(|(k, _)| *k == key)
-        .map(|(_, v)| v)
+}
+
+/// The value of the record `key` of PAX header contents.
+fn pax_text<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    pax_values(data).find(|(k, _)| *k == key).map(|(_, v)| v)
+}
+
+/// What the records of a sparse file in a PAX format say: its name, if they hold it, and its
+/// size with the holes. The header's own name and size are those of the packed data.
+pub(crate) struct PaxSparse {
+    pub name: Option<Vec<u8>>,
+    pub size: Option<u64>,
+}
+
+/// None for an entry that is not a sparse file in a PAX format.
+pub(crate) fn pax_sparse<'a>(
+    records: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+) -> Option<PaxSparse> {
+    let mut found = None;
+    for (key, value) in records {
+        let Some(key) = key.strip_prefix(b"GNU.sparse.") else {
+            continue;
+        };
+        let s = found.get_or_insert(PaxSparse {
+            name: None,
+            size: None,
+        });
+        match key {
+            b"name" => s.name = Some(value.to_vec()),
+            b"size" | b"realsize" => {
+                s.size = std::str::from_utf8(value).ok().and_then(|v| v.parse().ok());
+            }
+            _ => {}
+        }
+    }
+    found
 }
 
 /// The key of a PAX record and the whole record.
@@ -334,6 +368,10 @@ impl<R: Skip> Walk<R> {
                 (None, Some(p)) => p.to_vec(),
                 _ => header_name(&b),
             };
+            let name = pax
+                .and_then(|p| pax_sparse(pax_values(p)))
+                .and_then(|s| s.name)
+                .unwrap_or(name);
             let link = match (&long_link, pax.and_then(|p| pax_text(p, b"linkpath"))) {
                 (Some(l), _) => long_text(l),
                 (None, Some(p)) => p.to_vec(),

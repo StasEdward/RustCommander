@@ -310,6 +310,7 @@ fn extract_unguarded(
         Locator::Rar(i) => super::rar_extract::extract_member(
             index, i, entry, archive, dst, ctl, counters, zips, password,
         ),
+        Locator::Unsupported => Err(E_UNSUPPORTED),
         Locator::NeedsVolume => Err(super::E_VOLUME_MISSING),
         Locator::Missing | Locator::Folder => Err(E_DAMAGED),
     };

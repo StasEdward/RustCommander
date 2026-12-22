@@ -158,6 +158,17 @@ function Run($name, $row) {
   Check (WaitRows $l1 6) "$name F7: rows $(Rows $l1), expect 6 (.. NewDir sub b c new)"
   Clean "$name F7"
 
+  # F7 with the name of a file: refused, the file stays.
+  Key $l1 0x76
+  $dlg = FindWindow $p '#32770|New folder'
+  if ($dlg -ne [IntPtr]::Zero) {
+    [void][AW]::SendMessageW([AW]::GetDlgItem($dlg, 100), 0x000C, [IntPtr]0, 'B.TXT')
+    Press $dlg 1
+  }
+  Start-Sleep -Milliseconds 1000
+  Check ((EntryText 'b.txt') -eq 'bbb') "$name F7: a folder does not take the place of the file b.txt"
+  Check ((Rows $l1) -eq 6) "$name F7: still 6 rows ($(Rows $l1))"
+
   GoRow $l1 4
   [AW]::ShiftKey($l1, 0x75)
   $edit = [AW]::FindChild($main, 'Edit')

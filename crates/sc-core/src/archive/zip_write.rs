@@ -3,7 +3,9 @@
 //! any point leaves the original archive as it was and no temp file behind. How changes
 //! find the entries is in `change`.
 
-use super::change::{Change, Keys, added_bytes, norm, stored_folders, stored_name};
+use super::change::{
+    Change, Keys, added_bytes, norm, refuse_taken, stored_folders, stored_name, upper,
+};
 use super::extract::CHUNK;
 use super::index::Stored;
 use super::swap::{Rewrite, extended};
@@ -204,6 +206,19 @@ fn rewrite_unguarded(
     }
     let shown = super::index::shown_paths(&stored);
     let folders = stored_folders(&stored, &shown);
+    let (mut moved, mut stay) = (Vec::new(), Vec::new());
+    for ((name, kind), n) in stored.iter().zip(&shown) {
+        let Some(n) = n.as_deref().filter(|n| !keys.dropped(n, false)) else {
+            continue;
+        };
+        let dir = *kind == Stored::Dir;
+        match keys.renamed(n, name, &folders) {
+            Some(new) => moved.push((new, dir)),
+            None => stay.push((n, name.as_str(), dir)),
+        }
+        moved.extend(keys.copies(n, name, &folders).into_iter().map(|c| (c, dir)));
+    }
+    let there = refuse_taken(changes, &folders, moved.into_iter(), stay.into_iter())?;
     let out = rw.create_temp()?;
     let mut w = zip::ZipWriter::new(BufWriter::with_capacity(CHUNK, out));
     if !src.comment().is_empty() {
@@ -242,6 +257,7 @@ fn rewrite_unguarded(
     let mut buf = vec![0u8; CHUNK];
     for c in changes {
         match c {
+            Change::AddDir { inner } if there.contains(&upper(inner)) => {}
             Change::AddDir { inner } => {
                 let opts = zip::write::SimpleFileOptions::default()
                     .last_modified_time(zip::DateTime::default_for_write());

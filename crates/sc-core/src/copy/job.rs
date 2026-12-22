@@ -6864,6 +6864,59 @@ mod tests {
     }
 
     #[test]
+    fn move_out_leaves_a_pax_sparse_file() {
+        // The app cannot put its holes back: it says so, and the entry stays.
+        for name in ["a.tar", "a.tar.gz"] {
+            let t = Tmp::new("aw_sparse");
+            let p = t.path(name);
+            let mut b = tar::Builder::new(Vec::new());
+            let mut h = tar::Header::new_ustar();
+            h.set_size(1);
+            b.append_data(&mut h, "d/x", &b"x"[..]).unwrap();
+            let records = [
+                ("GNU.sparse.major", &b"1"[..]),
+                ("GNU.sparse.minor", b"0"),
+                ("GNU.sparse.name", b"d/big"),
+                ("GNU.sparse.realsize", b"4100"),
+            ];
+            b.append_pax_extensions(records).unwrap();
+            let mut data = b"1\n4096\n4\n".to_vec();
+            data.resize(512, 0);
+            data.extend(b"DATA");
+            let mut h = tar::Header::new_ustar();
+            h.set_size(516);
+            b.append_data(&mut h, "d/GNUSparseFile.0/big", &data[..])
+                .unwrap();
+            let tar = b.into_inner().unwrap();
+            if name == "a.tar" {
+                std::fs::write(&p, &tar).unwrap();
+            } else {
+                let f = std::fs::File::create(&p).unwrap();
+                let mut z = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+                std::io::Write::write_all(&mut z, &tar).unwrap();
+                z.finish().unwrap();
+            }
+            t.dir("dst");
+            let mut spec = archive_spec(&p, &["d"], t.w("dst"), OverwriteMode::Ask);
+            spec.kind = Kind::Move;
+            let out = run(spec, |h, ev| match ev {
+                JobEvent::Error { .. } => h.answer_error(ErrorAnswer::Skip),
+                ev => panic!("unexpected question: {ev:?}"),
+            });
+            assert!(t.path("dst\\d\\x").exists(), "{name}");
+            assert!(!t.path("dst\\d\\big").exists(), "{name}");
+            let ix = crate::archive::index::build_index(&wp(&p), None, &AtomicBool::new(false));
+            let ix = ix.unwrap();
+            assert!(
+                ix.get(&wide("d\\big")).is_some(),
+                "{name}: {:?}",
+                out.summary
+            );
+            assert!(ix.get(&wide("d\\x")).is_none(), "{name}");
+        }
+    }
+
+    #[test]
     fn move_out_leaves_a_symbolic_link() {
         let t = Tmp::new("aw_link");
         let p = t.path("a.tar");

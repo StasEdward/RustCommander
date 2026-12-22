@@ -59,6 +59,8 @@ pub const E_DUPLICATE_NAMES: i32 = 0xA000_001C_u32 as i32;
 pub const E_FILE_READ_ONLY: i32 = 0xA000_0020_u32 as i32;
 /// Data follows the end of the archive: a rewrite would lose it.
 pub const E_TRAILING_DATA: i32 = 0xA000_0021_u32 as i32;
+/// A new or renamed entry would get the name of another one: the archive is not changed.
+pub const E_NAME_TAKEN: i32 = 0xA000_0022_u32 as i32;
 /// A volume of a multi-volume archive is not there (callers add its name when they know it).
 pub const E_VOLUME_MISSING: i32 = 0xA000_001A_u32 as i32;
 pub const E_MEMORY_LIMIT: i32 = 0xA000_001B_u32 as i32;
@@ -181,7 +183,7 @@ impl std::fmt::Debug for Password {
 pub fn error_text(hr: i32) -> Option<&'static str> {
     Some(match hr {
         E_NOT_ARCHIVE => "Not an archive, or a format that is not supported",
-        E_UNSUPPORTED => "The archive uses a compression method that is not supported",
+        E_UNSUPPORTED => "The archive uses a compression or storage method that is not supported",
         E_ENCRYPTED => "This kind of encryption is not supported",
         E_DAMAGED => "The archive is damaged",
         E_READ_ONLY => "RAR archives are read-only",
@@ -191,6 +193,7 @@ pub fn error_text(hr: i32) -> Option<&'static str> {
         }
         E_FILE_READ_ONLY => "The archive file is read-only; it was not changed",
         E_TRAILING_DATA => "The archive has data after its end; it was not changed",
+        E_NAME_TAKEN => "The archive already has an entry with this name; it was not changed",
         E_PASSWORD_REQUIRED => "Password required",
         E_WRONG_PASSWORD => "Wrong password",
         E_WRONG_PASSWORD_OR_DAMAGED => "Wrong password or the archive is damaged",
@@ -860,6 +863,7 @@ pub(crate) mod tests {
             E_READ_ONLY,
             E_CHANGED,
             E_DUPLICATE_NAMES,
+            E_NAME_TAKEN,
             E_PASSWORD_REQUIRED,
             E_WRONG_PASSWORD,
             E_WRONG_PASSWORD_OR_DAMAGED,

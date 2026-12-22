@@ -94,4 +94,108 @@ mod tests {
         assert_eq!(mkdir(&text).map(drop), Err(E_NOT_ARCHIVE));
         assert!(!is_writable(Format::Rar) && is_writable(Format::TarXz));
     }
+
+    /// A zip, a 7z and a tar holding `t.txt` and the folder `d` with `f.txt`.
+    fn samples(t: &TempDir) -> [std::path::PathBuf; 3] {
+        let [zip, seven, tar] = ["n.zip", "n.7z", "n.tar"].map(|n| t.file(n));
+        make_zip(&zip);
+        make_7z(&seven);
+        std::fs::write(&tar, [0; 1024]).unwrap();
+        let mut b = tar::Builder::new(std::fs::File::create(&tar).unwrap());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(1);
+        b.append_data(&mut h, "z", &b"z"[..]).unwrap();
+        b.finish().unwrap();
+        drop(b);
+        let source = t.file("source");
+        std::fs::write(&source, "text").unwrap();
+        let add = |inner: &str| Change::AddFile {
+            inner: inner.into(),
+            source: wpath(&source),
+            mtime: 133_000_000_000_000_000,
+            attrs: 0x20,
+        };
+        let all = [zip, seven, tar];
+        for p in &all {
+            run(p, &[dir("dd"), add("t.txt"), add("dd\\f.txt")]).unwrap();
+        }
+        all
+    }
+
+    fn dir(inner: &str) -> Change {
+        Change::AddDir {
+            inner: inner.into(),
+        }
+    }
+
+    fn run(p: &std::path::Path, changes: &[Change]) -> Result<(), i32> {
+        let (ctl, counters) = (Control::default(), Counters::default());
+        rewrite(
+            &wpath(p),
+            changes,
+            &NewEntries::default(),
+            None,
+            &ctl,
+            &counters,
+        )
+        .map(drop)
+    }
+
+    #[test]
+    fn no_change_takes_the_name_of_another_entry() {
+        let t = TempDir::new("w-taken");
+        let two = |from: &str, to: &str| (from.to_string(), to.to_string());
+        let rename = |from, to| {
+            let (from, to) = two(from, to);
+            Change::Rename { from, to }
+        };
+        let tree = |from, to| {
+            let (from, to) = two(from, to);
+            Change::RenameTree { from, to }
+        };
+        let copy = |from, to| {
+            let (from, to) = two(from, to);
+            Change::Copy { from, to }
+        };
+        for p in samples(&t) {
+            let before = std::fs::read(&p).unwrap();
+            for c in [
+                dir("t.txt"),
+                dir("DD\\F.TXT"),
+                rename("t.txt", "dd\\f.txt"),
+                rename("t.txt", "DD\\F.txt"),
+                rename("t.txt", "dd"),
+                copy("t.txt", "dd\\f.txt"),
+                tree("dd", "t.txt"),
+            ] {
+                let got = run(&p, std::slice::from_ref(&c));
+                assert_eq!(got, Err(super::super::E_NAME_TAKEN), "{p:?} {c:?}");
+                assert!(std::fs::read(&p).unwrap() == before, "{p:?} {c:?}");
+            }
+            // The name is free once its entry goes, and a new case is no clash.
+            let gone = Change::Delete {
+                inner: "t.txt".into(),
+            };
+            run(&p, &[gone, dir("t.txt")]).unwrap();
+            run(&p, &[rename("dd\\f.txt", "dd\\F.TXT")]).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_folder_that_is_there_stays_as_it_is() {
+        let t = TempDir::new("w-there");
+        for p in samples(&t) {
+            let list = || {
+                let ix = build_index(&wpath(&p), None, &AtomicBool::new(false)).unwrap();
+                let w: Vec<u16> = "dd".encode_utf16().collect();
+                let f: Vec<u16> = "dd\\f.txt".encode_utf16().collect();
+                assert!(ix.get(&f).is_some());
+                ix.get(&w).unwrap().entry.mtime
+            };
+            let before = list();
+            std::thread::sleep(std::time::Duration::from_millis(2100));
+            run(&p, &[dir("DD")]).unwrap();
+            assert_eq!(list(), before, "{p:?}");
+        }
+    }
 }

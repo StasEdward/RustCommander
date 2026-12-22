@@ -31,6 +31,9 @@ pub enum Locator {
     Rar(usize),
     /// A hard link whose target is not in the archive: extracting it fails.
     Missing,
+    /// A sparse file of a tar in a PAX format: its data is packed in a way the tar reader does
+    /// not know. Extracting it fails.
+    Unsupported,
     /// A RAR member that starts or continues in a volume that is not there.
     NeedsVolume,
     /// A folder (nothing to read).

@@ -474,7 +474,7 @@ impl MainWindow {
             let writable = st
                 .archive_index
                 .as_ref()
-                .is_some_and(|ix| ix.format == sc_core::archive::Format::Zip);
+                .is_some_and(|ix| sc_core::archive::write::is_writable(ix.format));
             if !writable {
                 return None;
             }

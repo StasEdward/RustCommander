@@ -2,7 +2,9 @@
 
 use super::index::{Locator, RawEntry, RawKind};
 use super::streams::Input;
-use super::tar_raw::{MAX_META, checksum_ok, header_number, padded, pax_size, recognized};
+use super::tar_raw::{
+    MAX_META, checksum_ok, header_number, padded, pax_size, pax_sparse, recognized,
+};
 use super::{E_DAMAGED, E_TOO_LARGE, Format, io_hr, open_read};
 use crate::copy::file::E_ABORTED;
 use crate::path::WPath;
@@ -296,7 +298,11 @@ fn list_entries<R: Read>(
         if ordinal as u64 >= limits.entries {
             return Err(E_TOO_LARGE);
         }
-        let e = e.map_err(|_| E_DAMAGED)?;
+        let mut e = e.map_err(|_| E_DAMAGED)?;
+        let sparse = e.pax_extensions().ok().flatten().and_then(|p| {
+            let p: Vec<_> = p.flatten().collect();
+            pax_sparse(p.iter().map(|r| (r.key_bytes(), r.value_bytes())))
+        });
         let h = e.header();
         let link = || {
             e.link_name_bytes()
@@ -313,7 +319,10 @@ fn list_entries<R: Read>(
             _ => RawKind::Special,
         };
         let readonly = h.mode().is_ok_and(|m| m & 0o222 == 0);
-        let name = String::from_utf8_lossy(&e.path_bytes()).into_owned();
+        let name = match sparse.as_ref().and_then(|s| s.name.as_ref()) {
+            Some(real) => String::from_utf8_lossy(real).into_owned(),
+            None => String::from_utf8_lossy(&e.path_bytes()).into_owned(),
+        };
         let link_len = match &kind {
             RawKind::Symlink(t) | RawKind::HardLink(t) => t.len(),
             _ => 0,
@@ -325,14 +334,17 @@ fn list_entries<R: Read>(
         out.push(RawEntry {
             name,
             kind,
-            size: e.size(),
+            size: sparse.as_ref().and_then(|s| s.size).unwrap_or(e.size()),
             mtime: h.mtime().map_or(0, |s| super::unix_to_filetime(s as i64)),
             attrs: if readonly {
                 crate::entry::ATTR_READONLY
             } else {
                 0
             },
-            locator: locator(ordinal, &e),
+            locator: match sparse {
+                Some(_) => Locator::Unsupported,
+                None => locator(ordinal, &e),
+            },
             encrypted: false,
         });
     }
