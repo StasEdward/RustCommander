@@ -1,7 +1,8 @@
 # CI + automatic release.
 #
 # Pull requests to main: clippy, tests and a release build (exe uploaded as a run artifact).
-# Push to main (i.e. a merged PR): the same checks, then the next version is computed,
+# Push to main (i.e. a merged PR), unless it changes only the product page: the same checks,
+# then the next version is computed,
 # the exe is built with that version, and a tag plus a GitHub Release with a zip are created.
 #
 # Versioning (nothing is committed back to the branch):
@@ -30,6 +31,10 @@ name: Build and release
 on:
   push:
     branches: [main]
+    # The product page has its own workflow (pages.yml): a change to it alone is no new version.
+    paths-ignore:
+      - 'site/**'
+      - '.github/workflows/pages.yml'
   pull_request:
     branches: [main]
   workflow_dispatch:
