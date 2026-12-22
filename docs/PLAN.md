@@ -185,7 +185,7 @@ Each milestone ends with a release build, size measurement, and the acceptance c
 - **Accept:** operations on 1,000 files behave like Explorer (conflict dialog, UAC prompt for protected folders); context menu shows third-party extensions (7-Zip etc.) and they work; external changes appear within ~1 s.
 
 ### M3 - Tabs per panel
-- Tab Control above each ListView, owner-drawn for both themes; Ctrl+T new tab, Ctrl+W close, Ctrl+Tab cycle; middle-click close (custom hit-test).
+- Tab Control above each ListView, owner-drawn for both themes; Ctrl+T new tab, Ctrl+W close, Ctrl+Tab cycle; middle-click close (custom hit-test); a × on every tab but the only one with files.
 - Per-tab state as in 4.2 (path, sort, selection, scroll, history); Alt+Left/Right history.
 - Session save/restore (tabs and paths) to the settings location (portable: next to the exe).
 - **Accept:** switching tabs is instant (no re-enumeration of unchanged folders); 50 open tabs do not noticeably raise idle CPU; restart restores all tabs, including scroll position.

@@ -354,7 +354,7 @@ consoles, the viewer and the dialogs.
 | Ctrl+Shift+F2 | Synchronize the panels' folders |
 | Ctrl+Shift+F3 | Compare two files by content |
 | Ctrl+U | Swap panels |
-| Ctrl+T / Ctrl+W | New tab / close tab (so does a middle click on it) |
+| Ctrl+T / Ctrl+W | New tab / close tab (so do its × and a middle click on it) |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
 | Ctrl+Enter / Ctrl+Shift+Enter | Put name / full path into the command line |
 | Ctrl+Down | Command line history |

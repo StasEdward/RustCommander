@@ -1,6 +1,6 @@
 # Console tabs smoke test: the buttons of the button bar while a console is the active tab
 # (one that has a folder, and one opened from a server's panel, which has none), and closing
-# consoles: the x of the tab, Ctrl+Shift+W, the last tab of a panel. Uses target\m4\release;
+# consoles and files: the x of the tab, Ctrl+Shift+W, the last tab of a panel. Uses target\m4\release;
 # files only in %TEMP%\sc-smoke-ctab. With -Shots <folder> it saves pictures there.
 param([string]$Shots = '')
 $ErrorActionPreference = 'Stop'
@@ -172,6 +172,16 @@ try {
   SendKeys @(Shown)[0] "exit`r"; Start-Sleep 2; Shot 'ended'
   CloseX 1 1; Check 'an ended one does not ask' (Answer 7) 'False'
   Check 'and closes' "$(@(Consoles).Count) $(Tabs 1)" '0 1'
+
+  # Tabs with files have the x too, but not the only one of a panel.
+  Shot 'one-tab'
+  [W.U]::KeyWith($l2, 0x54, 0x11); Start-Sleep -Milliseconds 600
+  Check 'Ctrl+T makes a second tab' (Tabs 1) 2
+  Shot 'two-tabs'
+  CloseX 1 0; Start-Sleep -Milliseconds 600
+  Check 'the x closes the one it is on' "$(Tabs 1) $([W.U]::IsWindowVisible($l2))" '1 True'
+  CloseX 1 0; Start-Sleep -Milliseconds 600
+  Check 'the only tab stays' (Tabs 1) 1
   Check 'still running' $p.HasExited 'False'
 } finally {
   if (-not $p.HasExited) { $p.Kill() }
