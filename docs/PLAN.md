@@ -205,7 +205,7 @@ Each milestone ends with a release build, size measurement, and the acceptance c
 - Quick filter in panel (type to filter `view`).
 - Folder size calculation (Space on folder) in background.
 - Settings UI (fonts, colors, hotkeys, theme mode); the file itself exists since M0. Fonts and colors
-  done 2026-12-21, hotkeys 2026-12-22. Design: `docs/superpowers/specs/2026-12-22-hotkeys-design.md`.
+  done 2026-12-21, hotkeys 2026-12-22, with a table of them under Help > Hotkeys. Design: `docs/superpowers/specs/2026-12-22-hotkeys-design.md`.
 - Optional MFT/USN index via elevated helper (not done).
 
 ### Compare and synchronize (done 2026-12-08)

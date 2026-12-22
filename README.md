@@ -228,6 +228,8 @@ RAR archives, the files of SSH servers, and consoles.
   cm_Copy=
   ```
 
+  *Help > Hotkeys* shows a table of all keys as they are now, the fixed ones too; Esc closes it.
+
 - **Per-monitor DPI aware** (Per-Monitor V2), and long paths (`\\?\`) are supported.
 - **Portable:** settings are stored in `RustCommander.ini` next to the exe. If that folder is
   not writable, the app uses `%APPDATA%\RustCommander`. Settings saved by earlier versions
@@ -307,7 +309,8 @@ Pull requests get the same checks and build, with the exe attached to the run as
 
 ## Keyboard shortcuts
 
-These are the defaults; *Configuration > Options > Hotkeys* changes them. Fixed are plain letters
+These are the defaults; *Configuration > Options > Hotkeys* changes them,
+and *Help > Hotkeys* lists them as they are. Fixed are plain letters
 and digits, the arrows, Home, End, PgUp, PgDn, Enter, Space, Backspace, Esc, Tab and Insert on their
 own, Alt and Ctrl+Alt with a letter, what Windows uses itself (Alt+F4), and the keys of the
 consoles, the viewer and the dialogs.
@@ -422,7 +425,7 @@ Done:
 - Packing new zip, 7z and tar archives (Alt+F5).
 - Folder compare and synchronization; file compare (text and hex).
 - Multi-Rename (Ctrl+M) on disk, with Undo, and in zip, 7z and tar archives.
-- Configurable hotkeys.
+- Configurable hotkeys, and a table of them (Help > Hotkeys).
 
 Planned or not done yet:
 - NTFS MFT/USN-based instant search index.

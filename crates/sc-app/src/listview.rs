@@ -398,6 +398,43 @@ pub fn header_own_draw(cd: &NMCUSTOMDRAW, theme: &Theme, ext_zone: bool) -> LRES
     LRESULT(0)
 }
 
+/// Answers the custom draw of the header of a list in a dialog, from the WM_NOTIFY that the
+/// list gets. The dark header theme of Windows leaves black text; without one all is painted
+/// here. None: the header draws itself, or it is another message.
+///
+/// # Safety
+/// `lparam` is that of a WM_NOTIFY being handled.
+pub unsafe fn dialog_header_draw(
+    list: HWND,
+    lparam: LPARAM,
+    theme: &Theme,
+    dark: &DarkMode,
+) -> Option<LRESULT> {
+    // SAFETY: an NMHDR, by the contract; with this code it begins an NMCUSTOMDRAW.
+    let cd = unsafe {
+        let hdr = &*(lparam.0 as *const NMHDR);
+        if hdr.hwndFrom != header(list) || hdr.code != NM_CUSTOMDRAW {
+            return None;
+        }
+        &*(lparam.0 as *const NMCUSTOMDRAW)
+    };
+    if !theme.is_dark {
+        return None;
+    }
+    if !dark.undoc_active() {
+        return Some(header_own_draw(cd, theme, false));
+    }
+    match cd.dwDrawStage {
+        CDDS_PREPAINT => Some(LRESULT(CDRF_NOTIFYITEMDRAW as isize)),
+        CDDS_ITEMPREPAINT => {
+            // SAFETY: the header's paint DC for this item.
+            unsafe { SetTextColor(cd.hdc, theme.palette.text) };
+            Some(LRESULT(CDRF_DODEFAULT as isize))
+        }
+        _ => None,
+    }
+}
+
 /// The part of the header right of its last item (client coordinates), if any.
 fn header_rest(hdr: HWND) -> Option<RECT> {
     let mut client = RECT::default();

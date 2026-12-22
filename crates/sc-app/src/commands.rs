@@ -40,7 +40,7 @@ use Internal::{Key as K, List as L, Menu as M};
 /// Each command with its name (Total Commander's where it has the command, so that buttons
 /// imported from it work as they are) and its default keys, in the order of the Hotkeys page.
 /// Quit has no key here: Alt+F4 is Windows' own.
-const TABLE: [(Internal, &str, &str); 68] = [
+const TABLE: [(Internal, &str, &str); 69] = [
     (K(BarAction::View), "cm_List", "F3"),
     (K(BarAction::Edit), "cm_Edit", "F4"),
     (L(ListCmd::NewFile), "cm_EditNewFile", "Shift+F4"),
@@ -143,6 +143,7 @@ const TABLE: [(Internal, &str, &str); 68] = [
     (M(Cmd::ImportButtonBar), "cm_ImportButtonBar", ""),
     (M(Cmd::DarkMode), "cm_SwitchDarkmode", ""),
     (M(Cmd::SaveSettings), "cm_ConfigSaveSettings", ""),
+    (M(Cmd::Hotkeys), "cm_Keyboard", ""),
     (M(Cmd::CheckUpdates), "cm_CheckForUpdates", ""),
     (M(Cmd::About), "cm_About", "F1"),
 ];

@@ -265,6 +265,15 @@ try {
   $w = Width $l1; Held $l1 0x6B @($Ctrl); Check 'Ctrl+Num + leaves the columns alone' (Width $l1) $w
   Held $l1 0x6B ($Ctrl, $Shift); Check 'and with Shift too' (Width $l1) $w
 
+  # Help > Hotkeys: the table. Esc, Enter and the button close it.
+  Cmd $main 1045; $h = Dialog 'Hotkeys'
+  $table = [W.U]::FindWindowExW($h, [IntPtr]::Zero, 'SysListView32', $N)
+  Check 'the table has the keys' ((Rows $table) -gt 60) 'True'
+  Check 'the table has the focus' ([W.U]::Focus($h)) $table
+  Shot $h "table-$Theme"
+  Key $table 0x1B; Check 'Esc closes the table' ([W.U]::IsWindow($h)) 'False'
+  Cmd $main 1045; $h = Dialog 'Hotkeys'; Push $h 2; Check 'and so does Close' ([W.U]::IsWindow($h)) 'False'
+
   # Back to the defaults.
   OpenPage; Push $pg 785; Push $d 1; Start-Sleep -Milliseconds 700
   Check 'no keys in the INI' ([bool](Select-String -Path $ini -Pattern '^\[Hotkeys\]')) 'False'

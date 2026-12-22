@@ -5154,6 +5154,17 @@ impl MainWindow {
         }
     }
 
+    /// Help > Hotkeys: the table of the keys as they are now.
+    fn show_hotkeys(&self) {
+        let theme = {
+            let (is_dark, dpi) = (self.theme.borrow().is_dark, self.dpi());
+            self.make_theme(is_dark, dpi)
+        };
+        let map = self.keymap.borrow().clone();
+        // No borrow is held: the dialog's modal loop re-enters our window procedure.
+        crate::hotkeys_dialog::show(self.hwnd(), &self.dark, &theme, &map);
+    }
+
     fn show_about(&self) {
         let text = wide(&format!(
             "Rust Commander {}\r\n\r\n{}",
@@ -7702,6 +7713,7 @@ impl MainWindow {
             Cmd::SaveSettings => {
                 self.save_settings_soon(); // a failure is shown when it is known
             }
+            Cmd::Hotkeys => self.show_hotkeys(),
             Cmd::About => self.show_about(),
             Cmd::CheckUpdates => self.check_for_updates(true),
             Cmd::CompareFolders => self.toggle_compare(idx),
