@@ -61,6 +61,13 @@ Add-Type -ReferencedAssemblies System.Drawing -Namespace W -Name U -UsingNamespa
 [DllImport("kernel32.dll")] static extern bool WriteProcessMemory(IntPtr p, IntPtr a, byte[] b, IntPtr n, out IntPtr w);
 [DllImport("kernel32.dll")] static extern bool ReadProcessMemory(IntPtr p, IntPtr a, byte[] b, IntPtr n, out IntPtr r);
 public struct RECT { public int L, T, R, B; }
+public struct GUITHREADINFO { public int cbSize; public int flags; public IntPtr hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret; public RECT rcCaret; }
+[DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint tid, ref GUITHREADINFO g);
+public static IntPtr Focus(IntPtr h) {
+  uint pid; uint tid = GetWindowThreadProcessId(h, out pid);
+  GUITHREADINFO g = new GUITHREADINFO(); g.cbSize = Marshal.SizeOf(g);
+  GetGUIThreadInfo(tid, ref g); return g.hwndFocus;
+}
 public static void Chord(IntPtr h, int vk, int held) {
   uint pid; uint tid = GetWindowThreadProcessId(h, out pid), me = GetCurrentThreadId();
   if (!AttachThreadInput(me, tid, true)) throw new Exception("cannot attach");
@@ -103,6 +110,8 @@ function Item($id) { [W.U]::GetDlgItem($d, $id) }
 function SetField($id, $text) { [void][W.U]::SendText((Item $id), 0x0C, [IntPtr]0, $text); Start-Sleep -Milliseconds 100 }
 function Field($id) { $sb = New-Object Text.StringBuilder 2048; [void][W.U]::SendSb((Item $id), 0x0D, [IntPtr]2048, $sb); $sb.ToString() }
 function Push($id) { [void][W.U]::PostMessageW($d, 0x111, [IntPtr]$id, (Item $id)); Start-Sleep -Milliseconds 500 }
+# Enter to whatever has the focus, as the keyboard gives it.
+function Enter { [void][W.U]::PostMessageW([W.U]::Focus($d), 0x100, [IntPtr]0x0D, [IntPtr]1); Start-Sleep -Milliseconds 300 }
 function Enabled($id) { [W.U]::IsWindowEnabled((Item $id)) }
 function Column($col) {
   $l = Item $List; $rows = [int][W.U]::SendMessageW($l, 0x1004, [IntPtr]0, [IntPtr]0)
@@ -164,7 +173,7 @@ try {
   Check 'Undo brings the names back' (Files) $first
   Check 'and the fields' "$(Field $Summary), $(Enabled $Name), $(Field $Name)" '3 renamed back, True, img_[C]'
 
-  # a -> b -> c -> a: the counter gives each the name of the next.
+  # Only the case.
   SetField $Name '[N]'; SetField $Find 'c'; SetField $Replace 'C'
   Check 'only the case of a name' "$(Column 1), $(Field $Summary)" 'a.txt|b.txt|C.txt, 1 will be renamed'
   Push $Ok
@@ -177,14 +186,33 @@ try {
   Push $Ok; $held.Close()
   Check 'a file in use fails alone' (Files) 'b.txt=b hidden.txt=h x1.txt=a x3.txt=c'
   Check 'the failure is first' "$(Field $Summary), $([W.U]::Cell((Item $List), 0, 0))" '2 renamed, 1 failed, b.txt'
+  $wide = 1, 2 | ForEach-Object { [int][W.U]::SendMessageW((Item $List), 0x101D, [IntPtr]$_, [IntPtr]0) }
+  Check 'the reason has the most room' ($wide[1] -gt 2 * $wide[0]) 'True'
   Shot 'failure'
   Push $Undo; Check 'Undo of the other two' (Files) $first
+
+  # Nothing renamed at all: once the file is free, Rename again does it.
+  $held = [IO.File]::Open("$t\p\b.txt", 'Open', 'Read', 'None')
+  SetField $Name '[N]'; SetField $Find 'b'; SetField $Replace 'z'
+  Push $Ok; $held.Close()
+  Check 'all failed: the fields stay on' "$(Field $Summary), $(Enabled $Name), $(Field $Find), $(Enabled $Ok), $([W.U]::Cell((Item $List), 0, 0))" '0 renamed, 1 failed, True, b, True, b.txt'
+  Push $Ok; Check 'and Rename tries again' (Files) 'a.txt=a c.txt=c hidden.txt=h z.txt=b'
+  Push $Undo; SetField $Find ''; SetField $Replace ''; SetField $Name 'x[C]'
 
   Push $Ok; Push $Close
   Check 'closed' ([W.U]::IsWindow($d)) 'False'
   Start-Sleep -Milliseconds 700
   Open-It
   Check 'the marks went to the new names' (Column 0) 'x1.txt|x2.txt|x3.txt'
+
+  # The counter runs back: x1 and x3 change places. Enter twice does not close the results.
+  SetField $Start '3'; SetField $Step '-1'; SetField $Name 'x[C]'
+  Check 'a swap' "$(Column 1), $(Column 2)" 'x3.txt|x2.txt|x1.txt, |unchanged|'
+  [void][W.U]::PostMessageW((Item $Name), 0x100, [IntPtr]0x0D, [IntPtr]1); Start-Sleep -Milliseconds 500
+  Check 'the list has the focus, not Close' ([W.U]::Focus($d) -eq (Item $List)) 'True'
+  Enter
+  Check 'Enter twice leaves the results' "$([W.U]::IsWindow($d)) $(Files)" 'True hidden.txt=h x1.txt=c x2.txt=b x3.txt=a'
+  Push $Undo; Check 'the swap taken back' (Files) 'hidden.txt=h x1.txt=a x2.txt=b x3.txt=c'
   SetField $Name 'y[C]'
   [void][W.U]::PostMessageW((Item $Name), 0x100, [IntPtr]0x1B, [IntPtr]1); Start-Sleep -Milliseconds 400
   Check 'Esc closes and renames nothing' "$([W.U]::IsWindow($d)) $(Files)" 'False hidden.txt=h x1.txt=a x2.txt=b x3.txt=c'

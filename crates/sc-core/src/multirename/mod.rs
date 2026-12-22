@@ -4,6 +4,7 @@
 use crate::filename::{NameProblem, check_name};
 use crate::sort::fold;
 use std::collections::{HashMap, HashSet};
+use windows::Win32::UI::WindowsAndMessaging::CharUpperBuffW;
 
 pub mod run;
 
@@ -101,13 +102,22 @@ impl Preview {
     }
 }
 
-/// A name as names are compared: ignoring case.
-pub(crate) fn key(name: &[u16]) -> Vec<u32> {
-    name.iter().map(|&c| fold(c)).collect()
+/// A name as the disk compares names: in capitals, each unit by itself. (`sort::fold` takes
+/// more letters for the same, such as `İ` and `i`.)
+pub(crate) fn key(name: &[u16]) -> Vec<u16> {
+    let mut key = name.to_vec();
+    // SAFETY: a valid buffer, changed in place.
+    unsafe { CharUpperBuffW(&mut key) };
+    key
+}
+
+/// A text as Find compares it: ignoring case, unit by unit.
+fn folded(text: &[u16]) -> Vec<u32> {
+    text.iter().map(|&c| fold(c)).collect()
 }
 
 /// The names of all items of the folder, the ones to rename included.
-pub struct Neighbours(HashSet<Vec<u32>>);
+pub struct Neighbours(HashSet<Vec<u16>>);
 
 impl Neighbours {
     pub fn new<'a>(all: impl Iterator<Item = &'a [u16]>) -> Self {
@@ -247,7 +257,7 @@ fn replace_all(name: Vec<u16>, find: &[u32], with: &[u16]) -> Vec<u16> {
     if find.is_empty() {
         return name;
     }
-    let folded = key(&name);
+    let folded = folded(&name);
     let mut out = Vec::with_capacity(name.len());
     let mut at = 0;
     while at < name.len() {
@@ -282,7 +292,7 @@ fn with_case(name: Vec<u16>, case: Case) -> Vec<u16> {
 /// The new names of `sources` by `rules`, in their order.
 pub fn preview(sources: &[Source], rules: &Rules, all: &Neighbours) -> Result<Preview, MaskError> {
     let (name, ext) = (parse(&rules.name)?, parse(&rules.ext)?);
-    let find: Vec<u32> = key(&rules.find.encode_utf16().collect::<Vec<_>>());
+    let find: Vec<u32> = folded(&rules.find.encode_utf16().collect::<Vec<_>>());
     let with: Vec<u16> = rules.replace.encode_utf16().collect();
     let mut number = rules.start;
     let new = sources
@@ -311,9 +321,9 @@ pub fn preview(sources: &[Source], rules: &Rules, all: &Neighbours) -> Result<Pr
 
 /// What becomes of `sources` if they are to be called `new`.
 fn judged(sources: &[Source], new: Vec<Vec<u16>>, all: &Neighbours) -> Preview {
-    let mut wanted: HashMap<Vec<u32>, usize> = HashMap::new();
+    let mut wanted: HashMap<Vec<u16>, usize> = HashMap::new();
     // The names that become free.
-    let mut leaving: HashSet<Vec<u32>> = HashSet::new();
+    let mut leaving: HashSet<Vec<u16>> = HashSet::new();
     let mut items = Vec::with_capacity(new.len());
     for (s, n) in sources.iter().zip(new) {
         let status = if n == s.name {

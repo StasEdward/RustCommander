@@ -43,6 +43,16 @@ fn rename(folder: &WPath, from: &[u16], to: &[u16]) -> Result<(), i32> {
         .map_err(|e| e.code().0)
 }
 
+/// `name`, as much of it as there is room for, and `end`.
+fn temp_name(name: &[u16], end: &[u16]) -> Vec<u16> {
+    let mut keep = name.len().min(MAX_NAME - end.len());
+    // Not the first half of a character alone.
+    if keep < name.len() && keep > 0 && (0xD800..0xDC00).contains(&name[keep - 1]) {
+        keep -= 1;
+    }
+    [&name[..keep], end].concat()
+}
+
 /// Gives `name` a temporary name, which it returns.
 fn set_aside(folder: &WPath, name: &[u16]) -> Result<Vec<u16>, i32> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -52,8 +62,7 @@ fn set_aside(folder: &WPath, name: &[u16]) -> Result<Vec<u16>, i32> {
         let end: Vec<u16> = format!(".rc-ren-{}-{n}", std::process::id())
             .encode_utf16()
             .collect();
-        let mut temp = name[..name.len().min(MAX_NAME - end.len())].to_vec();
-        temp.extend(end);
+        let temp = temp_name(name, &end);
         match rename(folder, name, &temp) {
             Ok(()) => return Ok(temp),
             Err(E_ALREADY_EXISTS) => {}
@@ -74,7 +83,7 @@ pub fn run(
     cancel: &AtomicBool,
     progress: &dyn Fn(usize),
 ) -> Vec<Fate> {
-    let holder: HashMap<Vec<u32>, usize> = pairs
+    let holder: HashMap<Vec<u16>, usize> = pairs
         .iter()
         .enumerate()
         .map(|(i, p)| (key(&p.old), i))
@@ -177,6 +186,19 @@ fn turn(folder: &WPath, pairs: &[Pair], ring: &[usize], fates: &mut [Option<Fate
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_temporary_name_does_not_split_a_character() {
+        let end: Vec<u16> = ".rc-ren-1-1".encode_utf16().collect();
+        let mut name = vec![u16::from(b'x'); MAX_NAME - end.len() - 1];
+        name.extend("😀 and more".encode_utf16());
+        let temp = temp_name(&name, &end);
+        assert_eq!(temp.len(), MAX_NAME - 1);
+        assert!(String::from_utf16(&temp).unwrap().ends_with("x.rc-ren-1-1"));
+        let short: Vec<u16> = "a😀".encode_utf16().collect();
+        let temp = temp_name(&short, &end);
+        assert_eq!(String::from_utf16(&temp).unwrap(), "a😀.rc-ren-1-1");
+    }
     use std::cell::Cell;
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::Path;

@@ -223,3 +223,31 @@ fn a_hidden_neighbour_takes_a_name() {
     let p = judge(&[file("a.txt")], &["Hidden.txt"], &masks("hidden", "[E]"));
     assert_eq!(statuses(&p), [Status::Taken]);
 }
+
+/// Two names are the same exactly when the disk takes them for one file.
+#[test]
+fn names_are_compared_as_the_disk_does() {
+    let dir = std::env::temp_dir().join(format!("sc-rename-key-{}", std::process::id()));
+    for (a, b) in [
+        ("a", "A"),
+        ("ж", "Ж"),
+        ("é", "É"),
+        ("i", "İ"),
+        ("i", "ı"),
+        ("k", "\u{212A}"),
+        ("ß", "\u{1E9E}"),
+        ("ss", "ß"),
+        ("σ", "ς"),
+        ("s", "ſ"),
+        ("ω", "\u{2126}"),
+        ("å", "\u{212B}"),
+        ("µ", "μ"),
+    ] {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(a), "").unwrap();
+        let one = dir.join(b).exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        assert_eq!(key(&w(a)) == key(&w(b)), one, "{a} and {b}");
+    }
+}

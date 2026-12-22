@@ -223,6 +223,6 @@ zip and 7z and packing (Alt+F5): +408 KB, for AES and the zip AES encryption, th
 encoder of 7z and tar.xz, and the gzip and bzip2 encoders. Speeds of packing are not measured.
 
 ## Multi-Rename (2026-12-22)
-Release exe, same profile: 6,842,880 bytes on `main` before, 6,955,008 with it (+112 KB). The new
-names of 10,000 items with `[N]_[C]`, find and replace, made again with every key: 26 ms
+Release exe, same profile: 6,842,880 bytes on `main` before, 6,950,400 with it (+105 KB). The new
+names of 10,000 items with `[YMD]_[N1-9]_[C]`, find and replace, made again with every key: 26 ms
 (`cargo test --release -p sc-app preview_speed -- --ignored --nocapture`).

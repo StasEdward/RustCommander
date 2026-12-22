@@ -70,6 +70,12 @@ const COLUMNS: [Column; 3] = [
     ("New name", 0, false),
     ("Status", 220, false),
 ];
+/// The same once something was tried: the reasons need the room.
+const RESULT_COLUMNS: [Column; 3] = [
+    ("Old name", 160, false),
+    ("New name", 160, false),
+    ("Status", 0, false),
+];
 /// First and smallest client size in dialog units.
 const SIZE: (i16, i16) = (440, 260);
 const MIN: (i32, i32) = (380, 160);
@@ -118,6 +124,8 @@ struct State<'a> {
     ready: Cell<bool>,
     phase: Cell<Phase>,
     rows: RefCell<Vec<Row>>,
+    /// The rows are what came of a run, not a preview.
+    results: Cell<bool>,
     /// What each source is called now.
     names: RefCell<Vec<Vec<u16>>>,
     work: RefCell<Option<Work>>,
@@ -136,6 +144,7 @@ pub fn show(owner: HWND, dark: &DarkMode, theme: &Theme, init: &Init) -> Option<
         ready: Cell::new(false),
         phase: Cell::new(Phase::Edit),
         rows: RefCell::new(Vec::new()),
+        results: Cell::new(false),
         names: RefCell::new(init.sources.iter().map(|s| s.name.clone()).collect()),
         work: RefCell::new(None),
         ran: Cell::new(false),
@@ -413,12 +422,21 @@ fn layout(dlg: HWND, st: &State) {
         right - 176 - m,
         10,
     );
-    if !st.list.get().is_invalid() {
-        listview::fit_columns_with(st.list.get(), st.theme.dpi, &COLUMNS);
-    }
+    fit_columns(st);
     // SAFETY: valid HWND. Labels whose background moved are painted again.
     unsafe {
         let _ = RedrawWindow(Some(dlg), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
+    }
+}
+
+fn fit_columns(st: &State) {
+    let columns = if st.results.get() {
+        &RESULT_COLUMNS
+    } else {
+        &COLUMNS
+    };
+    if !st.list.get().is_invalid() {
+        listview::fit_columns_with(st.list.get(), st.theme.dpi, columns);
     }
 }
 
@@ -536,11 +554,25 @@ fn standing(before: &[Vec<u16>], now: &[Vec<u16>]) -> Vec<Pair> {
         .collect()
 }
 
+/// What gives everything its name of `before` again, and where each belongs.
+fn taking_back(before: &[Vec<u16>], now: &[Vec<u16>]) -> (Vec<usize>, Vec<Pair>) {
+    (0..now.len())
+        .filter(|&i| now[i] != before[i])
+        .map(|i| {
+            let (old, new) = (now[i].clone(), before[i].clone());
+            (i, Pair { old, new })
+        })
+        .unzip()
+}
+
 impl State<'_> {
     /// What this window has renamed and not taken back.
     fn standing(&self) -> Vec<Pair> {
-        let before: Vec<Vec<u16>> = self.init.sources.iter().map(|s| s.name.clone()).collect();
-        standing(&before, &self.names.borrow())
+        standing(&self.before(), &self.names.borrow())
+    }
+
+    fn before(&self) -> Vec<Vec<u16>> {
+        self.init.sources.iter().map(|s| s.name.clone()).collect()
     }
 }
 
@@ -567,13 +599,16 @@ fn show_preview(dlg: HWND, st: &State) {
             (rows, text, false)
         }
     };
-    set_rows(st, rows);
+    set_rows(st, rows, false);
     set_item_text(dlg, ID_SUMMARY, &text);
     enable(dlg, IDOK.0, ready);
     enable(dlg, ID_UNDO, false);
 }
 
-fn set_rows(st: &State, rows: Vec<Row>) {
+fn set_rows(st: &State, rows: Vec<Row>, results: bool) {
+    if st.results.replace(results) != results {
+        fit_columns(st);
+    }
     let count = rows.len();
     // The borrow ends before the list asks for its rows.
     let same = st.rows.replace(rows).len() == count;
@@ -598,16 +633,7 @@ fn command(dlg: HWND, st: &State, id: i32, code: u32) -> isize {
     match id {
         _ if id == IDOK.0 && st.phase.get() == Phase::Edit => rename(dlg, st),
         ID_UNDO if st.phase.get() == Phase::Done => {
-            let names = st.names.borrow().clone();
-            let sources = &st.init.sources;
-            let at: Vec<usize> = (0..names.len())
-                .filter(|&i| names[i] != sources[i].name)
-                .collect();
-            let pairs = at.iter().map(|&i| Pair {
-                old: names[i].clone(),
-                new: sources[i].name.clone(),
-            });
-            let pairs = pairs.collect();
+            let (at, pairs) = taking_back(&st.before(), &st.names.borrow());
             start(dlg, st, at, pairs, true);
         }
         _ if id == IDCANCEL.0 => {
@@ -678,7 +704,8 @@ fn start(dlg: HWND, st: &State, at: Vec<usize>, pairs: Vec<Pair>, undo: bool) {
     st.ran.set(true);
     st.phase.set(Phase::Running { undo });
     st.work.replace(Some(work));
-    focus(item_hwnd(dlg, IDCANCEL.0));
+    // Not on Cancel, which is Close a moment later: a key held down would press it.
+    focus(st.list.get());
     set_item_text(dlg, IDCANCEL.0, "Cancel");
     enable_fields(dlg, false);
     enable(dlg, IDOK.0, false);
@@ -756,9 +783,16 @@ fn on_timer(dlg: HWND, st: &State) {
             }
         })
         .collect();
-    set_rows(st, rows);
+    set_rows(st, rows, true);
     set_item_text(dlg, ID_SUMMARY, &summary(&fates, undo));
     enable(dlg, ID_UNDO, left > 0);
+    if left == 0 {
+        // Nothing was renamed: the rules stay to be changed or tried again. The next change
+        // shows a preview in place of the reasons.
+        st.phase.set(Phase::Edit);
+        enable_fields(dlg, true);
+        enable(dlg, IDOK.0, true);
+    }
 }
 
 /// The list's own window procedure sees what its header asks; the dialog does not.
@@ -774,6 +808,7 @@ unsafe extern "system" fn list_proc(
     // Windows gave it. The guard is for the same reason as in `dlg_proc`.
     crate::crash::guard(LRESULT(0), || unsafe {
         if msg == WM_NOTIFY
+            && (*(lparam.0 as *const NMHDR)).hwndFrom == listview::header(list)
             && (*(lparam.0 as *const NMHDR)).code == NM_CUSTOMDRAW
             && let Some(answer) = draw_header(
                 &*(state as *const State),
@@ -861,6 +896,24 @@ fn notify(dlg: HWND, st: &State, lparam: LPARAM) -> isize {
 mod tests {
     use super::*;
     use sc_core::filename::NameProblem;
+
+    #[test]
+    fn undo_takes_back_what_is_called_otherwise_now() {
+        let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let before = [w("a"), w("b"), w("c"), w("d")];
+        // `b` failed, `c` was left under a temporary name.
+        let now = [w("x"), w("b"), w("c.rc-ren-1-1"), w("a")];
+        let (at, pairs) = taking_back(&before, &now);
+        assert_eq!(at, [0, 2, 3]);
+        let pair = |old: &str, new: &str| Pair {
+            old: w(old),
+            new: w(new),
+        };
+        assert_eq!(
+            pairs,
+            [pair("x", "a"), pair("c.rc-ren-1-1", "c"), pair("a", "d")]
+        );
+    }
 
     #[test]
     fn stamps_are_local_times() {
