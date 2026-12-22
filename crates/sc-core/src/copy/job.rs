@@ -100,12 +100,13 @@ pub struct JobSpec {
     /// The archive the sources live in, for F5 from inside an archive (read-only: a move
     /// is refused).
     pub source_archive: Option<WPath>,
-    /// The password for `source_archive` (encrypted names or files of RAR, zip or 7z).
+    /// The password of the archive the job reads or writes (encrypted names or files of
+    /// RAR, zip or 7z).
     pub password: Option<crate::archive::Password>,
-    /// The target is inside this zip archive (F5/F6 into it); with `source_archive` the
+    /// The target is inside this archive (F5/F6 into it); with `source_archive` the
     /// same archive, a copy or move within it.
     pub target_archive: Option<WPath>,
-    /// Changes to a zip archive (F8, F7, rename, saving an edited file back): `sources`
+    /// Changes to an archive (F8, F7, rename, saving an edited file back): `sources`
     /// are not used.
     pub archive_edit: Option<ArchiveEdit>,
     /// Alt+F5: `target_archive` is a new archive (or a zip to add to) packed as this says.
@@ -118,11 +119,11 @@ pub struct JobSpec {
     pub mode: OverwriteMode,
 }
 
-/// A list of changes to one zip archive, written in one rewrite.
+/// A list of changes to one archive, written in one rewrite.
 #[derive(Debug, Clone)]
 pub struct ArchiveEdit {
     pub archive: WPath,
-    pub changes: Vec<crate::archive::zip_write::ZipChange>,
+    pub changes: Vec<crate::archive::change::Change>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,8 +163,9 @@ pub struct ConflictInfo {
     pub dst_size: u64,
     pub dst_mtime: u64,
     pub dst_attrs: u32,
-    /// The existing target is an encrypted archive entry: replacing it stores the new
-    /// version without a password (asked even under "Overwrite all").
+    /// The existing target is an encrypted zip entry: replacing it stores the new
+    /// version without a password (asked even under "Overwrite all"). Never set for a 7z, which
+    /// encrypts it again.
     pub dst_encrypted: bool,
 }
 
@@ -210,6 +212,9 @@ pub struct Summary {
     /// link whose target is its own source.
     pub failed: Vec<(WPath, i32)>,
     pub links_not_copied: Vec<WPath>,
+    /// F6 out of an archive: entries the panel does not show (devices, FIFOs), which stayed
+    /// in the archive with their folders.
+    pub kept_in_archive: Vec<WPath>,
     /// Top-level items handed to `IFileOperation`.
     pub windows_copy: Vec<WPath>,
 }
@@ -251,6 +256,8 @@ struct Shared {
     last_lane: AtomicUsize,
     answer: Mutex<Option<Answer>>,
     answer_cv: Condvar,
+    /// The archive password given to "Retry with password", for the rest of the job.
+    new_password: Mutex<Option<crate::archive::Password>>,
     /// Held closed while a queued job waits for its turn.
     gate: Arc<Gate>,
     /// Test hooks: one-pass extractions and single-entry extractions of archive sources.
@@ -273,6 +280,7 @@ impl Shared {
             last_lane: AtomicUsize::new(0),
             answer: Mutex::new(None),
             answer_cv: Condvar::new(),
+            new_password: Mutex::new(None),
             gate,
             #[cfg(test)]
             archive_passes: AtomicUsize::new(0),
@@ -342,7 +350,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct JobHandle {
     id: u64,
     shared: Arc<Shared>,
-    source_archive: Option<WPath>,
+    /// The archive whose password the job may ask for.
+    password_archive: Option<WPath>,
 }
 
 impl JobHandle {
@@ -350,9 +359,10 @@ impl JobHandle {
         self.id
     }
 
-    /// The archive the job extracts from, if any.
-    pub fn source_archive(&self) -> Option<&WPath> {
-        self.source_archive.as_ref()
+    /// The archive a password question of this job is about: the one it reads, else the one
+    /// it writes.
+    pub fn password_archive(&self) -> Option<&WPath> {
+        self.password_archive.as_ref()
     }
 
     pub fn progress(&self) -> Progress {
@@ -450,7 +460,10 @@ pub(crate) fn start_gated(
     let handle = JobHandle {
         id,
         shared: shared.clone(),
-        source_archive: spec.source_archive.clone(),
+        password_archive: (spec.source_archive.as_ref())
+            .or(spec.target_archive.as_ref())
+            .or(spec.archive_edit.as_ref().map(|e| &e.archive))
+            .cloned(),
     };
     let (fallback_events, fallback_wake) = (events.clone(), wake.clone());
     let spawned = std::thread::Builder::new()
@@ -525,7 +538,40 @@ fn empty_summary() -> Summary {
         skipped: Vec::new(),
         failed: Vec::new(),
         links_not_copied: Vec::new(),
+        kept_in_archive: Vec::new(),
         windows_copy: Vec::new(),
+    }
+}
+
+/// The archive password a job uses now: the one it was started with, or a later one.
+fn password_now(spec: &JobSpec, sh: &Shared) -> Option<crate::archive::Password> {
+    let new = lock(&sh.new_password).clone();
+    new.or_else(|| spec.password.clone())
+}
+
+fn is_password_error(hr: i32) -> bool {
+    use crate::archive::{E_PASSWORD_REQUIRED, E_WRONG_PASSWORD, E_WRONG_PASSWORD_OR_DAMAGED};
+    [
+        E_PASSWORD_REQUIRED,
+        E_WRONG_PASSWORD,
+        E_WRONG_PASSWORD_OR_DAMAGED,
+    ]
+    .contains(&hr)
+}
+
+fn file_name(p: &WPath) -> Option<String> {
+    p.parent().map(|(_, name)| String::from_utf16_lossy(&name))
+}
+
+fn size_of(p: &WPath) -> u64 {
+    std::fs::metadata(p.to_extended_os()).map_or(0, |m| m.len())
+}
+
+/// How many bytes a change adds to an archive.
+fn added(c: &crate::archive::change::Change) -> u64 {
+    match c {
+        crate::archive::change::Change::AddFile { source, .. } => size_of(source),
+        _ => 0,
     }
 }
 
@@ -535,13 +581,10 @@ fn error_detail(
     archive: Option<&(WPath, Arc<crate::archive::ArchiveIndex>)>,
     hr: i32,
 ) -> Option<String> {
-    let file_name = |p: &WPath| p.parent().map(|(_, name)| String::from_utf16_lossy(&name));
     let (a, ix) = archive?;
     match hr {
         crate::archive::E_VOLUME_MISSING => ix.missing_volume.as_ref().and_then(file_name),
-        crate::archive::E_PASSWORD_REQUIRED
-        | crate::archive::E_WRONG_PASSWORD
-        | crate::archive::E_WRONG_PASSWORD_OR_DAMAGED => file_name(a),
+        hr if is_password_error(hr) => file_name(a),
         crate::archive::E_MEMORY_LIMIT => crate::archive::dictionary_text(ix.max_dictionary),
         _ => None,
     }
@@ -754,12 +797,12 @@ fn run_job_listing(
     };
     // Archive sources: read-only, planned from the archive's index.
     let archive = match &spec.source_archive {
-        // F6 out of a zip: extract, then remove what was extracted. Other archives are
+        // F6 out of an archive: extract, then remove what was extracted. RAR is
         // read-only.
         Some(a) if moving => {
             match crate::archive::index_for(a, spec.password.as_ref(), &sh.ctl.cancel) {
-                Ok(ix) if ix.format == crate::archive::Format::Zip => {
-                    return move_out_of_zip(id, spec, sh, events, wake, a, &ix);
+                Ok(ix) if crate::archive::write::is_writable(ix.format) => {
+                    return move_out_of_archive(id, spec, sh, events, wake, a, &ix);
                 }
                 Ok(_) => summary
                     .failed
@@ -1189,18 +1232,32 @@ fn new_entries(spec: &JobSpec) -> crate::archive::zip_write::NewEntries {
 }
 
 /// Rewrites `archive` with `changes` under its write gate; errors ask Retry/Skip like a
-/// copy error. Ok(true) when written, Ok(false) when given up (reported in `summary`).
+/// copy error. True when written, false when given up (reported in `summary`).
 fn write_changes(
     job: &Job,
     archive: &WPath,
-    changes: &[crate::archive::zip_write::ZipChange],
+    changes: &[crate::archive::change::Change],
     new: &crate::archive::zip_write::NewEntries,
     counters: &Counters,
     summary: &mut Summary,
 ) -> bool {
     loop {
-        match crate::archive::zip_write::rewrite_with(archive, changes, new, job.ctl(), counters) {
-            Ok(()) => return true,
+        // Again from the start after a Retry.
+        counters.bytes_done.store(0, Ordering::Relaxed);
+        let password = job.password();
+        match crate::archive::write::rewrite(
+            archive,
+            changes,
+            new,
+            password.as_ref(),
+            job.ctl(),
+            counters,
+        ) {
+            Ok(done) => {
+                let kept = done.kept.iter().map(|inner| archive.join(&wide(inner)));
+                summary.kept_in_archive.extend(kept);
+                return true;
+            }
             Err(crate::copy::file::E_ABORTED) => {
                 summary.state = JobState::Cancelled;
                 return false;
@@ -1221,9 +1278,9 @@ fn write_changes(
     }
 }
 
-/// F5/F6 into a zip (from disk, or within the same zip) and archive edits (F8, F7,
+/// F5/F6 into an archive (from disk, or within the same one) and archive edits (F8, F7,
 /// rename, save-back): decided like a copy, written in one rewrite under the archive's
-/// write gate. Sources of a move into a zip are deleted only after the rewrite.
+/// write gate. Sources of a move into it are deleted only after the rewrite.
 fn run_archive_write(
     id: u64,
     spec: &JobSpec,
@@ -1243,7 +1300,7 @@ fn run_archive_write_with(
     wake: &(dyn Fn() + Send + Sync),
     skip: Option<&PackSkip>,
 ) -> Summary {
-    use crate::archive::zip_write::ZipChange;
+    use crate::archive::change::Change;
     let mut summary = empty_summary();
     *lock(&sh.state) = JobState::Scanning;
     let lane = Arc::new(Lane::default());
@@ -1263,6 +1320,10 @@ fn run_archive_write_with(
         *lock(&sh.state) = JobState::Running;
         sh.files_total
             .store(edit.changes.len() as u64, Ordering::Relaxed);
+        sh.bytes_total.store(
+            size_of(&archive) + edit.changes.iter().map(added).sum::<u64>(),
+            Ordering::Relaxed,
+        );
         let job = Job::new(id, spec, sh, events, wake, &empty);
         if write_changes(
             &job,
@@ -1277,20 +1338,27 @@ fn run_archive_write_with(
         }
         return summary;
     }
-    let index = match crate::archive::index_for(&archive, None, &sh.ctl.cancel) {
-        Ok(ix) if ix.format == crate::archive::Format::Zip => ix,
-        Ok(_) => {
-            summary.state = JobState::Failed;
-            summary
-                .failed
-                .push((archive.clone(), crate::archive::E_READ_ONLY));
-            return summary;
+    let index = loop {
+        let password = password_now(spec, sh);
+        let hr = match crate::archive::index_for(&archive, password.as_ref(), &sh.ctl.cancel) {
+            Ok(ix) if crate::archive::write::is_writable(ix.format) => break ix,
+            Ok(_) => crate::archive::E_READ_ONLY,
+            Err(hr) => hr,
+        };
+        if is_password_error(hr) {
+            let job = Job::new(id, spec, sh, events, wake, &empty);
+            match job.ask_error(&archive, hr, false, false) {
+                Choice::Retry => continue,
+                Choice::Stop => {
+                    summary.state = JobState::Cancelled;
+                    return summary;
+                }
+                _ => {}
+            }
         }
-        Err(hr) => {
-            summary.state = JobState::Failed;
-            summary.failed.push((archive.clone(), hr));
-            return summary;
-        }
+        summary.state = JobState::Failed;
+        summary.failed.push((archive.clone(), hr));
+        return summary;
     };
     let within = spec
         .source_archive
@@ -1325,7 +1393,8 @@ fn run_archive_write_with(
         }
     }
     let refused = |top: Option<usize>| top.is_some_and(|k| own[k]);
-    let mut changes: Vec<ZipChange> = Vec::new();
+    let zip = index.format == crate::archive::Format::Zip;
+    let mut changes: Vec<Change> = Vec::new();
     let mut taken: HashSet<String> = HashSet::new();
     for (i, d) in plan.dirs.iter().enumerate() {
         if refused(job.dir_top[i]) {
@@ -1338,7 +1407,7 @@ fn run_archive_write_with(
             && index.get(&wide(&inner)).is_none()
             && taken.insert(inner.to_uppercase())
         {
-            changes.push(ZipChange::AddDir { inner });
+            changes.push(Change::AddDir { inner });
         }
     }
     let mut done: Vec<&PlanFile> = Vec::new();
@@ -1354,9 +1423,7 @@ fn run_archive_write_with(
             continue;
         }
         let Some(mut target) = inner_of(&archive, &f.target) else {
-            summary
-                .failed
-                .push((f.source.clone(), crate::archive::E_READ_ONLY));
+            summary.failed.push((f.source.clone(), E_PATH_NOT_FOUND));
             continue;
         };
         let from = if within {
@@ -1389,7 +1456,12 @@ fn run_archive_write_with(
                     summary.failed.push((f.source.clone(), E_SAME_FILE));
                     continue;
                 }
-                Some(e) => Some((e.entry.size, e.entry.mtime, e.entry.attrs, e.encrypted)),
+                Some(e) => Some((
+                    e.entry.size,
+                    e.entry.mtime,
+                    e.entry.attrs,
+                    zip && e.encrypted,
+                )),
                 None => None,
             },
         };
@@ -1435,20 +1507,20 @@ fn run_archive_write_with(
         let key = target.to_uppercase();
         taken.insert(key.clone());
         if replace_existing && from.is_some() {
-            changes.push(ZipChange::Delete {
+            changes.push(Change::Delete {
                 inner: target.clone(),
             });
         }
         let change = match from {
-            Some(src) if moving => ZipChange::Rename {
+            Some(src) if moving => Change::Rename {
                 from: src,
                 to: target,
             },
-            Some(src) => ZipChange::Copy {
+            Some(src) => Change::Copy {
                 from: src,
                 to: target,
             },
-            None => ZipChange::AddFile {
+            None => Change::AddFile {
                 inner: target,
                 source: f.source.clone(),
                 mtime: f.mtime,
@@ -1459,8 +1531,8 @@ fn run_archive_write_with(
         // One moved within the archive goes, like a moved file that was overwritten.
         let at = match replace_planned {
             Some(at) => match &changes[at] {
-                ZipChange::Rename { from: old, .. } => {
-                    changes[at] = ZipChange::Delete { inner: old.clone() };
+                Change::Rename { from: old, .. } => {
+                    changes[at] = Change::Delete { inner: old.clone() };
                     changes.push(change);
                     changes.len() - 1
                 }
@@ -1477,20 +1549,19 @@ fn run_archive_write_with(
         planned.insert(key, (at, f));
         done.push(f);
     }
-    // A move within the zip with everything selected: the moved folders' own entries go.
+    // A move within the archive with everything selected: the moved folders' own entries go.
     if within && moving && spec.mask.is_match_all() {
         for d in &plan.dirs {
             if let Some(src) = inner_of(&archive, &d.source)
                 && !src.is_empty()
             {
-                changes.push(ZipChange::Delete { inner: src });
+                changes.push(Change::Delete { inner: src });
             }
         }
     }
-    let archive_size = std::fs::metadata(archive.to_string_lossy()).map_or(0, |m| m.len());
     sh.files_total.store(done.len() as u64, Ordering::Relaxed);
     sh.bytes_total
-        .store(plan.bytes + archive_size, Ordering::Relaxed);
+        .store(plan.bytes + size_of(&archive), Ordering::Relaxed);
     *lock(&sh.state) = JobState::Running;
     if changes.is_empty() {
         summary.state = JobState::Done;
@@ -1538,11 +1609,11 @@ fn run_archive_write_with(
     summary
 }
 
-/// F6 out of a zip: extract like a copy, then remove from the archive exactly what was
+/// F6 out of an archive: extract like a copy, then remove from the archive exactly what was
 /// extracted (whole items when everything in them came out and the mask takes all).
 /// Only a file the copy lists as copied is removed: a file of a folder that was skipped
 /// is in no list of the summary, and stays.
-fn move_out_of_zip(
+fn move_out_of_archive(
     id: u64,
     spec: &JobSpec,
     sh: &Shared,
@@ -1551,7 +1622,7 @@ fn move_out_of_zip(
     archive: &WPath,
     index: &crate::archive::ArchiveIndex,
 ) -> Summary {
-    use crate::archive::zip_write::ZipChange;
+    use crate::archive::change::Change;
     let mut copy = spec.clone();
     copy.kind = Kind::Copy;
     // What is extracted is deleted from the archive below: each file has to be on the
@@ -1596,15 +1667,19 @@ fn move_out_of_zip(
         let is_dir = index.get(&wide(&inner)).is_some_and(|e| e.entry.is_dir());
         if all_out && spec.mask.is_match_all() {
             let change = if is_dir {
-                ZipChange::DeleteTree { inner }
+                // Devices and the like are not in the panel, so they were not extracted.
+                Change::DeleteTree {
+                    inner,
+                    keep_special: true,
+                }
             } else {
-                ZipChange::Delete { inner }
+                Change::Delete { inner }
             };
             changes.push((s.clone(), change));
         } else {
             for f in files.iter().filter(|f| extracted.contains(&up(&f.source))) {
                 if let Some(i) = inner_of(archive, &f.source) {
-                    changes.push((f.source.clone(), ZipChange::Delete { inner: i }));
+                    changes.push((f.source.clone(), Change::Delete { inner: i }));
                 }
             }
         }
@@ -1627,11 +1702,19 @@ fn move_out_of_zip(
         );
         return summary;
     }
-    let changes: Vec<ZipChange> = changes.into_iter().map(|(_, c)| c).collect();
+    let changes: Vec<Change> = changes.into_iter().map(|(_, c)| c).collect();
     let empty = Plan::default();
     let job = Job::new(id, spec, sh, events, wake, &empty);
+    // The rewrite goes on from where the extraction's progress ended.
     let lane = Arc::new(Lane::default());
-    *lock(&sh.lanes) = vec![lane.clone()];
+    let lanes = std::mem::replace(&mut *lock(&sh.lanes), vec![lane.clone()]);
+    let extracted = lanes
+        .iter()
+        .map(|l| l.counters.bytes_done.load(Ordering::Relaxed));
+    sh.bytes_passed
+        .fetch_add(extracted.sum(), Ordering::Relaxed);
+    sh.bytes_total
+        .fetch_add(size_of(archive), Ordering::Relaxed);
     write_changes(
         &job,
         archive,
@@ -1854,7 +1937,7 @@ impl<'a> Job<'a> {
             hand_over: AtomicBool::new(false),
             totals: Mutex::new(Totals::default()),
             archive: None,
-            password: Mutex::new(spec.password.clone()),
+            password: Mutex::new(password_now(spec, sh)),
             zips: crate::archive::extract::ZipPool::default(),
             list_copied: false,
             detail: Mutex::new(None),
@@ -2520,7 +2603,10 @@ impl<'a> Job<'a> {
             && (0..self.spec.sources.len()).any(|k| {
                 !self.is_link_item(Some(k)) && self.remaining[k].load(Ordering::Relaxed) > 0
             });
-        let detail = error_detail(self.archive.as_ref(), hr).or_else(|| lock(&self.detail).clone());
+        let detail = error_detail(self.archive.as_ref(), hr)
+            .or_else(|| lock(&self.detail).clone())
+            // A job that writes an archive: `path` is the archive.
+            .or_else(|| is_password_error(hr).then(|| file_name(path)).flatten());
         let info = ErrorInfo {
             path: path.clone(),
             hresult: hr,
@@ -2535,6 +2621,7 @@ impl<'a> Job<'a> {
         match answer {
             ErrorAnswer::Retry => Choice::Retry,
             ErrorAnswer::RetryWith(pw) => {
+                *lock(&self.sh.new_password) = Some(pw.clone());
                 *lock(&self.password) = Some(pw);
                 Choice::Retry
             }
@@ -5985,7 +6072,7 @@ mod tests {
 
     #[test]
     fn move_out_keeps_entries_changed_during_extraction() {
-        use crate::archive::zip_write::{ZipChange, rewrite};
+        use crate::archive::{change::Change, zip_write::rewrite};
         let t = Tmp::new("zw_move_changed");
         let z = t.path("a.zip");
         zip_with(&z, &[("a.txt", b"aaa"), ("b.txt", b"bbb")]);
@@ -5997,7 +6084,7 @@ mod tests {
             if let JobEvent::Conflict(_) = ev {
                 // Someone saves a.txt into the zip while the move waits (an F4 save-back
                 // that got the archive right after the extraction let go of it).
-                let change = ZipChange::AddFile {
+                let change = Change::AddFile {
                     inner: "a.txt".into(),
                     source: t.w("newer"),
                     mtime: 0,
@@ -6103,7 +6190,7 @@ mod tests {
 
     #[test]
     fn archive_edit_delete_and_new_folder() {
-        use crate::archive::zip_write::ZipChange;
+        use crate::archive::change::Change;
         let t = Tmp::new("zw_edit");
         let z = t.path("a.zip");
         zip_with(&z, &[("a.txt", b"a"), ("b.txt", b"b")]);
@@ -6118,10 +6205,10 @@ mod tests {
             archive_edit: Some(ArchiveEdit {
                 archive: wp(&z),
                 changes: vec![
-                    ZipChange::Delete {
+                    Change::Delete {
                         inner: "a.txt".into(),
                     },
-                    ZipChange::AddDir {
+                    Change::AddDir {
                         inner: "New".into(),
                     },
                 ],
@@ -6140,7 +6227,7 @@ mod tests {
 
     #[test]
     fn write_waits_for_running_read() {
-        use crate::archive::zip_write::ZipChange;
+        use crate::archive::change::Change;
         let t = Tmp::new("zw_wait");
         let z = t.path("a.zip");
         zip_with(&z, &[("a.txt", &[5u8; 1 << 20]), ("b.txt", b"b")]);
@@ -6164,7 +6251,7 @@ mod tests {
             pack: None,
             archive_edit: Some(ArchiveEdit {
                 archive: wp(&z),
-                changes: vec![ZipChange::Delete {
+                changes: vec![Change::Delete {
                     inner: "b.txt".into(),
                 }],
             }),
@@ -6220,13 +6307,13 @@ mod tests {
     }
 
     #[test]
-    fn handle_knows_its_source_archive() {
+    fn handle_knows_the_archive_of_its_password() {
         let t = Tmp::new("rar_handle");
         rar_copies(&t, &["stored.rar"]);
         t.dir("dst");
         let spec = rar_spec(&t.path("stored.rar"), &["x"], t.w("dst"), None);
         let (h, rx) = launch(spec);
-        assert_eq!(h.source_archive(), Some(&wp(&t.path("stored.rar"))));
+        assert_eq!(h.password_archive(), Some(&wp(&t.path("stored.rar"))));
         let _ = drive(&h, &rx, |_, _| {});
     }
 
@@ -6444,29 +6531,6 @@ mod tests {
     }
 
     #[test]
-    fn archive_move_refused() {
-        // Only zips can be changed: F6 out of a 7z is refused.
-        let t = Tmp::new("arc_move");
-        let z = t.path("arc.7z");
-        crate::archive::index::tests::make_7z(&z);
-        t.dir("dst");
-        let mut s = archive_spec(&z, &["d.txt"], t.w("dst"), OverwriteMode::Ask);
-        s.kind = Kind::Move;
-        let out = run(s, no_questions);
-        assert_eq!(out.summary.state, JobState::Failed);
-        assert!(
-            out.summary
-                .failed
-                .iter()
-                .any(|(_, hr)| *hr == crate::archive::E_READ_ONLY),
-            "{:?}",
-            out.summary
-        );
-        assert!(!t.path("dst\\d.txt").exists());
-        assert!(z.exists());
-    }
-
-    #[test]
     fn archive_free_space_refused() {
         let t = Tmp::new("arc_space");
         let z = test_zip(&t);
@@ -6539,5 +6603,476 @@ mod tests {
         assert_eq!(out.summary.files_copied, 1);
         assert_eq!(out.summary.links_not_copied.len(), 1, "{:?}", out.summary);
         assert!(!t.path("dst\\sym").exists());
+    }
+
+    // ----- writing into 7z and tar archives -----
+
+    const WRITABLE: [&str; 3] = ["a.7z", "a.tar", "a.tar.gz"];
+
+    /// An archive of the format its name says, packed by Alt+F5's code. A name ending in
+    /// `\` is a folder.
+    fn archive_with(t: &Tmp, name: &str, entries: &[(&str, &str)], key: Option<&str>) -> PathBuf {
+        use crate::archive::pack::*;
+        let items: Vec<PackItem> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, (n, data))| PackItem {
+                source: (!n.ends_with('\\'))
+                    .then(|| wp(&t.file(&format!("made\\{i}"), data.as_bytes()))),
+                inner: n.trim_end_matches('\\').to_string(),
+                size: data.len() as u64,
+                mtime: 132_000_000_000_000_000,
+                attrs: 0x20,
+            })
+            .collect();
+        let p = t.path(name);
+        let options = PackOptions {
+            format: format_of_name(name).unwrap(),
+            level: Level::Fast,
+            password: key.map(crate::archive::Password::new),
+        };
+        write_stream(
+            &wp(&p),
+            &items,
+            &options,
+            &Control::default(),
+            &Counters::default(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(t.path("made")).unwrap();
+        p
+    }
+
+    /// Everything the panel shows in the archive: `path = data`, or `path\` for a folder.
+    fn held(p: &Path, key: Option<&str>) -> Vec<String> {
+        let key = key.map(crate::archive::Password::new);
+        let no = AtomicBool::new(false);
+        let ix = crate::archive::index::build_index(&wp(p), key.as_ref(), &no).unwrap();
+        let mut out = Vec::new();
+        let mut folders = vec![String::new()];
+        while let Some(f) = folders.pop() {
+            for e in ix.list(&wide(&f)).unwrap_or_default().iter() {
+                let name = String::from_utf16_lossy(&e.entry.name);
+                let inner = format!("{f}{}{name}", if f.is_empty() { "" } else { "\\" });
+                if e.entry.is_dir() {
+                    out.push(format!("{inner}\\"));
+                    folders.push(inner);
+                    continue;
+                }
+                let dst = p.with_file_name("held.tmp");
+                crate::archive::extract::extract_entry_with(
+                    &wp(p),
+                    &ix,
+                    &wide(&inner),
+                    &wp(&dst),
+                    &Control::default(),
+                    &Counters::default(),
+                    &Default::default(),
+                    key.as_ref(),
+                )
+                .unwrap();
+                let data = std::fs::read(&dst).unwrap();
+                std::fs::remove_file(&dst).unwrap();
+                out.push(format!("{inner} = {}", String::from_utf8_lossy(&data)));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn within(mut spec: JobSpec) -> JobSpec {
+        spec.source_archive = spec.target_archive.clone();
+        spec
+    }
+
+    fn edit(p: &Path, changes: Vec<crate::archive::change::Change>) -> JobSpec {
+        let mut spec = into_zip(Vec::new(), p, "", Kind::Copy);
+        spec.target_archive = None;
+        spec.archive_edit = Some(ArchiveEdit {
+            archive: wp(p),
+            changes,
+        });
+        spec
+    }
+
+    fn done(out: &Outcome) {
+        assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+        assert!(out.summary.failed.is_empty(), "{:?}", out.summary);
+    }
+
+    #[test]
+    fn copy_into_7z_and_tar_asks_about_what_is_there() {
+        for name in WRITABLE {
+            for (answer, expected) in [
+                (
+                    ConflictAnswer::Overwrite,
+                    ["d\\", "d\\x.txt = new", "d\\y.txt = y", "t.txt = t"].as_slice(),
+                ),
+                (
+                    ConflictAnswer::Skip,
+                    &["d\\", "d\\x.txt = old", "d\\y.txt = y", "t.txt = t"],
+                ),
+                (
+                    ConflictAnswer::Rename,
+                    &[
+                        "d\\",
+                        "d\\x (2).txt = new",
+                        "d\\x.txt = old",
+                        "d\\y.txt = y",
+                        "t.txt = t",
+                    ],
+                ),
+            ] {
+                let t = Tmp::new("aw_in");
+                let p = archive_with(&t, name, &[("d\\x.txt", "old"), ("t.txt", "t")], None);
+                t.file("src\\d\\x.txt", b"new");
+                t.file("src\\d\\y.txt", b"y");
+                let spec = into_zip(vec![t.w("src\\d")], &p, "", Kind::Copy);
+                let out = run(spec, |h, ev| {
+                    assert!(matches!(ev, JobEvent::Conflict(_)), "{ev:?}");
+                    h.answer_conflict(answer);
+                });
+                done(&out);
+                assert_eq!(out.conflicts.len(), 1);
+                assert_eq!(held(&p, None), expected, "{name} {answer:?}");
+                assert_eq!(all_names(&t.path("")).len(), 5, "no file left behind");
+            }
+        }
+    }
+
+    #[test]
+    fn move_into_7z_and_tar_deletes_the_sources_only_when_written() {
+        for name in WRITABLE {
+            let t = Tmp::new("aw_move_in");
+            let p = archive_with(&t, name, &[("x", "x")], None);
+            let src = t.file("src\\a.txt", b"aaa");
+            crate::archive::extract::tests_set_attributes(&p, 1);
+            let spec = into_zip(vec![wp(&src)], &p, "", Kind::Move);
+            let out = run(spec.clone(), |h, ev| {
+                if let JobEvent::Error(e) = ev {
+                    assert_eq!(e.hresult, crate::archive::E_FILE_READ_ONLY);
+                    h.answer_error(ErrorAnswer::Skip);
+                }
+            });
+            assert_eq!(out.summary.state, JobState::Failed);
+            assert!(src.exists(), "{name}: nothing written, nothing deleted");
+            crate::archive::extract::tests_set_attributes(&p, 0x80);
+            done(&run(spec, no_questions));
+            assert!(!src.exists());
+            assert_eq!(held(&p, None), ["a.txt = aaa", "x = x"]);
+        }
+    }
+
+    #[test]
+    fn copy_and_move_within_7z_and_tar() {
+        for name in WRITABLE {
+            let t = Tmp::new("aw_within");
+            let entries = [("d\\", ""), ("d\\x", "x"), ("e\\", ""), ("m", "m")];
+            let p = archive_with(&t, name, &entries, None);
+            let of = |inner| vec![in_zip(&p, inner)];
+            done(&run(
+                within(into_zip(of("d"), &p, "e", Kind::Copy)),
+                no_questions,
+            ));
+            done(&run(
+                within(into_zip(of("m"), &p, "d", Kind::Move)),
+                no_questions,
+            ));
+            done(&run(
+                within(into_zip(of("d"), &p, "e\\d", Kind::Move)),
+                no_questions,
+            ));
+            assert_eq!(
+                held(&p, None),
+                [
+                    "e\\",
+                    "e\\d\\",
+                    "e\\d\\d\\",
+                    "e\\d\\d\\m = m",
+                    "e\\d\\d\\x = x",
+                    "e\\d\\x = x"
+                ],
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn move_out_of_7z_and_tar_removes_what_came_out() {
+        for name in WRITABLE {
+            let t = Tmp::new("aw_out");
+            let entries = [
+                ("d\\", ""),
+                ("d\\x", "x"),
+                ("d\\y", "y"),
+                ("a", "a"),
+                ("b", "b"),
+            ];
+            let p = archive_with(&t, name, &entries, None);
+            t.dir("dst");
+            t.file("dst\\a", b"kept");
+            let mut spec = archive_spec(&p, &["d", "a"], t.w("dst"), OverwriteMode::SkipAll);
+            spec.kind = Kind::Move;
+            let out = run(spec, no_questions);
+            assert_eq!(out.summary.state, JobState::Done, "{:?}", out.summary);
+            assert!(out.summary.kept_in_archive.is_empty());
+            assert_eq!(held(&p, None), ["a = a", "b = b"], "{name}");
+            assert_eq!(std::fs::read(t.path("dst\\d\\y")).unwrap(), b"y");
+            assert_eq!(std::fs::read(t.path("dst\\a")).unwrap(), b"kept");
+        }
+    }
+
+    /// A tar with a folder `d` holding a file, and an entry of `kind`.
+    fn tar_with(p: &Path, kind: tar::EntryType) {
+        let mut b = tar::Builder::new(std::fs::File::create(p).unwrap());
+        let mut h = tar::Header::new_ustar();
+        h.set_size(1);
+        b.append_data(&mut h, "d/x", &b"x"[..]).unwrap();
+        let mut h = tar::Header::new_ustar();
+        h.set_entry_type(kind);
+        h.set_size(0);
+        if kind == tar::EntryType::Symlink {
+            h.set_link_name("x").unwrap();
+        }
+        b.append_data(&mut h, "d/other", &[][..]).unwrap();
+        b.finish().unwrap();
+    }
+
+    fn tar_names(p: &Path) -> Vec<String> {
+        let mut a = tar::Archive::new(std::fs::File::open(p).unwrap());
+        a.entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn move_out_keeps_a_fifo_and_says_so() {
+        let t = Tmp::new("aw_fifo");
+        let p = t.path("a.tar");
+        tar_with(&p, tar::EntryType::Fifo);
+        t.dir("dst");
+        let mut spec = archive_spec(&p, &["d"], t.w("dst"), OverwriteMode::Ask);
+        spec.kind = Kind::Move;
+        let out = run(spec, no_questions);
+        done(&out);
+        assert_eq!(out.summary.kept_in_archive, [in_zip(&p, "d\\other")]);
+        assert_eq!(tar_names(&p), ["d/other"]);
+        assert!(t.path("dst\\d\\x").exists());
+    }
+
+    #[test]
+    fn move_out_leaves_a_pax_sparse_file() {
+        // The app cannot put its holes back: it says so, and the entry stays.
+        for name in ["a.tar", "a.tar.gz"] {
+            let t = Tmp::new("aw_sparse");
+            let p = t.path(name);
+            let mut b = tar::Builder::new(Vec::new());
+            let mut h = tar::Header::new_ustar();
+            h.set_size(1);
+            b.append_data(&mut h, "d/x", &b"x"[..]).unwrap();
+            let records = [
+                ("GNU.sparse.major", &b"1"[..]),
+                ("GNU.sparse.minor", b"0"),
+                ("GNU.sparse.name", b"d/big"),
+                ("GNU.sparse.realsize", b"4100"),
+            ];
+            b.append_pax_extensions(records).unwrap();
+            let mut data = b"1\n4096\n4\n".to_vec();
+            data.resize(512, 0);
+            data.extend(b"DATA");
+            let mut h = tar::Header::new_ustar();
+            h.set_size(516);
+            b.append_data(&mut h, "d/GNUSparseFile.0/big", &data[..])
+                .unwrap();
+            let tar = b.into_inner().unwrap();
+            if name == "a.tar" {
+                std::fs::write(&p, &tar).unwrap();
+            } else {
+                let f = std::fs::File::create(&p).unwrap();
+                let mut z = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+                std::io::Write::write_all(&mut z, &tar).unwrap();
+                z.finish().unwrap();
+            }
+            t.dir("dst");
+            let mut spec = archive_spec(&p, &["d"], t.w("dst"), OverwriteMode::Ask);
+            spec.kind = Kind::Move;
+            let out = run(spec, |h, ev| match ev {
+                JobEvent::Error { .. } => h.answer_error(ErrorAnswer::Skip),
+                ev => panic!("unexpected question: {ev:?}"),
+            });
+            assert!(t.path("dst\\d\\x").exists(), "{name}");
+            assert!(!t.path("dst\\d\\big").exists(), "{name}");
+            let ix = crate::archive::index::build_index(&wp(&p), None, &AtomicBool::new(false));
+            let ix = ix.unwrap();
+            assert!(
+                ix.get(&wide("d\\big")).is_some(),
+                "{name}: {:?}",
+                out.summary
+            );
+            assert!(ix.get(&wide("d\\x")).is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn move_out_leaves_a_symbolic_link() {
+        let t = Tmp::new("aw_link");
+        let p = t.path("a.tar");
+        tar_with(&p, tar::EntryType::Symlink);
+        t.dir("dst");
+        let mut spec = archive_spec(&p, &["d"], t.w("dst"), OverwriteMode::Ask);
+        spec.kind = Kind::Move;
+        let out = run(spec, no_questions);
+        assert_eq!(out.summary.links_not_copied, [in_zip(&p, "d\\other")]);
+        assert_eq!(tar_names(&p), ["d/other"]);
+    }
+
+    #[test]
+    fn two_queued_edits_both_apply() {
+        use crate::archive::change::Change;
+        for name in WRITABLE {
+            let t = Tmp::new("aw_queued");
+            let p = archive_with(&t, name, &[("a", "a"), ("b", "b")], None);
+            let src = t.file("src\\c", b"c");
+            // Both wait for this one, then run in some order.
+            let no = AtomicBool::new(false);
+            let hold = crate::archive::gate::write(&wp(&p), &no).unwrap();
+            let delete = vec![Change::Delete { inner: "a".into() }];
+            let (h1, rx1) = launch(edit(&p, delete));
+            let (h2, rx2) = launch(into_zip(vec![wp(&src)], &p, "", Kind::Copy));
+            std::thread::sleep(Duration::from_millis(50));
+            drop(hold);
+            done(&drive(&h1, &rx1, no_questions));
+            done(&drive(&h2, &rx2, no_questions));
+            assert_eq!(held(&p, None), ["b = b", "c = c"], "{name}");
+        }
+    }
+
+    /// A 7z whose file is encrypted and whose names are not.
+    fn visible_7z(t: &Tmp) -> PathBuf {
+        let p = t.path("v.7z");
+        let mut w = sevenz_rust2::ArchiveWriter::create(&p).unwrap();
+        w.set_content_methods(crate::archive::pack::methods_7z(
+            Some(&crate::archive::Password::new("k")),
+            Some(1),
+        ));
+        w.set_encrypt_header(false);
+        let entries = ["a", "b"].map(sevenz_rust2::ArchiveEntry::new_file);
+        let data = [&b"a"[..], b"b"].map(sevenz_rust2::SourceReader::new);
+        w.push_archive_entries(entries.into(), data.into()).unwrap();
+        w.finish().unwrap();
+        p
+    }
+
+    #[test]
+    fn a_wrong_password_then_retry() {
+        use crate::archive::{E_PASSWORD_REQUIRED, E_WRONG_PASSWORD_OR_DAMAGED};
+        for hidden in [false, true] {
+            for given in [None, Some("no")] {
+                let t = Tmp::new("aw_password");
+                let p = match hidden {
+                    true => archive_with(&t, "v.7z", &[("a", "a"), ("b", "b")], Some("k")),
+                    false => visible_7z(&t),
+                };
+                let src = t.file("src\\c", b"c");
+                let mut spec = into_zip(vec![wp(&src)], &p, "", Kind::Copy);
+                spec.password = given.map(crate::archive::Password::new);
+                let out = run(spec, |h, ev| {
+                    assert_eq!(h.password_archive(), Some(&wp(&p)));
+                    if let JobEvent::Error(_) = ev {
+                        let pw = crate::archive::Password::new("k");
+                        h.answer_error(ErrorAnswer::RetryWith(pw));
+                    }
+                });
+                done(&out);
+                let asked: Vec<_> = out.errors.iter().map(|e| e.hresult).collect();
+                let wanted = match given {
+                    None => E_PASSWORD_REQUIRED,
+                    Some(_) => E_WRONG_PASSWORD_OR_DAMAGED,
+                };
+                assert_eq!(asked, [wanted], "hidden: {hidden}");
+                assert_eq!(out.errors[0].detail.as_deref(), Some("v.7z"));
+                assert_eq!(held(&p, Some("k")), ["a = a", "b = b", "c = c"]);
+            }
+        }
+    }
+
+    #[test]
+    fn move_out_uses_the_password_given_while_extracting() {
+        let t = Tmp::new("aw_out_password");
+        let p = visible_7z(&t);
+        t.dir("dst");
+        let mut spec = archive_spec(&p, &["a"], t.w("dst"), OverwriteMode::Ask);
+        spec.kind = Kind::Move;
+        let out = run(spec, |h, ev| {
+            if let JobEvent::Error(_) = ev {
+                let pw = crate::archive::Password::new("k");
+                h.answer_error(ErrorAnswer::RetryWith(pw));
+            }
+        });
+        done(&out);
+        assert_eq!(out.errors.len(), 1, "asked once");
+        assert_eq!(held(&p, Some("k")), ["b = b"]);
+    }
+
+    #[test]
+    fn no_password_warning_for_7z() {
+        let t = Tmp::new("aw_overwrite");
+        let p = visible_7z(&t);
+        let src = t.file("src\\a", b"new");
+        let mut spec = into_zip(vec![wp(&src)], &p, "", Kind::Copy);
+        spec.password = Some(crate::archive::Password::new("k"));
+        spec.mode = OverwriteMode::OverwriteAll;
+        done(&run(spec, no_questions));
+        assert_eq!(held(&p, Some("k")), ["a = new", "b = b"]);
+    }
+
+    #[test]
+    fn progress_ends_at_its_total() {
+        use crate::archive::change::Change;
+        for name in WRITABLE {
+            let t = Tmp::new("aw_progress");
+            let big = "0123456789".repeat(30_000);
+            let p = archive_with(&t, name, &[("a", &big), ("b", "b")], None);
+            let src = t.file("src\\c", big.as_bytes());
+            let add = Change::AddFile {
+                inner: "c".into(),
+                source: wp(&src),
+                mtime: 0,
+                attrs: 0,
+            };
+            let delete = Change::Delete { inner: "b".into() };
+            let size = std::fs::metadata(&p).unwrap().len();
+            let (h, rx) = launch(edit(&p, vec![add, delete]));
+            done(&drive(&h, &rx, no_questions));
+            let at = h.progress();
+            assert_eq!(at.bytes_total, size + big.len() as u64);
+            // Headers of a 7z are not counted.
+            assert!(at.bytes_done + 1000 > at.bytes_total, "{name} {at:?}");
+        }
+    }
+
+    #[test]
+    fn rar_is_not_changed() {
+        use crate::archive::change::Change;
+        let t = Tmp::new("aw_rar");
+        rar_copies(&t, &["stored.rar"]);
+        let p = t.path("stored.rar");
+        let src = t.file("src\\c", b"c");
+        t.dir("dst");
+        let mut out_of = archive_spec(&p, &["x"], t.w("dst"), OverwriteMode::Ask);
+        out_of.kind = Kind::Move;
+        let mkdir = Change::AddDir { inner: "n".into() };
+        for spec in [
+            into_zip(vec![wp(&src)], &p, "", Kind::Move),
+            out_of,
+            edit(&p, vec![mkdir]),
+        ] {
+            let out = run(spec, |h, _| h.answer_error(ErrorAnswer::Skip));
+            assert_eq!(out.summary.state, JobState::Failed);
+            assert_eq!(out.summary.failed[0].1, crate::archive::E_READ_ONLY);
+        }
+        assert!(src.exists());
+        assert!(all_names(&t.path("dst")).is_empty());
     }
 }

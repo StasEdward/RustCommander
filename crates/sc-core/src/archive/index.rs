@@ -2,6 +2,8 @@
 //! parent folders synthesized, name collisions resolved, links classified. Built once per
 //! archive (see `cache`), then every folder listing is a hash lookup.
 
+use super::change::{Change, Keys};
+use super::sevenz_reader::SevenBlocks;
 use super::{E_NOT_ARCHIVE, Format, detect_by_content, names};
 use crate::entry::Entry;
 use crate::path::WPath;
@@ -29,6 +31,9 @@ pub enum Locator {
     Rar(usize),
     /// A hard link whose target is not in the archive: extracting it fails.
     Missing,
+    /// A sparse file of a tar in a PAX format: its data is packed in a way the tar reader does
+    /// not know. Extracting it fails.
+    Unsupported,
     /// A RAR member that starts or continues in a volume that is not there.
     NeedsVolume,
     /// A folder (nothing to read).
@@ -128,6 +133,8 @@ pub struct ArchiveIndex {
     pub stamp: Vec<(WPath, super::FileStamp)>,
     /// The archive's names are encrypted: listing it needs the password.
     pub headers_encrypted: bool,
+    /// The compressed blocks (7z only).
+    pub blocks: Option<SevenBlocks>,
     /// A solid archive: a file can only be read after those before it.
     pub solid: bool,
     /// The largest RAR5/7 dictionary a member uses (0 for other formats).
@@ -171,6 +178,60 @@ fn join(parent: &[u16], name: &[u16]) -> Vec<u16> {
 }
 
 impl ArchiveIndex {
+    /// Something in the archive is encrypted: its names or a file.
+    pub fn encrypted(&self) -> bool {
+        self.headers_encrypted
+            || self.blocks.as_ref().map_or_else(
+                || {
+                    self.folders
+                        .values()
+                        .any(|f| f.entries.iter().any(|e| e.encrypted))
+                },
+                |b| b.blocks.iter().any(|b| b.encrypted),
+            )
+    }
+
+    /// Making `changes` needs the archive's password: a 7z whose names are encrypted, or
+    /// one with encrypted files that gets new ones or has to unpack some. Zip and tar
+    /// never need it.
+    pub fn write_needs_password(&self, changes: &[Change]) -> bool {
+        let Some(b) = &self.blocks else {
+            return false;
+        };
+        if self.headers_encrypted {
+            return true;
+        }
+        if !self.encrypted() {
+            return false;
+        }
+        if changes.iter().any(|c| matches!(c, Change::AddFile { .. })) {
+            return true;
+        }
+        let keys = Keys::new(changes);
+        let mut dropped = vec![0u32; b.blocks.len()];
+        for (folder, f) in &self.folders {
+            for e in &f.entries {
+                let Locator::SevenZ(i) = e.locator else {
+                    continue;
+                };
+                let Some(block) = b.block_of.get(i).copied().flatten() else {
+                    continue;
+                };
+                let block = block as usize;
+                let n = String::from_utf16_lossy(&join(folder, &e.entry.name)).to_uppercase();
+                if keys.dropped(&n, false) {
+                    dropped[block] += 1;
+                } else if b.blocks[block].encrypted && keys.copied(&n) {
+                    return true;
+                }
+            }
+        }
+        b.blocks
+            .iter()
+            .zip(dropped)
+            .any(|(b, gone)| b.encrypted && gone < b.files && (gone > 0 || !b.raw))
+    }
+
     /// Entries of the folder `inner` (components joined by `\`, "" = root).
     pub fn list(&self, inner: &[u16]) -> Option<&[IndexEntry]> {
         self.folders
@@ -251,6 +312,13 @@ pub fn build_index(
     super::guarded(|| build_unguarded(path, password, cancel))
 }
 
+/// The format of the archive at `path` by its contents.
+pub(crate) fn format_of(path: &WPath) -> Option<Format> {
+    detect_by_content(path)
+        .or_else(|| super::detect_empty_tar(path))
+        .or_else(|| super::detect_sfx(path))
+}
+
 fn build_unguarded(
     path: &WPath,
     password: Option<&super::Password>,
@@ -258,10 +326,7 @@ fn build_unguarded(
 ) -> Result<ArchiveIndex, i32> {
     // Open first so a missing or locked file reports its own error, not "not an archive".
     let stamp = super::file_stamp(path)?;
-    let format = detect_by_content(path)
-        .or_else(|| super::detect_empty_tar(path))
-        .or_else(|| super::detect_sfx(path))
-        .ok_or(E_NOT_ARCHIVE)?;
+    let format = format_of(path).ok_or(E_NOT_ARCHIVE)?;
     if format == Format::Rar {
         // The parsed set is dropped here: extraction opens its own (no handle stays open).
         let (raw, info, _set) = super::rar_reader::read_rar(path, password, cancel)?;
@@ -283,10 +348,12 @@ fn build_unguarded(
         return Ok(index);
     }
     if format == Format::SevenZ {
-        let (raw, names_encrypted) = super::sevenz_reader::read_7z(path, password, cancel)?;
+        let ((raw, blocks), names_encrypted) =
+            super::sevenz_reader::read_7z(path, password, cancel)?;
         let mut index = from_raw(format, raw);
         index.stamp = vec![(path.clone(), stamp)];
         index.headers_encrypted = names_encrypted;
+        index.blocks = Some(blocks);
         return Ok(index);
     }
     let raw = match format {
@@ -308,8 +375,9 @@ struct Dir {
     meta: Option<(u64, u32)>,
     /// Locators of the explicit entries for this folder (`x/`, `X/`...).
     entries: Vec<Locator>,
-    /// Hidden `.DS_Store` files in this folder, kept only by `shown_paths`.
-    noise: Vec<Locator>,
+    /// Hidden `.DS_Store` files and special entries in this folder, kept only by
+    /// `shown_paths`.
+    noise: Vec<(String, Locator)>,
 }
 
 struct Node {
@@ -365,6 +433,7 @@ pub(crate) fn from_raw(format: Format, raw: Vec<RawEntry>) -> ArchiveIndex {
         folders,
         stamp: Vec::new(),
         headers_encrypted: false,
+        blocks: None,
         solid: false,
         max_dictionary: 0,
         volumes: Vec::new(),
@@ -372,18 +441,31 @@ pub(crate) fn from_raw(format: Format, raw: Vec<RawEntry>) -> ArchiveIndex {
     }
 }
 
-/// The inner path the listing shows for each entry of a zip (`(stored name, is a
-/// folder)`, in central directory order), upper-cased and `\`-joined; None for an entry
+/// What a stored entry is, for `shown_paths`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stored {
+    File,
+    Dir,
+    /// A device, FIFO or other entry the listing leaves out.
+    Special,
+}
+
+/// The inner path the listing shows for each entry of an archive (stored name and
+/// kind, in stored order), upper-cased and `\`-joined; None for an entry
 /// the listing leaves out. The listing renames clashing names (`x (2)`, `A (2).TXT`), so
 /// this, not the stored name, is what a path from the panel means. A hidden `.DS_Store`
-/// gets the path it would have in its folder, so it goes along with that folder.
-pub(crate) fn shown_paths(entries: &[(String, bool)]) -> Vec<Option<String>> {
+/// or special entry gets the path it would have in its folder, so it goes along with it.
+pub(crate) fn shown_paths(entries: &[(String, Stored)]) -> Vec<Option<String>> {
     let raw = entries
         .iter()
         .enumerate()
-        .map(|(i, (name, dir))| RawEntry {
+        .map(|(i, (name, kind))| RawEntry {
             name: name.clone(),
-            kind: if *dir { RawKind::Dir } else { RawKind::File },
+            kind: match kind {
+                Stored::File => RawKind::File,
+                Stored::Dir => RawKind::Dir,
+                Stored::Special => RawKind::Special,
+            },
             size: 0,
             mtime: 0,
             attrs: 0,
@@ -404,7 +486,7 @@ pub(crate) fn shown_paths(entries: &[(String, bool)]) -> Vec<Option<String>> {
 }
 
 /// The folder tree of `raw`: entries normalized, hard links resolved. With `keep_noise`,
-/// hidden `.DS_Store` files are attached to their folder (if it is listed anyway).
+/// hidden `.DS_Store` files and special entries are attached to their folder (if it is listed anyway).
 fn tree(raw: Vec<RawEntry>, keep_noise: bool) -> Dir {
     // Files by normalized path, for resolving hard links: only an archive that has one
     // needs them (tar, RAR), and they are a copy of every path.
@@ -413,13 +495,13 @@ fn tree(raw: Vec<RawEntry>, keep_noise: bool) -> Dir {
     let mut entries = Vec::with_capacity(raw.len());
     let mut noise = Vec::new();
     for r in raw {
-        if r.kind == RawKind::Special {
+        if r.kind == RawKind::Special && !keep_noise {
             continue;
         }
         let Some(comps) = names::normalize(&r.name) else {
             continue;
         };
-        if hidden_noise(&comps) {
+        if r.kind == RawKind::Special || hidden_noise(&comps) {
             if keep_noise && !comps[0].eq_ignore_ascii_case("__MACOSX") && r.kind != RawKind::Dir {
                 noise.push((comps, r.locator));
             }
@@ -480,7 +562,7 @@ fn tree(raw: Vec<RawEntry>, keep_noise: bool) -> Dir {
             };
             dir = sub;
         }
-        dir.noise.push(locator);
+        dir.noise.push((comps[comps.len() - 1].clone(), locator));
     }
     root
 }
@@ -544,9 +626,9 @@ fn emit(
     let mut list = Vec::new();
     let mut newest = 0;
     if let Some(s) = shown.as_deref_mut() {
-        let ds_store: Vec<u16> = ".DS_Store".encode_utf16().collect();
-        for l in &dir.noise {
-            s.insert(*l, join(path, &ds_store));
+        for (name, l) in &dir.noise {
+            let name: Vec<u16> = name.encode_utf16().collect();
+            s.insert(*l, join(path, &name));
         }
     }
     for node in &dir.children {
@@ -782,6 +864,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_special_entry_has_a_path_but_makes_no_folder() {
+        let of = |entries: &[(&str, Stored)]| {
+            let v: Vec<(String, Stored)> =
+                entries.iter().map(|(n, k)| (n.to_string(), *k)).collect();
+            shown_paths(&v)
+        };
+        let got = of(&[
+            ("d/a.txt", Stored::File),
+            ("d/fifo", Stored::Special),
+            ("e/dev", Stored::Special),
+            ("top", Stored::Special),
+        ]);
+        let want = [Some("D\\A.TXT"), Some("D\\FIFO"), None, Some("TOP")];
+        assert_eq!(got, want.map(|w| w.map(String::from)));
+    }
+
+    #[test]
     fn many_identical_names_stay_fast() {
         // Each duplicate used to probe " (2)", " (3)"... from the start: quadratic.
         let n = 20_000;
@@ -1010,6 +1109,22 @@ pub(crate) mod tests {
                 .map(|(p, _)| String::from_utf16_lossy(p))
                 .collect();
             assert_eq!(sub, ["a", "a\\b", "a\\b\\c.txt"], "{fmt:?}");
+        }
+    }
+
+    #[test]
+    fn a_tar_of_several_streams_lists_whole() {
+        use crate::archive::streams::tests::{COMPRESSED, packed};
+        let t = TempDir::new("streams");
+        let tarb = tar_tree();
+        for f in COMPRESSED {
+            let mut file = packed(&tarb[..700], f);
+            file.extend(packed(&tarb[700..], f));
+            let p = t.file("s.bin");
+            std::fs::write(&p, file).unwrap();
+            let ix = index_of(&p);
+            assert_eq!(ix.format, f);
+            assert_eq!(names_of(&ix, ""), ["a", "d.txt", "e"], "{f:?}");
         }
     }
 

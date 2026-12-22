@@ -144,7 +144,7 @@ const WM_APP_INLINE_END: u32 = WM_APP + 8;
 const WM_APP_COPY_EVENT: u32 = WM_APP + 9;
 /// A file opened from an archive has been extracted (see `archive_temp`).
 const WM_APP_EXTRACTED: u32 = WM_APP + 10;
-/// The editor of a file edited from a zip ended, or its Done box was closed (wparam:
+/// The editor of a file edited from an archive ended, or its Done box was closed (wparam:
 /// session id; lparam: `edit_session::Exit`).
 const WM_APP_EDIT_DONE: u32 = WM_APP + 11;
 /// Folder compare / synchronization results are waiting in `cmp_rx`.
@@ -268,47 +268,59 @@ fn inner_join(loc: &ArchiveLoc, name: &[u16]) -> String {
     inner
 }
 
-/// F8 inside a zip: folders go with everything below them.
-fn zip_changes_for_delete(
+/// Why an archive cannot be changed: RAR, unless it is not `read` yet.
+fn not_writable(read: bool) -> &'static str {
+    if read {
+        "RAR archives are read-only"
+    } else {
+        "The archive is still being read"
+    }
+}
+
+/// F8 inside an archive: folders go with everything below them.
+fn archive_changes_for_delete(
     loc: &ArchiveLoc,
     names: &[Vec<u16>],
     index: &sc_core::archive::ArchiveIndex,
-) -> Vec<sc_core::archive::zip_write::ZipChange> {
-    use sc_core::archive::zip_write::ZipChange;
+) -> Vec<sc_core::archive::change::Change> {
+    use sc_core::archive::change::Change;
     names
         .iter()
         .map(|n| {
             let inner = inner_join(loc, n);
             let w: Vec<u16> = inner.encode_utf16().collect();
             if index.get(&w).is_some_and(|e| e.entry.is_dir()) {
-                ZipChange::DeleteTree { inner }
+                Change::DeleteTree {
+                    inner,
+                    keep_special: false,
+                }
             } else {
-                ZipChange::Delete { inner }
+                Change::Delete { inner }
             }
         })
         .collect()
 }
 
-/// Rename inside a zip (a folder renames everything below it).
+/// Rename inside an archive (a folder renames everything below it).
 fn rename_change(
     loc: &ArchiveLoc,
     old: &[u16],
     new: &str,
     is_dir: bool,
-) -> sc_core::archive::zip_write::ZipChange {
-    use sc_core::archive::zip_write::ZipChange;
+) -> sc_core::archive::change::Change {
+    use sc_core::archive::change::Change;
     let from = inner_join(loc, old);
     let to = inner_join(loc, &new.encode_utf16().collect::<Vec<u16>>());
     if is_dir {
-        ZipChange::RenameTree { from, to }
+        Change::RenameTree { from, to }
     } else {
-        ZipChange::Rename { from, to }
+        Change::Rename { from, to }
     }
 }
 
-/// Renaming `old` to `new` in the zip folder `loc` would land on another entry (names
+/// Renaming `old` to `new` in the archive folder `loc` would land on another entry (names
 /// match case-insensitively, as in the panel); a change of case of `old` itself is fine.
-fn zip_rename_clash(
+fn archive_rename_clash(
     loc: &ArchiveLoc,
     ix: &sc_core::archive::ArchiveIndex,
     old: &[u16],
@@ -319,10 +331,6 @@ fn zip_rename_clash(
         .encode_utf16()
         .collect();
     !same_entry && ix.get(&target).is_some()
-}
-
-fn only_zip_text() -> String {
-    "Only zip archives can be changed".to_string()
 }
 
 /// What a tab inside an archive is saved as: inside an archive with encrypted names, the
@@ -755,7 +763,7 @@ struct MainWindow {
     /// Shell operations (`IFileOperation`: F8, rename, F7, copies handed to Windows) not
     /// finished yet. They run on their own threads, which end with the process.
     shell_ops: Cell<usize>,
-    /// Files edited (F4) from zip archives, to be offered for saving back.
+    /// Files edited (F4) from archives, to be offered for saving back.
     edit_sessions: RefCell<Vec<Session>>,
     next_edit: Cell<u64>,
     /// "Update and exit": close once the update jobs have finished.
@@ -915,9 +923,9 @@ struct InlineRename {
     name: Vec<u16>,
     leaf_start: usize,
     old: String,
-    /// The panel showed a zip when the box opened: the rename is an archive edit. Kept so
+    /// The panel showed an archive when the box opened: the rename is an archive edit. Kept so
     /// that a box ending after a tab switch never renames in another place.
-    in_zip: bool,
+    in_archive: bool,
 }
 
 pub fn run() -> Result<()> {
@@ -2861,13 +2869,16 @@ impl MainWindow {
         remember_in(&mut known, archive, &|a| in_use.contains(a));
     }
 
-    /// The zip archive panel `idx` shows, with its index; None outside archives and for
-    /// other formats.
-    fn zip_panel(&self, idx: usize) -> Option<(ArchiveLoc, Arc<sc_core::archive::ArchiveIndex>)> {
+    /// The archive panel `idx` shows, with its index; None outside archives, for one that
+    /// cannot be changed (RAR), and until it is read.
+    fn writable_panel(
+        &self,
+        idx: usize,
+    ) -> Option<(ArchiveLoc, Arc<sc_core::archive::ArchiveIndex>)> {
         let st = self.panels[idx].st();
         let loc = st.archive.clone()?;
         let ix = st.archive_index.clone()?;
-        (ix.format == sc_core::archive::Format::Zip).then_some((loc, ix))
+        sc_core::archive::write::is_writable(ix.format).then_some((loc, ix))
     }
 
     /// `p` is an archive's root or a folder inside it, as far as an index already read
@@ -2886,32 +2897,57 @@ impl MainWindow {
             .is_some_and(|ix| ix.get(&loc.inner).is_some_and(|e| e.entry.is_dir()))
     }
 
-    /// Inside an archive that is not a zip: says so and returns true (nothing is changed).
-    fn refuse_unless_zip(&self, idx: usize) -> bool {
+    /// Inside an archive that cannot be changed: says so and returns true (nothing is changed).
+    fn refuse_unless_writable(&self, idx: usize) -> bool {
         if self.refuse_in_network(idx) {
             return true;
         }
-        if self.panels[idx].st().archive.is_none() || self.zip_panel(idx).is_some() {
+        if self.panels[idx].st().archive.is_none() || self.writable_panel(idx).is_some() {
             return false;
         }
-        self.set_error(idx, only_zip_text());
+        self.set_error(idx, self.not_writable_text(idx));
         true
     }
 
-    /// Runs `changes` on the zip panel `idx` shows, as a job (progress window, waits for
+    /// Why the archive panel `idx` shows cannot be changed.
+    fn not_writable_text(&self, idx: usize) -> String {
+        not_writable(self.panels[idx].st().archive_index.is_some()).to_string()
+    }
+
+    /// The password for writing into `archive`: the one known, else asked for if the change
+    /// `needs` it (as far as an index already read tells; the job asks otherwise). None
+    /// when the user cancelled the question.
+    fn password_for_write(
+        &self,
+        archive: &WPath,
+        needs: &dyn Fn(&sc_core::archive::ArchiveIndex) -> bool,
+    ) -> Option<Option<sc_core::archive::Password>> {
+        let known = self.password_for(archive);
+        if known.is_none()
+            && sc_core::archive::cached_index(archive, None).is_some_and(|ix| needs(&ix))
+            && !self.ask_password(archive, false)
+        {
+            return None;
+        }
+        Some(self.password_for(archive))
+    }
+
+    /// Runs `changes` on the archive panel `idx` shows, as a job (progress window, waits for
     /// other work on the archive).
     fn start_archive_edit(
         &self,
         idx: usize,
         loc: &ArchiveLoc,
-        changes: Vec<sc_core::archive::zip_write::ZipChange>,
+        changes: Vec<sc_core::archive::change::Change>,
     ) -> Option<u64> {
+        let password =
+            self.password_for_write(&loc.archive, &|ix| ix.write_needs_password(&changes))?;
         let base = self.panels[idx].st().model.path().cloned()?;
         let spec = JobSpec {
             kind: Kind::Copy,
             sources: Vec::new(),
             source_archive: None,
-            password: None,
+            password,
             target_archive: None,
             remote: None,
             pack: None,
@@ -3240,9 +3276,10 @@ impl MainWindow {
         }
     }
 
-    /// F4 on a file in a zip: starts the editor through an edit session, so a changed copy
-    /// is offered to be saved back. False when the panel is not in a zip.
-    fn edit_from_zip(
+    /// F4 on a file in an archive: starts the editor through an edit session, so a changed copy
+    /// is offered to be saved back. False when the panel is not in an
+    /// archive that can be changed.
+    fn edit_from_archive(
         &self,
         idx: usize,
         editor: &str,
@@ -3250,7 +3287,7 @@ impl MainWindow {
         dir: Option<WPath>,
         inner: &[u16],
     ) -> bool {
-        let Some((loc, index)) = self.zip_panel(idx) else {
+        let Some((loc, index)) = self.writable_panel(idx) else {
             return false;
         };
         let temp = std::path::PathBuf::from(path.to_string());
@@ -3273,7 +3310,9 @@ impl MainWindow {
             temp,
             file_stamp,
             archive_stamp,
-            encrypted: index.get(inner).is_some_and(|e| e.encrypted),
+            encrypted: index
+                .get(inner)
+                .is_some_and(|e| edit_session::saved_plain(index.format, e.encrypted)),
             state: EditState::Editing,
         });
         let hwnd_raw = self.hwnd().0 as isize;
@@ -3375,7 +3414,7 @@ impl MainWindow {
     /// Starts the job that puts session `id`'s temp copy into its archive. False when it
     /// could not be started (the session stays Changed).
     fn save_edit(&self, id: u64) -> bool {
-        use sc_core::archive::zip_write::ZipChange;
+        use sc_core::archive::change::Change;
         use std::os::windows::fs::MetadataExt;
         let (idx, loc, change) = {
             let sessions = self.edit_sessions.borrow();
@@ -3393,7 +3432,7 @@ impl MainWindow {
                 archive: s.archive.clone(),
                 inner: Vec::new(),
             };
-            let change = ZipChange::AddFile {
+            let change = Change::AddFile {
                 inner: String::from_utf16_lossy(&s.inner),
                 source,
                 mtime: md.last_write_time(),
@@ -3402,7 +3441,7 @@ impl MainWindow {
             (s.panel, loc, change)
         };
         let job = if loc.archive.is_remote() {
-            let ZipChange::AddFile { source, .. } = &change else {
+            let Change::AddFile { source, .. } = &change else {
                 return false;
             };
             self.save_to_server(idx, source, &loc.archive)
@@ -3891,7 +3930,7 @@ impl MainWindow {
                     if self.edit_from_server(idx, &editor, &path, dir.clone(), &done.inner) {
                         continue;
                     }
-                    if !self.edit_from_zip(idx, &editor, &path, dir.clone(), &done.inner) {
+                    if !self.edit_from_archive(idx, &editor, &path, dir.clone(), &done.inner) {
                         run_program(editor, format!("\"{path}\""), dir);
                         self.set_error(idx, "Edited copy is not saved into the archive".into());
                     }
@@ -5922,8 +5961,8 @@ impl MainWindow {
             listed,
             hold,
         } = items;
-        if is_move && in_archive.is_some() && self.zip_panel(idx).is_none() {
-            self.set_error(idx, only_zip_text());
+        if is_move && in_archive.is_some() && self.writable_panel(idx).is_none() {
+            self.set_error(idx, self.not_writable_text(idx));
             return false;
         }
         let other = default_target
@@ -5969,8 +6008,8 @@ impl MainWindow {
             && !base.is_remote()
             && let Some(new_name) = copy_dialog::case_only_rename(&choice.target, &names)
         {
-            // Inside a zip it is an archive edit; the shell would get a path into the zip.
-            if let Some((loc, ix)) = self.zip_panel(idx) {
+            // Inside an archive it is an archive edit; the shell would get a path into it.
+            if let Some((loc, ix)) = self.writable_panel(idx) {
                 let old = &names[0];
                 let old_inner: Vec<u16> = inner_join(&loc, old).encode_utf16().collect();
                 let is_dir = ix.get(&old_inner).is_some_and(|e| e.entry.is_dir());
@@ -5998,7 +6037,7 @@ impl MainWindow {
                 return false;
             }
         };
-        // Into an archive: zip only (the job refuses others), never from another archive.
+        // Into an archive (the job refuses RAR), never from another archive.
         let target_dir = target.folder();
         let target_archive = self.archive_location(&target_dir).map(|l| l.archive);
         let connection = match self.copy_connection(&sources, &target_dir) {
@@ -6050,9 +6089,20 @@ impl MainWindow {
                 return false;
             }
         }
-        let password = in_archive
-            .as_ref()
-            .and_then(|l| self.password_for(&l.archive));
+        let password = match (&in_archive, &target_archive) {
+            (Some(l), _) => self.password_for(&l.archive),
+            // Files added to an encrypted 7z are encrypted; a zip takes them as they are.
+            (None, Some(a)) => {
+                let needs = |ix: &sc_core::archive::ArchiveIndex| {
+                    ix.format == sc_core::archive::Format::SevenZ && ix.encrypted()
+                };
+                match self.password_for_write(a, &needs) {
+                    Some(p) => p,
+                    None => return false,
+                }
+            }
+            (None, None) => None,
+        };
         // The engine creates a missing target folder on its own thread.
         let spec = JobSpec {
             kind: if is_move { Kind::Move } else { Kind::Copy },
@@ -6381,7 +6431,7 @@ impl MainWindow {
     /// cursor in place (TC style). The box covers the name and extension columns and
     /// starts with the name without its extension selected.
     fn rename(&self, idx: usize) {
-        if self.refuse_unless_zip(idx) {
+        if self.refuse_unless_writable(idx) {
             return;
         }
         // Only one box at a time: a box still open elsewhere is accepted first.
@@ -6458,7 +6508,7 @@ impl MainWindow {
                     name,
                     leaf_start,
                     old,
-                    in_zip: self.zip_panel(idx).is_some(),
+                    in_archive: self.writable_panel(idx).is_some(),
                 });
             }
             Err(e) => self.set_error(idx, format!("Rename: {}", e.message().trim_end())),
@@ -6498,8 +6548,8 @@ impl MainWindow {
             return;
         }
         let shown = self.panels[r.panel].st().model.path().cloned();
-        let zip = self.zip_panel(r.panel);
-        if !rename_applies(shown.as_ref(), &r.base) || zip.is_some() != r.in_zip {
+        let archive = self.writable_panel(r.panel);
+        if !rename_applies(shown.as_ref(), &r.base) || archive.is_some() != r.in_archive {
             self.set_error(
                 r.panel,
                 "Rename: not done, the panel shows another folder now".to_string(),
@@ -6507,10 +6557,10 @@ impl MainWindow {
             return;
         }
         let new_w: Vec<u16> = new.encode_utf16().collect();
-        if let Some((loc, ix)) = zip {
+        if let Some((loc, ix)) = archive {
             let old_inner: Vec<u16> = inner_join(&loc, &r.name).encode_utf16().collect();
             let is_dir = ix.get(&old_inner).is_some_and(|e| e.entry.is_dir());
-            if zip_rename_clash(&loc, &ix, &r.name, new) {
+            if archive_rename_clash(&loc, &ix, &r.name, new) {
                 self.set_error(r.panel, format!("Rename: {new} already exists"));
                 return;
             }
@@ -6728,13 +6778,13 @@ impl MainWindow {
             return None;
         }
         let st = self.panels[idx].try_st()?;
-        // Inside an archive only zips can be renamed; elsewhere the click stays a click (no
+        // In a RAR nothing can be renamed: the click stays a click (no
         // "read-only" message for something the user did not ask for).
         let writable = st.archive.is_none()
             || st
                 .archive_index
                 .as_ref()
-                .is_some_and(|ix| ix.format == sc_core::archive::Format::Zip);
+                .is_some_and(|ix| sc_core::archive::write::is_writable(ix.format));
         (writable && matches!(st.model.row(row), Some(Row::Entry(..)))).then_some(row)
     }
 
@@ -6808,14 +6858,14 @@ impl MainWindow {
 
     /// F7: new folder in the active panel.
     fn new_folder(&self, idx: usize) {
-        if self.refuse_unless_zip(idx) {
+        if self.refuse_unless_writable(idx) {
             return;
         }
         if self.remote_place(idx).is_some() {
             self.new_folder_on_server(idx);
             return;
         }
-        if let Some((loc, _)) = self.zip_panel(idx) {
+        if let Some((loc, ix)) = self.writable_panel(idx) {
             let Some(name) = self.ask("New folder", "Folder name:", "", None) else {
                 return;
             };
@@ -6825,10 +6875,17 @@ impl MainWindow {
                 return;
             }
             let inner = inner_join(&loc, &name.encode_utf16().collect::<Vec<u16>>());
+            if ix
+                .get(&inner.encode_utf16().collect::<Vec<u16>>())
+                .is_some()
+            {
+                self.set_error(idx, format!("New folder: \"{name}\" already exists"));
+                return;
+            }
             self.start_archive_edit(
                 idx,
                 &loc,
-                vec![sc_core::archive::zip_write::ZipChange::AddDir { inner }],
+                vec![sc_core::archive::change::Change::AddDir { inner }],
             );
             return;
         }
@@ -6858,14 +6915,14 @@ impl MainWindow {
     /// F8 / Del: to the Recycle Bin after our confirmation. Shift: permanently (the
     /// shell asks for confirmation itself).
     fn delete(&self, idx: usize, permanent: bool) {
-        if self.refuse_unless_zip(idx) {
+        if self.refuse_unless_writable(idx) {
             return;
         }
         if self.remote_place(idx).is_some() {
             self.delete_on_server(idx);
             return;
         }
-        if let Some((loc, ix)) = self.zip_panel(idx) {
+        if let Some((loc, ix)) = self.writable_panel(idx) {
             let Some((_, names)) = self.selection(idx) else {
                 return;
             };
@@ -6884,7 +6941,7 @@ impl MainWindow {
                 )
             };
             if answer == IDOK {
-                self.start_archive_edit(idx, &loc, zip_changes_for_delete(&loc, &names, &ix));
+                self.start_archive_edit(idx, &loc, archive_changes_for_delete(&loc, &names, &ix));
             }
             return;
         }
@@ -8577,9 +8634,7 @@ fn sync_nothing_text(d: &TreeDiff) -> String {
 
 /// The status text for a writing command refused inside an archive.
 fn read_only_text() -> String {
-    sc_core::archive::error_text(sc_core::archive::E_READ_ONLY)
-        .unwrap_or("Archives are read-only")
-        .to_string()
+    "Archives are read-only".to_string()
 }
 
 /// Lists a folder inside an archive on a worker thread: the archive's index (cached) gives
@@ -9815,7 +9870,7 @@ mod tests {
     }
 
     #[test]
-    fn zip_rename_onto_existing_name_is_a_clash() {
+    fn archive_rename_onto_existing_name_is_a_clash() {
         let loc = ArchiveLoc {
             archive: WPath::parse(r"C:\a.zip").unwrap(),
             inner: "sub".encode_utf16().collect(),
@@ -9826,22 +9881,22 @@ mod tests {
             ("sub/d/", true),
         ]);
         let f: Vec<u16> = "f.txt".encode_utf16().collect();
-        assert!(zip_rename_clash(&loc, &ix, &f, "b.txt"), "exact name");
+        assert!(archive_rename_clash(&loc, &ix, &f, "b.txt"), "exact name");
         assert!(
-            zip_rename_clash(&loc, &ix, &f, "B.TXT"),
+            archive_rename_clash(&loc, &ix, &f, "B.TXT"),
             "same name in another case"
         );
-        assert!(zip_rename_clash(&loc, &ix, &f, "d"), "a folder");
+        assert!(archive_rename_clash(&loc, &ix, &f, "d"), "a folder");
         assert!(
-            !zip_rename_clash(&loc, &ix, &f, "F.TXT"),
+            !archive_rename_clash(&loc, &ix, &f, "F.TXT"),
             "only its own case changes"
         );
-        assert!(!zip_rename_clash(&loc, &ix, &f, "g.txt"));
+        assert!(!archive_rename_clash(&loc, &ix, &f, "g.txt"));
     }
 
     #[test]
-    fn zip_delete_and_rename_changes() {
-        use sc_core::archive::zip_write::ZipChange;
+    fn archive_delete_and_rename_changes() {
+        use sc_core::archive::change::Change;
         let loc = ArchiveLoc {
             archive: WPath::parse(r"C:\a.zip").unwrap(),
             inner: "sub".encode_utf16().collect(),
@@ -9853,13 +9908,14 @@ mod tests {
             .map(|n| n.encode_utf16().collect())
             .collect();
         assert_eq!(
-            zip_changes_for_delete(&loc, &names, &ix),
+            archive_changes_for_delete(&loc, &names, &ix),
             vec![
-                ZipChange::Delete {
+                Change::Delete {
                     inner: r"sub\f.txt".into()
                 },
-                ZipChange::DeleteTree {
-                    inner: r"sub\d".into()
+                Change::DeleteTree {
+                    inner: r"sub\d".into(),
+                    keep_special: false
                 },
             ]
         );
@@ -9870,7 +9926,7 @@ mod tests {
                 "g.txt",
                 false
             ),
-            ZipChange::Rename {
+            Change::Rename {
                 from: r"sub\f.txt".into(),
                 to: r"sub\g.txt".into()
             }
@@ -9881,7 +9937,7 @@ mod tests {
         };
         assert_eq!(
             rename_change(&root, &"d".encode_utf16().collect::<Vec<u16>>(), "e", true),
-            ZipChange::RenameTree {
+            Change::RenameTree {
                 from: "d".into(),
                 to: "e".into()
             }

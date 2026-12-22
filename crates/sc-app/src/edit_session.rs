@@ -1,4 +1,4 @@
-//! F4 on a file inside a zip: the editor is started with a process handle, and when it
+//! F4 on a file inside an archive: the editor is started with a process handle, and when it
 //! ends (or, for editors that hand the file to another window and end at once, when the
 //! user clicks Done) a changed temp copy is offered to be saved back into the archive.
 
@@ -85,6 +85,12 @@ pub fn changed(s: &Session, now: Option<Stamp>) -> bool {
 
 fn leaf(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+/// Saving a file back leaves it without the password it had: in a zip. A 7z encrypts the new
+/// version again.
+pub fn saved_plain(format: sc_core::archive::Format, encrypted: bool) -> bool {
+    encrypted && format == sc_core::archive::Format::Zip
 }
 
 /// "Update f.txt in a.zip?" with what the user should know before answering.
@@ -301,6 +307,14 @@ mod tests {
         assert!(q.contains("The archive changed on disk since the file was opened."));
         s.encrypted = true;
         assert!(question(&s, false).contains("without a password"));
+    }
+
+    #[test]
+    fn a_7z_question_has_no_password_warning() {
+        use sc_core::archive::Format;
+        assert!(saved_plain(Format::Zip, true));
+        assert!(!saved_plain(Format::Zip, false));
+        assert!(!saved_plain(Format::SevenZ, true));
     }
 
     #[test]
