@@ -280,7 +280,10 @@ impl Speed {
 /// "Overwrite all older" meeting targets that are not older) do not keep it: they are in
 /// the summary only when it is shown for another reason.
 pub(crate) fn needs_summary(s: &Summary) -> bool {
-    s.state == JobState::Failed || !s.failed.is_empty() || !s.links_not_copied.is_empty()
+    s.state == JobState::Failed
+        || !s.failed.is_empty()
+        || !s.links_not_copied.is_empty()
+        || !s.kept_in_archive.is_empty()
 }
 
 fn plural(n: u64, one: &str, many: &str) -> String {
@@ -338,6 +341,10 @@ pub(crate) fn summary_text(kind: Kind, s: &Summary, msg: &dyn Fn(i32) -> String)
     group(
         "Links not copied",
         s.links_not_copied.iter().map(WPath::to_string).collect(),
+    );
+    group(
+        "Left in the archive (special files)",
+        s.kept_in_archive.iter().map(WPath::to_string).collect(),
     );
     group(
         "Handed to Windows copy",
@@ -1545,7 +1552,7 @@ unsafe fn question_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: L
                 let dark = unsafe { &*st.dark };
                 let wrong = e.hresult != sc_core::archive::E_PASSWORD_REQUIRED;
                 crate::dialog::password(dlg, dark, st.colors, &name, wrong).map(|password| {
-                    if let Some(archive) = st.job.source_archive() {
+                    if let Some(archive) = st.job.password_archive() {
                         crate::archive_temp::hand_over_password(archive.clone(), password.clone());
                     }
                     st.job.answer_error(ErrorAnswer::RetryWith(password))
@@ -1679,6 +1686,7 @@ mod tests {
             skipped: Vec::new(),
             failed: Vec::new(),
             links_not_copied: Vec::new(),
+            kept_in_archive: Vec::new(),
             windows_copy: Vec::new(),
         }
     }
@@ -1812,6 +1820,7 @@ mod tests {
         for f in [
             |s: &mut Summary| s.failed.push((wp(r"C:\a"), 5)),
             |s: &mut Summary| s.links_not_copied.push(wp(r"C:\a")),
+            |s: &mut Summary| s.kept_in_archive.push(wp(r"C:\a")),
         ] {
             let mut s = summary(JobState::Done);
             f(&mut s);
@@ -1827,6 +1836,7 @@ mod tests {
         }
         s.failed.push((wp(r"C:\d\f.txt"), 0x8007_0005u32 as i32));
         s.links_not_copied.push(wp(r"C:\d\link"));
+        s.kept_in_archive.push(wp(r"C:\a.tar\d\fifo"));
         let text = summary_text(Kind::Move, &s, &|hr| format!("hr {:X}", hr as u32));
         let lines: Vec<&str> = text.split("\r\n").collect();
         assert_eq!(lines[0], "Moved 3 files.");
@@ -1838,7 +1848,9 @@ mod tests {
         assert_eq!(lines[9], r"    C:\d\f.txt — hr 80070005");
         assert_eq!(lines[10], "Links not copied: 1");
         assert_eq!(lines[11], r"    C:\d\link");
-        assert_eq!(lines.len(), 12);
+        assert_eq!(lines[12], "Left in the archive (special files): 1");
+        assert_eq!(lines[13], r"    C:\a.tar\d\fifo");
+        assert_eq!(lines.len(), 14);
         let mut one = summary(JobState::Cancelled);
         one.files_copied = 1;
         assert_eq!(

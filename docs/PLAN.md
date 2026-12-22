@@ -220,7 +220,10 @@ Each milestone ends with a release build, size measurement, and the acceptance c
   Design: `docs/superpowers/specs/2026-12-08-zip-write-design.md`.
 - RAR, done (2026-12-08): RAR 1.3-7 with the pure Rust `rars` crate, volume sets, encrypted
   names and files with a password dialog. Design: `docs/superpowers/specs/2026-12-08-rar-design.md`.
-- Passwords for zip and 7z, later (the dialog and the password plumbing are ready for them).
+- Passwords of zip and 7z, and packing (Alt+F5), done (2026-12-21).
+- Writing into 7z, tar, tar.gz, tar.bz2 and tar.xz, done (2026-12-22): the same operations as in
+  a zip. Whole 7z blocks and tar entries are copied raw, an encrypted 7z stays encrypted.
+  Design: `docs/superpowers/specs/2026-12-22-archive-write-design.md`.
 
 ---
 
