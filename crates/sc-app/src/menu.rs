@@ -74,9 +74,10 @@ pub enum Cmd {
     PasteFromClipboard,
     Pack,
     Hotkeys,
+    MultiRename,
 }
 
-pub const ALL: [Cmd; 45] = [
+pub const ALL: [Cmd; 46] = [
     Cmd::Attributes,
     Cmd::Properties,
     Cmd::CalcSpace,
@@ -122,6 +123,7 @@ pub const ALL: [Cmd; 45] = [
     Cmd::PasteFromClipboard,
     Cmd::Pack,
     Cmd::Hotkeys,
+    Cmd::MultiRename,
 ];
 
 impl Cmd {
@@ -150,6 +152,7 @@ const MENUS: &[(&str, &[Item])] = &[
             C(Cmd::CalcSpace, "Calculate &Occupied Space"),
             C(Cmd::CompareFiles, "Compare by &Content..."),
             C(Cmd::Pack, "Pac&k..."),
+            C(Cmd::MultiRename, "Multi-Rena&me..."),
             Sep,
             C(Cmd::CutToClipboard, "Cu&t to Clipboard"),
             C(Cmd::CopyToClipboard, "Cop&y to Clipboard"),
@@ -526,6 +529,11 @@ mod tests {
     #[test]
     fn items_show_their_key() {
         let map = Keymap::new(commands::defaults(), &Hotkeys::default());
+        let text = "Multi-Rena&me...";
+        assert_eq!(
+            item_text(text, Cmd::MultiRename, &map),
+            "Multi-Rena&me...\tCtrl+M"
+        );
         assert_eq!(item_text("Pac&k...", Cmd::Pack, &map), "Pac&k...\tAlt+F5");
         let text = "Target = Sou&rce";
         assert_eq!(item_text(text, Cmd::TargetEqualsSource, &map), text);

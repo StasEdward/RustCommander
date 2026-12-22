@@ -215,7 +215,7 @@ impl std::fmt::Display for ArchiveHr {
 impl std::error::Error for ArchiveHr {}
 
 /// The archive HRESULT an I/O error from an archive reader stands for, if it carries one.
-fn carried_hr(e: &std::io::Error) -> Option<i32> {
+pub(crate) fn carried_hr(e: &std::io::Error) -> Option<i32> {
     e.get_ref()
         .and_then(|inner| inner.downcast_ref::<ArchiveHr>())
         .map(|h| h.0)
@@ -310,6 +310,7 @@ fn extract_unguarded(
         Locator::Rar(i) => super::rar_extract::extract_member(
             index, i, entry, archive, dst, ctl, counters, zips, password,
         ),
+        Locator::Unsupported => Err(E_UNSUPPORTED),
         Locator::NeedsVolume => Err(super::E_VOLUME_MISSING),
         Locator::Missing | Locator::Folder => Err(E_DAMAGED),
     };

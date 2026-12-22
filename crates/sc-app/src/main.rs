@@ -53,6 +53,8 @@ mod listview;
 #[cfg(windows)]
 mod menu;
 #[cfg(windows)]
+mod multirename_dialog;
+#[cfg(windows)]
 mod pack_dialog;
 #[cfg(windows)]
 mod programs;

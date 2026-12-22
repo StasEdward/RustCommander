@@ -3,7 +3,8 @@
 //! packed by `zip_write` (`rewrite_with`), the way files are added into a zip.
 
 use super::extract::ArchiveHr;
-use super::{Password, io_hr};
+use super::streams::Output;
+use super::{Format, Password, io_hr};
 use crate::copy::file::{Control, Counters, E_ABORTED};
 use crate::path::WPath;
 use std::io::{Read, Write};
@@ -41,6 +42,18 @@ impl PackFormat {
             PackFormat::TarGz => "tar.gz",
             PackFormat::TarBz2 => "tar.bz2",
             PackFormat::TarXz => "tar.xz",
+        }
+    }
+
+    /// What the readers call it.
+    fn archive_format(self) -> Format {
+        match self {
+            PackFormat::Zip => Format::Zip,
+            PackFormat::SevenZ => Format::SevenZ,
+            PackFormat::Tar => Format::Tar,
+            PackFormat::TarGz => Format::TarGz,
+            PackFormat::TarBz2 => Format::TarBz2,
+            PackFormat::TarXz => Format::TarXz,
         }
     }
 
@@ -218,17 +231,17 @@ pub fn write_stream_counting(
 }
 
 /// Opens and reads the sources for a writer, and keeps which one failed.
-struct Sources<'a> {
-    ctl: &'a Control,
-    counters: &'a Counters,
-    failed_on: &'a std::cell::RefCell<Option<WPath>>,
-    files_done: &'a AtomicU64,
+pub(crate) struct Sources<'a> {
+    pub ctl: &'a Control,
+    pub counters: &'a Counters,
+    pub failed_on: &'a std::cell::RefCell<Option<WPath>>,
+    pub files_done: &'a AtomicU64,
 }
 
 impl Sources<'_> {
     /// A reader of `source` that opens it at its first read, and counts it as packed then if
     /// `count`.
-    fn reader(&self, source: &WPath, size: u64, count: bool) -> SourceFile<'_> {
+    pub(crate) fn reader(&self, source: &WPath, size: u64, count: bool) -> SourceFile<'_> {
         SourceFile {
             path: source.clone(),
             file: None,
@@ -239,14 +252,14 @@ impl Sources<'_> {
     }
 
     /// The error a writer gave, as an HRESULT: what a source read carried, else the write's.
-    fn hr(&self, e: &std::io::Error) -> i32 {
+    pub(crate) fn hr(&self, e: &std::io::Error) -> i32 {
         e.get_ref()
             .and_then(|inner| inner.downcast_ref::<ArchiveHr>())
             .map_or_else(|| io_hr(e), |h| h.0)
     }
 }
 
-struct SourceFile<'a> {
+pub(crate) struct SourceFile<'a> {
     path: WPath,
     file: Option<std::fs::File>,
     size: u64,
@@ -303,7 +316,7 @@ fn solid_groups(sizes: &[u64], cap: u64) -> Vec<std::ops::Range<usize>> {
 
 /// A 7z writer error as an HRESULT: one of the disk as it is (`io` makes it), anything
 /// else as a failure to write, never as damage.
-fn writer_error(e: sevenz_rust2::Error, io: &dyn Fn(&std::io::Error) -> i32) -> i32 {
+pub(crate) fn writer_error(e: sevenz_rust2::Error, io: &dyn Fn(&std::io::Error) -> i32) -> i32 {
     match e {
         sevenz_rust2::Error::Io(e, _) => io(&e),
         _ => super::E_PACK_FAILED,
@@ -316,21 +329,44 @@ fn write_7z(
     options: &PackOptions,
     sources: &Sources<'_>,
 ) -> Result<std::fs::File, i32> {
-    use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
-    use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderMethod};
+    use sevenz_rust2::ArchiveWriter;
     let err7 = |e| writer_error(e, &|e| sources.hr(e));
     let mut w = ArchiveWriter::new(out).map_err(err7)?;
+    let level = options.level.lzma2();
+    w.set_content_methods(methods_7z(options.password.as_ref(), level));
+    w.set_encrypt_header(options.password.is_some());
+    push_items(&mut w, items, sources)?;
+    let out = w.finish().map_err(|e| sources.hr(&e))?;
+    out.into_file()
+}
+
+/// The coders of a new block: LZMA2 at `preset` (None: stored), encrypted with `password`.
+pub(crate) fn methods_7z(
+    password: Option<&Password>,
+    preset: Option<u32>,
+) -> Vec<sevenz_rust2::EncoderConfiguration> {
+    use sevenz_rust2::EncoderMethod;
+    use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
     let mut methods = Vec::new();
-    if let Some(p) = &options.password {
+    if let Some(p) = password {
         let text = zeroize::Zeroizing::new(String::from_utf8_lossy(p.bytes()).into_owned());
         methods.push(AesEncoderOptions::new(text.as_str().into()).into());
     }
-    methods.push(match options.level.lzma2() {
+    methods.push(match preset {
         Some(preset) => Lzma2Options::from_level(preset).into(),
         None => EncoderMethod::COPY.into(),
     });
-    w.set_content_methods(methods);
-    w.set_encrypt_header(options.password.is_some());
+    methods
+}
+
+/// Adds `items` to `w` with the coders set there.
+pub(crate) fn push_items(
+    w: &mut sevenz_rust2::ArchiveWriter<Out>,
+    items: &[PackItem],
+    sources: &Sources<'_>,
+) -> Result<(), i32> {
+    use sevenz_rust2::ArchiveEntry;
+    let err7 = |e| writer_error(e, &|e| sources.hr(e));
     let entry = |item: &PackItem| {
         let name = item.inner.replace('\\', "/");
         let mut e = if item.source.is_some() {
@@ -375,8 +411,7 @@ fn write_7z(
             .collect();
         w.push_archive_entries(entries, readers).map_err(err7)?;
     }
-    let out = w.finish().map_err(|e| sources.hr(&e))?;
-    out.into_file()
+    Ok(())
 }
 
 fn write_tar(
@@ -387,46 +422,38 @@ fn write_tar(
     sources: &Sources<'_>,
 ) -> Result<std::fs::File, i32> {
     let hr = |e: std::io::Error| sources.hr(&e);
-    match (format, level.stream()) {
-        (PackFormat::Tar, _) | (_, None) => tar_into(out, items, sources)?.into_file(),
-        (PackFormat::TarGz, Some(l)) => {
-            let gz = flate2::write::GzEncoder::new(out, flate2::Compression::new(l));
-            tar_into(gz, items, sources)?
-                .finish()
-                .map_err(hr)?
-                .into_file()
-        }
-        (PackFormat::TarBz2, Some(l)) => {
-            let bz = bzip2::write::BzEncoder::new(out, bzip2::Compression::new(l));
-            tar_into(bz, items, sources)?
-                .finish()
-                .map_err(hr)?
-                .into_file()
-        }
-        (_, Some(l)) => {
-            let options = lzma_rust2::XzOptions::with_preset(l);
-            let xz = lzma_rust2::XzWriter::new(out, options).map_err(hr)?;
-            tar_into(xz, items, sources)?
-                .finish()
-                .map_err(hr)?
-                .into_file()
-        }
+    let out = Output::new(out, format.archive_format(), level.stream(), 1).map_err(hr)?;
+    tar_into(out, items, sources)?
+        .finish()
+        .map_err(hr)?
+        .into_file()
+}
+
+/// The header of a new entry, without its name and checksum.
+pub(crate) fn entry_header(item: &PackItem) -> tar::Header {
+    let mut header = tar::Header::new_gnu();
+    let secs = (item.mtime / 10_000_000).saturating_sub(11_644_473_600);
+    header.set_mtime(secs);
+    if item.source.is_some() {
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(if item.attrs & 1 != 0 { 0o444 } else { 0o644 });
+        header.set_size(item.size);
+    } else {
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_mode(0o755);
+        header.set_size(0);
     }
+    header
 }
 
 /// The tar of `items` written into `out`, which it gives back.
 fn tar_into<W: Write>(out: W, items: &[PackItem], sources: &Sources<'_>) -> Result<W, i32> {
     let mut tar = tar::Builder::new(out);
     for item in items {
-        let mut header = tar::Header::new_gnu();
-        let secs = (item.mtime / 10_000_000).saturating_sub(11_644_473_600);
-        header.set_mtime(secs);
+        let mut header = entry_header(item);
         let name = item.inner.replace('\\', "/");
         let written = match &item.source {
             Some(src) => {
-                header.set_entry_type(tar::EntryType::Regular);
-                header.set_mode(if item.attrs & 1 != 0 { 0o444 } else { 0o644 });
-                header.set_size(item.size);
                 let data = sources.reader(src, item.size, false).take(item.size);
                 // A file that shrank since it was planned: the declared size is filled.
                 tar.append_data(&mut header, &name, ShortFill(data, item.size))
@@ -434,12 +461,7 @@ fn tar_into<W: Write>(out: W, items: &[PackItem], sources: &Sources<'_>) -> Resu
                         sources.files_done.fetch_add(1, Ordering::Relaxed);
                     })
             }
-            None => {
-                header.set_entry_type(tar::EntryType::Directory);
-                header.set_mode(0o755);
-                header.set_size(0);
-                tar.append_data(&mut header, format!("{name}/"), std::io::empty())
-            }
+            None => tar.append_data(&mut header, format!("{name}/"), std::io::empty()),
         };
         written.map_err(|e| sources.hr(&e))?;
     }
@@ -467,7 +489,7 @@ impl<R: Read> Read for ShortFill<R> {
 }
 
 /// The archive file being written.
-type Out = std::io::BufWriter<std::fs::File>;
+pub(crate) type Out = std::io::BufWriter<std::fs::File>;
 
 /// The file under a writer, flushed, to be synced.
 trait IntoFile {
@@ -488,8 +510,8 @@ fn os_path(path: &WPath) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::archive::build_index;
     use crate::archive::index::tests::{TempDir, w, wpath};
-    use crate::archive::{Format, build_index};
     use std::sync::atomic::{AtomicBool, AtomicU64};
 
     #[test]
@@ -596,13 +618,7 @@ mod tests {
                 };
                 let p = pack(&t, &opts);
                 let ix = build_index(&wpath(&p), None, &AtomicBool::new(false)).unwrap();
-                let want = match format {
-                    PackFormat::SevenZ => Format::SevenZ,
-                    PackFormat::Tar => Format::Tar,
-                    PackFormat::TarGz => Format::TarGz,
-                    PackFormat::TarBz2 => Format::TarBz2,
-                    _ => Format::TarXz,
-                };
+                let want = format.archive_format();
                 // A tar at Store is a plain tar.
                 if format == PackFormat::Tar || level != Level::Store {
                     assert_eq!(ix.format, want, "{format:?} {level:?}");

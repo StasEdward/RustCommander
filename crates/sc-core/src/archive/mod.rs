@@ -2,6 +2,7 @@
 //! like folders and the copy engine can extract from them.
 
 pub mod cache;
+pub mod change;
 pub mod extract;
 pub mod gate;
 pub mod index;
@@ -10,12 +11,19 @@ pub mod pack;
 mod rar_extract;
 mod rar_reader;
 mod sevenz_reader;
+mod sevenz_write;
+mod streams;
+mod swap;
+mod tar_raw;
 mod tar_reader;
+mod tar_write;
+pub mod write;
 mod zip_reader;
 pub mod zip_write;
 
 pub use cache::{cached_index, forget_password, index_for};
 pub use index::{ArchiveIndex, IndexEntry, LinkKind, Locator, build_index};
+pub use sevenz_reader::SevenBlocks;
 
 use crate::path::WPath;
 
@@ -44,9 +52,18 @@ pub const E_PASSWORD_REQUIRED: i32 = 0xA000_0017_u32 as i32;
 pub const E_WRONG_PASSWORD: i32 = 0xA000_0018_u32 as i32;
 /// The format cannot tell a wrong password from damaged data.
 pub const E_WRONG_PASSWORD_OR_DAMAGED: i32 = 0xA000_0019_u32 as i32;
-/// The zip has entries with one name (or names differing only in case) that a change
+/// The archive has entries with one name (or names differing only in case) that a change
 /// would touch or lose: it is not changed.
 pub const E_DUPLICATE_NAMES: i32 = 0xA000_001C_u32 as i32;
+/// The archive file has the read-only attribute.
+pub const E_FILE_READ_ONLY: i32 = 0xA000_0020_u32 as i32;
+/// Data follows the end of the archive: a rewrite would lose it.
+pub const E_TRAILING_DATA: i32 = 0xA000_0021_u32 as i32;
+/// A new or renamed entry would get the name of another one: the archive is not changed.
+pub const E_NAME_TAKEN: i32 = 0xA000_0022_u32 as i32;
+/// Nothing in the archive tells whether the password is right: what a wrong one would encrypt
+/// or unpack is lost, so it is not changed.
+pub const E_PASSWORD_UNCHECKED: i32 = 0xA000_0023_u32 as i32;
 /// A volume of a multi-volume archive is not there (callers add its name when they know it).
 pub const E_VOLUME_MISSING: i32 = 0xA000_001A_u32 as i32;
 pub const E_MEMORY_LIMIT: i32 = 0xA000_001B_u32 as i32;
@@ -169,13 +186,19 @@ impl std::fmt::Debug for Password {
 pub fn error_text(hr: i32) -> Option<&'static str> {
     Some(match hr {
         E_NOT_ARCHIVE => "Not an archive, or a format that is not supported",
-        E_UNSUPPORTED => "The archive uses a compression method that is not supported",
+        E_UNSUPPORTED => "The archive uses a compression or storage method that is not supported",
         E_ENCRYPTED => "This kind of encryption is not supported",
         E_DAMAGED => "The archive is damaged",
-        E_READ_ONLY => "Archives are read-only",
+        E_READ_ONLY => "RAR archives are read-only",
         E_CHANGED => "The archive changed on disk; open it again",
         E_DUPLICATE_NAMES => {
             "The archive has several entries with this name (or names differing only in case); it was not changed"
+        }
+        E_FILE_READ_ONLY => "The archive file is read-only; it was not changed",
+        E_TRAILING_DATA => "The archive has data after its end; it was not changed",
+        E_NAME_TAKEN => "The archive already has an entry with this name; it was not changed",
+        E_PASSWORD_UNCHECKED => {
+            "The password cannot be checked against this archive; it was not changed"
         }
         E_PASSWORD_REQUIRED => "Password required",
         E_WRONG_PASSWORD => "Wrong password",
@@ -226,7 +249,6 @@ fn rar_volume_of(lower: &str) -> bool {
 /// The format of a file from its first bytes, whatever its name (Ctrl+PgDn). A gzip,
 /// bzip2 or xz stream counts only if it decompresses to a tar.
 pub fn detect_by_content(path: &WPath) -> Option<Format> {
-    use std::io::Read;
     let mut file = open_read(path).ok()?;
     let mut head = [0u8; 512];
     let n = read_full(&mut file, &mut head);
@@ -258,22 +280,18 @@ pub fn detect_by_content(path: &WPath) -> Option<Format> {
     }
     // Compressed streams: look at the first 512 bytes they produce.
     let file = open_read(path).ok()?;
-    let inner = |mut r: Box<dyn Read>| {
-        let mut block = [0u8; 512];
-        let n = read_full(&mut r, &mut block);
-        is_tar_header(&block[..n])
+    let format = if head.starts_with(&[0x1F, 0x8B]) {
+        Format::TarGz
+    } else if head.starts_with(b"BZh") {
+        Format::TarBz2
+    } else if head.starts_with(&[0xFD, b'7', b'z', b'X', b'Z', 0x00]) {
+        Format::TarXz
+    } else {
+        return None;
     };
-    if head.starts_with(&[0x1F, 0x8B]) {
-        return inner(Box::new(flate2::read::GzDecoder::new(file))).then_some(Format::TarGz);
-    }
-    if head.starts_with(b"BZh") {
-        return inner(Box::new(bzip2::read::BzDecoder::new(file))).then_some(Format::TarBz2);
-    }
-    if head.starts_with(&[0xFD, b'7', b'z', b'X', b'Z', 0x00]) {
-        let reader = lzma_rust2::XzReader::new(file, false);
-        return inner(Box::new(reader)).then_some(Format::TarXz);
-    }
-    None
+    let mut block = [0u8; 512];
+    let n = read_full(&mut streams::Input::open(file, format), &mut block);
+    is_tar_header(&block[..n]).then_some(format)
 }
 
 /// What identifies an archive for its password and temp copies: for a RAR volume, the
@@ -391,17 +409,12 @@ pub fn detect_sfx(path: &WPath) -> Option<Format> {
 /// any file of zeros: it is recognized when the name says tar (`x.tar`, `x.tar.gz`...)
 /// and the (decompressed) data starts with a zero block or is empty.
 pub fn detect_empty_tar(path: &WPath) -> Option<Format> {
-    use std::io::Read;
     let name = path.as_wide().rsplit(|&c| c == u16::from(b'\\')).next()?;
     let format = detect_by_name(name)?;
-    let file = std::io::BufReader::new(open_read(path).ok()?);
-    let mut r: Box<dyn Read> = match format {
-        Format::Tar => Box::new(file),
-        Format::TarGz => Box::new(flate2::read::GzDecoder::new(file)),
-        Format::TarBz2 => Box::new(bzip2::read::BzDecoder::new(file)),
-        Format::TarXz => Box::new(lzma_rust2::XzReader::new(file, false)),
-        Format::Zip | Format::SevenZ | Format::Rar => return None,
-    };
+    if matches!(format, Format::Zip | Format::SevenZ | Format::Rar) {
+        return None;
+    }
+    let mut r = streams::Input::open(open_read(path).ok()?, format);
     let mut block = [0u8; 512];
     let n = read_full(&mut r, &mut block);
     let zeros = (n == 0 || n == 512) && block[..n].iter().all(|&b| b == 0);
@@ -856,6 +869,8 @@ pub(crate) mod tests {
             E_READ_ONLY,
             E_CHANGED,
             E_DUPLICATE_NAMES,
+            E_NAME_TAKEN,
+            E_PASSWORD_UNCHECKED,
             E_PASSWORD_REQUIRED,
             E_WRONG_PASSWORD,
             E_WRONG_PASSWORD_OR_DAMAGED,

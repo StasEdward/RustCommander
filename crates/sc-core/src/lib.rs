@@ -19,6 +19,7 @@ pub mod hotkeys;
 pub mod ini;
 pub mod listing;
 pub mod mask;
+pub mod multirename;
 pub mod network;
 pub mod panel;
 pub mod path;
