@@ -664,9 +664,7 @@ impl Settings {
             editor: ini
                 .get(SEC_TOOLS, KEY_EDITOR)
                 .map(str::trim)
-                // Plain `notepad.exe` was the old default, not a choice: it moves to the
-                // editor of the program (a full path to Notepad stays as it is).
-                .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case(FALLBACK_EDITOR))
+                .filter(|e| !e.is_empty())
                 .unwrap_or(DEFAULT_EDITOR)
                 .to_string(),
             adb: ini
@@ -1125,8 +1123,9 @@ mod tests {
         let mut ini = Ini::new();
         s.write_to(&mut ini);
         assert_eq!(Settings::from_ini(&ini).editor, s.editor);
+        // Notepad chosen by name stays Notepad; only a blank value means the default.
         let old = Ini::parse("[Tools]\nEditor=notepad.exe\n");
-        assert_eq!(Settings::from_ini(&old).editor, DEFAULT_EDITOR);
+        assert_eq!(Settings::from_ini(&old).editor, "notepad.exe");
         let blank = Ini::parse("[Tools]\nEditor=  \n");
         assert_eq!(Settings::from_ini(&blank).editor, DEFAULT_EDITOR);
     }

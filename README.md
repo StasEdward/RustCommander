@@ -145,8 +145,7 @@ RAR archives, the files of SSH servers, and consoles.
   trailing spaces, indentation guides and conversion of line endings (CR LF / LF / CR). Esc
   closes (it asks when there are unsaved changes). Files from archives, SSH and ADB are edited
   and put back the same way. Options → Edit/View: `builtin` (default) or the path of an
-  external program; an old plain `Editor=notepad.exe` setting counts as `builtin` (give a full
-  path to keep Notepad). Scintilla and Lexilla are vendored in `third_party/` (their license
+  external program (`notepad.exe` opens Notepad). Scintilla and Lexilla are vendored in `third_party/` (their license
   is in the folders).
 - **Folder compare and synchronization.** Shift+F2 colors the entries of both panels by how
   they compare with the other side: only here (blue), newer (green), same time but another
