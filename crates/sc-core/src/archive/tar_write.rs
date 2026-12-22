@@ -618,6 +618,8 @@ mod tests {
     }
 
     /// Windows' own tar lists every entry and unpacks every file.
+    /// It cannot list a name that the system's ANSI code page has no letters for (a Russian one
+    /// on an English Windows): such entries, and nothing else, may be missing.
     fn windows_tar_reads(t: &TempDir, p: &std::path::Path, tar: &[u8]) {
         let exe = r"C:\Windows\System32\tar.exe";
         let run = |args: &[&str]| {
@@ -627,16 +629,24 @@ mod tests {
                 .current_dir(&t.0)
                 .output()
                 .unwrap();
+            let said = String::from_utf8_lossy(&o.stderr).into_owned();
+            let unreadable = said.matches("empty or unreadable filename").count();
+            let told = said.lines().filter(|l| !l.contains("Error exit delayed"));
             assert!(
-                o.status.success(),
-                "{args:?}: {}",
-                String::from_utf8_lossy(&o.stderr)
+                o.status.success() || (unreadable > 0 && told.count() == unreadable),
+                "{args:?}: {said}"
             );
-            String::from_utf8_lossy(&o.stdout).lines().count()
+            (
+                String::from_utf8_lossy(&o.stdout).lines().count(),
+                unreadable,
+            )
         };
         let entries = items(tar);
         let shown = entries.iter().filter(|(i, _)| i.kind != Kind::Global);
-        assert_eq!(run(&["-tf"]), shown.count());
+        let (listed, unreadable) = run(&["-tf"]);
+        let foreign = entries.iter().filter(|(i, _)| !i.name.is_ascii());
+        assert!(unreadable <= foreign.count());
+        assert_eq!(listed + unreadable, shown.count());
         // Unpacking makes no FIFOs or links on Windows: only for plain contents.
         if entries
             .iter()
@@ -644,7 +654,7 @@ mod tests {
         {
             return;
         }
-        run(&["-xf"]);
+        assert_eq!(run(&["-xf"]).1, 0);
         for (k, (i, data)) in entries.iter().enumerate() {
             if entries[k + 1..]
                 .iter()
@@ -832,6 +842,15 @@ mod tests {
             let after = items(&out);
             assert_eq!(after[..2], before[..2]);
             assert_eq!(after[2].0.name, b"d.txt");
+        }
+    }
+
+    /// No ANSI code page of Windows has all of these letters.
+    #[test]
+    fn a_name_outside_the_code_page() {
+        let tar = tar_of(&[file("a.txt", b"aa"), file("b.txt", b"bb")]);
+        for out in each_format("page", &tar, &[rename("a.txt", "ж日é.txt")]) {
+            assert_eq!(told(&out), ["ж日é.txt = aa", "b.txt = bb"]);
         }
     }
 
