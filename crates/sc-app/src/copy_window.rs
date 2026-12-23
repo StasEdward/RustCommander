@@ -14,13 +14,17 @@
 //! while that box is open (the app exits), the window's state is kept alive until the box
 //! returns and freed there; see `confirm_cancel`.
 //!
+//! The window has a small layout for work in the background ([`View::Compact`]). It is the same
+//! window with fewer controls, so switching does not touch the job. The small window does not
+//! keep the focus (see `hand_back`), and its questions open without taking it.
+//!
 //! State follows the main window's rule: shared references only, `Cell`/`RefCell` inside,
 //! no borrow held across a call that can re-enter a window procedure.
 
 use crate::darkmode::DarkMode;
 use crate::dialog::{self, BUTTON, DialogColors, EDIT, STATIC, TemplateItem, set_item_text};
 use crate::theme::{Theme, rgb};
-use crate::util::{center_over, format_filetime, scale};
+use crate::util::{center_over, format_filetime, scale, work_area};
 use sc_core::copy::{
     ConflictAnswer, ConflictInfo, E_LINK_UNCHECKED, E_SAME_FILE, ErrorAnswer, ErrorInfo, JobEvent,
     JobHandle, JobState, Kind, Progress, Summary,
@@ -30,18 +34,22 @@ use sc_core::path::WPath;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, HBRUSH, HDC, HGDIOBJ, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME,
-    RDW_INVALIDATE, RedrawWindow, SetBkColor, SetTextColor,
+    ClientToScreen, CreateSolidBrush, DeleteObject, HBRUSH, HDC, HGDIOBJ, MONITOR_DEFAULTTONULL,
+    MonitorFromRect, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RedrawWindow,
+    SetBkColor, SetTextColor,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Controls::{
     PBM_SETBARCOLOR, PBM_SETBKCOLOR, PBM_SETPOS, PBM_SETRANGE32, PBS_SMOOTH, PROGRESS_CLASSW,
     SetWindowTheme,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetActiveWindow, IsWindowEnabled, SetActiveWindow, SetFocus,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HRESULT, PCWSTR, w};
 
@@ -55,6 +63,8 @@ const ID_TOTAL_PCT: i32 = 505;
 const ID_STATS: i32 = 506;
 const ID_SUMMARY: i32 = 507;
 const ID_PAUSE: i32 = 508;
+/// "Background", and "Foreground" in the small window.
+const ID_BACKGROUND: i32 = 509;
 const ID_FILE_BAR: i32 = 510;
 const ID_TOTAL_BAR: i32 = 511;
 /// Key of the window title in the text cache.
@@ -213,6 +223,32 @@ pub(crate) fn end_title(kind: Kind, p: &Progress, s: &Summary) -> String {
         title_text(kind, &with_state(p, s.state))
     } else {
         format!("{} handed to Windows copy", noun(kind))
+    }
+}
+
+/// Window title in the background, where there is little room: `Copying 42%`.
+pub(crate) fn compact_title(kind: Kind, p: &Progress) -> String {
+    let paused = match p.state {
+        JobState::Running => "",
+        JobState::Paused => " (paused)",
+        _ => return title_text(kind, p),
+    };
+    let done = percent(p.bytes_done, p.bytes_total);
+    format!("{} {done}%{paused}", verb_ing(kind))
+}
+
+/// The line beside the bar in the background: `42% · 312 MB/s`.
+pub(crate) fn compact_text(p: &Progress, rate: Option<f64>) -> String {
+    let done = percent(p.bytes_done, p.bytes_total);
+    match p.state {
+        JobState::Queued => "Waiting in queue".to_string(),
+        JobState::Scanning => "Scanning...".to_string(),
+        JobState::Paused => format!("{done}% · paused"),
+        JobState::Running => match rate.filter(|r| *r > 0.0) {
+            Some(r) => format!("{done}% · {}", speed_text(r)),
+            None => format!("{done}%"),
+        },
+        _ => format!("{done}%"),
     }
 }
 
@@ -466,6 +502,96 @@ fn hr_message(hr: i32) -> String {
     }
 }
 
+// ----- layouts of the progress window ---------------------------------------------------
+
+/// What the progress window shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    /// Files, both bars, all numbers.
+    Full,
+    /// In the background: the bar of the whole job and its speed.
+    Compact,
+    /// The job is over and something went wrong: the list of it.
+    Summary,
+}
+
+/// Every control of the progress window.
+const ALL_ITEMS: [i32; 13] = [
+    ID_FROM_L,
+    ID_FROM,
+    ID_TO_L,
+    ID_TO,
+    ID_FILE_PCT,
+    ID_TOTAL_PCT,
+    ID_STATS,
+    ID_SUMMARY,
+    ID_FILE_BAR,
+    ID_TOTAL_BAR,
+    ID_BACKGROUND,
+    ID_PAUSE,
+    IDCANCEL.0,
+];
+
+/// Client size of a layout in dialog units.
+fn view_size(view: View) -> (i16, i16) {
+    match view {
+        View::Full | View::Summary => (300, 100),
+        View::Compact => (172, 38),
+    }
+}
+
+/// Where a control is in a layout (x, y, width, height in dialog units); None: not shown.
+fn spot(view: View, id: i32) -> Option<[i16; 4]> {
+    const CANCEL: i32 = IDCANCEL.0;
+    Some(match (view, id) {
+        (View::Full, ID_FROM_L) => [7, 8, 22, 9],
+        (View::Full, ID_FROM) => [30, 8, 263, 9],
+        (View::Full, ID_TO_L) => [7, 20, 22, 9],
+        (View::Full, ID_TO) => [30, 20, 263, 9],
+        (View::Full, ID_FILE_BAR) => [7, 34, 240, 9],
+        (View::Full, ID_FILE_PCT) => [251, 34, 42, 9],
+        (View::Full, ID_TOTAL_BAR) => [7, 48, 240, 9],
+        (View::Full, ID_TOTAL_PCT) => [251, 48, 42, 9],
+        (View::Full, ID_STATS) => [7, 63, 286, 9],
+        (View::Full, ID_BACKGROUND) => [135, 79, 50, 14],
+        (View::Full, ID_PAUSE) => [189, 79, 50, 14],
+        (View::Full | View::Summary, CANCEL) => [243, 79, 50, 14],
+        (View::Summary, ID_SUMMARY) => [7, 7, 286, 66],
+        (View::Compact, ID_TOTAL_BAR) => [7, 5, 84, 9],
+        (View::Compact, ID_STATS) => [95, 5, 72, 9],
+        (View::Compact, ID_BACKGROUND) => [7, 19, 50, 14],
+        (View::Compact, ID_PAUSE) => [61, 19, 50, 14],
+        (View::Compact, CANCEL) => [115, 19, 50, 14],
+        _ => return None,
+    })
+}
+
+/// Where a small window of `size` goes: the bottom right corner of `area`, above the small
+/// windows already there (`taken`), then in the next column to the left. When all is full it
+/// goes to the corner, over the others.
+fn stack_place(size: (i32, i32), taken: &[RECT], area: RECT, gap: i32) -> (i32, i32) {
+    let (w, h) = size;
+    let corner = (
+        (area.right - gap - w).max(area.left),
+        (area.bottom - gap - h).max(area.top),
+    );
+    let (mut x, mut y) = corner;
+    while x >= area.left {
+        while y >= area.top {
+            let free = taken
+                .iter()
+                .all(|t| x >= t.right || x + w <= t.left || y >= t.bottom || y + h <= t.top);
+            if free {
+                return (x, y);
+            }
+            y -= h + gap;
+        }
+        y = corner.1;
+        x -= w + gap;
+    }
+    corner
+}
+
 // ----- progress window -----------------------------------------------------------------
 
 struct State {
@@ -482,6 +608,13 @@ struct State {
     shown: Cell<bool>,
     paused: Cell<bool>,
     speed: RefCell<Speed>,
+    view: Cell<View>,
+    /// Top left corner of the full window while the small one is shown.
+    full_at: Cell<Option<(i32, i32)>>,
+    /// Where the user dragged the small window to.
+    compact_at: Cell<Option<(i32, i32)>>,
+    /// The window that was active before this one or its question; may be gone by now.
+    before: Cell<HWND>,
     /// Last text set per control (`ID_TITLE` = the window title), to avoid flicker.
     texts: RefCell<HashMap<i32, String>>,
     bars: Cell<(u64, u64)>,
@@ -534,29 +667,28 @@ fn colors_of(theme: &Theme) -> DialogColors {
 
 fn progress_template(kind: Kind) -> Vec<u32> {
     let path = SS_NOPREFIX | SS_PATHELLIPSIS;
-    let items: &[TemplateItem] = &[
-        (SS_NOPREFIX, [7, 8, 22, 9], ID_FROM_L, STATIC),
-        (path, [30, 8, 263, 9], ID_FROM, STATIC),
-        (SS_NOPREFIX, [7, 20, 22, 9], ID_TO_L, STATIC),
-        (path, [30, 20, 263, 9], ID_TO, STATIC),
-        (SS_NOPREFIX, [251, 34, 42, 9], ID_FILE_PCT, STATIC),
-        (SS_NOPREFIX, [251, 48, 42, 9], ID_TOTAL_PCT, STATIC),
-        (
-            SS_NOPREFIX | SS_ENDELLIPSIS,
-            [7, 63, 286, 9],
-            ID_STATS,
-            STATIC,
-        ),
-        (
-            ES_MULTILINE as u32 | ES_READONLY as u32 | ES_AUTOVSCROLL as u32 | WS_VSCROLL.0,
-            [7, 7, 286, 66],
-            ID_SUMMARY,
-            EDIT,
-        ),
-        (WS_TABSTOP.0, [189, 79, 50, 14], ID_PAUSE, BUTTON),
-        (WS_TABSTOP.0, [243, 79, 50, 14], IDCANCEL.0, BUTTON),
-    ];
-    let mut t = dialog::template(verb_ing(kind), (300, 100), items);
+    let summary = ES_MULTILINE as u32 | ES_READONLY as u32 | ES_AUTOVSCROLL as u32 | WS_VSCROLL.0;
+    // The bars are not among the predefined classes: `create_bar` makes them.
+    let items: Vec<TemplateItem> = [
+        (SS_NOPREFIX, ID_FROM_L, STATIC),
+        (path, ID_FROM, STATIC),
+        (SS_NOPREFIX, ID_TO_L, STATIC),
+        (path, ID_TO, STATIC),
+        (SS_NOPREFIX, ID_FILE_PCT, STATIC),
+        (SS_NOPREFIX, ID_TOTAL_PCT, STATIC),
+        (SS_NOPREFIX | SS_ENDELLIPSIS, ID_STATS, STATIC),
+        (summary, ID_SUMMARY, EDIT),
+        (WS_TABSTOP.0, ID_BACKGROUND, BUTTON),
+        (WS_TABSTOP.0, ID_PAUSE, BUTTON),
+        (WS_TABSTOP.0, IDCANCEL.0, BUTTON),
+    ]
+    .into_iter()
+    .map(|(style, id, class)| {
+        let rect = spot(View::Full, id).or(spot(View::Summary, id));
+        (style, rect.unwrap_or_default(), id, class)
+    })
+    .collect();
+    let mut t = dialog::template(verb_ing(kind), view_size(View::Full), &items);
     // The first DWORD is the dialog style: a progress window can be minimized on its own.
     t[0] |= WS_MINIMIZEBOX.0;
     t
@@ -583,6 +715,10 @@ pub fn open(
         shown: Cell::new(false),
         paused: Cell::new(false),
         speed: RefCell::new(Speed::default()),
+        view: Cell::new(View::Full),
+        full_at: Cell::new(None),
+        compact_at: Cell::new(None),
+        before: Cell::new(HWND::default()),
         texts: RefCell::new(HashMap::new()),
         bars: Cell::new((u64::MAX, u64::MAX)),
         route: RefCell::new((String::new(), String::new())),
@@ -759,7 +895,7 @@ fn apply_colors(hwnd: HWND, st: &State, theme: &Theme, dark: &DarkMode) {
     // SAFETY: valid child HWNDs; theme names are static strings. Failure keeps the light
     // look, which is the documented fallback.
     unsafe {
-        for id in [ID_PAUSE, IDCANCEL.0, ID_SUMMARY] {
+        for id in [ID_BACKGROUND, ID_PAUSE, IDCANCEL.0, ID_SUMMARY] {
             let h = dialog::item_hwnd(hwnd, id);
             dark.allow_dark_for_window(h, use_dark);
             let name = if use_dark {
@@ -818,7 +954,8 @@ fn apply_colors(hwnd: HWND, st: &State, theme: &Theme, dark: &DarkMode) {
 }
 
 /// A dialog-unit rectangle in pixels.
-fn du_rect(dlg: HWND, x: i32, y: i32, w: i32, h: i32) -> RECT {
+fn du_rect(dlg: HWND, rect: [i16; 4]) -> RECT {
+    let [x, y, w, h] = rect.map(i32::from);
     let mut rc = RECT {
         left: x,
         top: y,
@@ -832,8 +969,8 @@ fn du_rect(dlg: HWND, x: i32, y: i32, w: i32, h: i32) -> RECT {
     rc
 }
 
-fn create_bar(dlg: HWND, id: i32, y: i32) -> HWND {
-    let rc = du_rect(dlg, 7, y, 240, 9);
+fn create_bar(dlg: HWND, id: i32) -> HWND {
+    let rc = du_rect(dlg, spot(View::Full, id).unwrap_or_default());
     // SAFETY: valid parent; the common controls were initialized at startup
     // (ICC_PROGRESS_CLASS). The bar is a child and dies with the dialog.
     unsafe {
@@ -871,8 +1008,8 @@ fn init_progress(dlg: HWND, st: &State) {
     set_item_text(dlg, ID_TO_L, "To:");
     set_item_text(dlg, ID_PAUSE, "Pause");
     set_item_text(dlg, IDCANCEL.0, "Cancel");
-    st.file_bar.set(create_bar(dlg, ID_FILE_BAR, 34));
-    st.total_bar.set(create_bar(dlg, ID_TOTAL_BAR, 48));
+    st.file_bar.set(create_bar(dlg, ID_FILE_BAR));
+    st.total_bar.set(create_bar(dlg, ID_TOTAL_BAR));
     show_item(dlg, ID_SUMMARY, false);
     let p = st.job.progress();
     update(dlg, st, &p);
@@ -928,7 +1065,13 @@ fn update(dlg: HWND, st: &State, p: &Progress) {
         }
         speed.rate()
     };
-    put(dlg, st, ID_TITLE, &title_text(st.kind, p));
+    let compact = st.view.get() == View::Compact;
+    let title = if compact {
+        compact_title(st.kind, p)
+    } else {
+        title_text(st.kind, p)
+    };
+    put(dlg, st, ID_TITLE, &title);
     let (from, to) = match &p.current {
         Some((s, t)) => (s.to_string(), t.to_string()),
         None => st.route.borrow().clone(),
@@ -955,10 +1098,18 @@ fn update(dlg: HWND, st: &State, p: &Progress) {
     );
     let stats = if st.closing.get() {
         "Cancelling...".to_string()
+    } else if compact {
+        compact_text(p, rate)
     } else {
         stats_text(p, rate)
     };
     put(dlg, st, ID_STATS, &stats);
+    put(
+        dlg,
+        st,
+        ID_BACKGROUND,
+        if compact { "Foreground" } else { "Background" },
+    );
     put(
         dlg,
         st,
@@ -984,6 +1135,237 @@ fn tick(dlg: HWND, st: &State) {
     }
     let p = st.job.progress();
     update(dlg, st, &p);
+}
+
+/// Shows the controls of the current view at their places, hides the others.
+fn apply_view(dlg: HWND, st: &State) {
+    for id in ALL_ITEMS {
+        let Some(rect) = spot(st.view.get(), id) else {
+            show_item(dlg, id, false);
+            continue;
+        };
+        let rc = du_rect(dlg, rect);
+        // SAFETY: valid HWND (or null: the call fails and nothing moves).
+        unsafe {
+            let _ = SetWindowPos(
+                dialog::item_hwnd(dlg, id),
+                None,
+                rc.left,
+                rc.top,
+                rc.right - rc.left,
+                rc.bottom - rc.top,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+}
+
+fn window_rect(hwnd: HWND) -> RECT {
+    let mut rc = RECT::default();
+    // SAFETY: valid out structure; the call fails for a window that is gone.
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut rc);
+    }
+    rc
+}
+
+/// The size of the whole window in its current view, at the DPI it has now.
+fn outer_size(dlg: HWND, st: &State) -> (i32, i32) {
+    let (w, h) = view_size(st.view.get());
+    let want = du_rect(dlg, [0, 0, w, h]);
+    let outer = window_rect(dlg);
+    let mut client = RECT::default();
+    // SAFETY: valid HWND and out structure.
+    unsafe {
+        let _ = GetClientRect(dlg, &mut client);
+    }
+    (
+        want.right + (outer.right - outer.left) - client.right,
+        want.bottom + (outer.bottom - outer.top) - client.bottom,
+    )
+}
+
+/// Whether a window of `size` at `at` is on a monitor.
+fn on_screen(at: (i32, i32), size: (i32, i32)) -> bool {
+    let rc = RECT {
+        left: at.0,
+        top: at.1,
+        right: at.0 + size.0,
+        bottom: at.1 + size.1,
+    };
+    // SAFETY: a valid RECT for the call.
+    unsafe { !MonitorFromRect(&rc, MONITOR_DEFAULTTONULL).is_invalid() }
+}
+
+/// The place of the small window: where the user dragged it to, or the bottom right corner
+/// of the main window beside the small windows of the other jobs.
+fn compact_place(dlg: HWND, st: &State, size: (i32, i32)) -> (i32, i32) {
+    if let Some(at) = st.compact_at.get()
+        && on_screen(at, size)
+    {
+        return at;
+    }
+    let owner = owner_of(dlg);
+    let (mut client, mut origin) = (RECT::default(), POINT::default());
+    // SAFETY: valid HWNDs and out structures.
+    let gap = unsafe {
+        let _ = GetClientRect(owner, &mut client);
+        let _ = ClientToScreen(owner, &mut origin);
+        scale(8, GetDpiForWindow(owner))
+    };
+    let work = work_area(owner);
+    let area = RECT {
+        left: origin.x.max(work.left),
+        top: origin.y.max(work.top),
+        right: (origin.x + client.right).min(work.right),
+        bottom: (origin.y + client.bottom).min(work.bottom),
+    };
+    let others: Vec<isize> = PROGRESS.with(|p| p.borrow().clone());
+    let taken: Vec<RECT> = others
+        .into_iter()
+        .map(|raw| HWND(raw as _))
+        .filter(|&h| h != dlg && progress_state(h).is_some_and(|s| s.view.get() == View::Compact))
+        .map(window_rect)
+        .collect();
+    stack_place(size, &taken, area, gap)
+}
+
+/// Changes to `view` and gives the window its size and place, without activating it.
+fn set_view(dlg: HWND, st: &State, view: View) {
+    let old = st.view.replace(view);
+    if old == view {
+        return;
+    }
+    if (old == View::Compact) == (view == View::Compact) {
+        // Full to summary: the same window with other controls.
+        apply_view(dlg, st);
+        return;
+    }
+    // SAFETY: valid HWND. A minimized window has no place to leave from or go to.
+    unsafe {
+        if IsIconic(dlg).as_bool() {
+            let _ = ShowWindow(dlg, SW_SHOWNOACTIVATE);
+        }
+    }
+    if view == View::Compact {
+        let rc = window_rect(dlg);
+        st.full_at.set(Some((rc.left, rc.top)));
+    }
+    // Once more when the new place is on a monitor with another DPI: the sizes change there.
+    for _ in 0..2 {
+        // SAFETY: valid HWND.
+        let dpi = unsafe { GetDpiForWindow(dlg) };
+        apply_view(dlg, st);
+        let size = outer_size(dlg, st);
+        let at = if view == View::Compact {
+            Some(compact_place(dlg, st, size))
+        } else {
+            st.full_at.get().filter(|&at| on_screen(at, size))
+        };
+        let (x, y) = at.unwrap_or_default();
+        // SAFETY: valid HWND.
+        let same_dpi = unsafe {
+            let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            if at.is_none() {
+                flags |= SWP_NOMOVE; // centered below
+            }
+            let _ = SetWindowPos(dlg, None, x, y, size.0, size.1, flags);
+            GetDpiForWindow(dlg) == dpi
+        };
+        if at.is_none() {
+            center_over(dlg, owner_of(dlg), 0);
+        }
+        if same_dpi {
+            break;
+        }
+    }
+    // SAFETY: valid HWND.
+    unsafe {
+        let _ = RedrawWindow(
+            Some(dlg),
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+        );
+    }
+}
+
+/// The Background/Foreground button. The job goes on as it is.
+fn toggle_background(dlg: HWND, st: &State) {
+    let view = match st.view.get() {
+        View::Full => View::Compact,
+        View::Compact => View::Full,
+        View::Summary => return,
+    };
+    set_view(dlg, st, view);
+    let p = st.job.progress();
+    update(dlg, st, &p);
+    hand_back(dlg, st);
+}
+
+fn owner_of(hwnd: HWND) -> HWND {
+    // SAFETY: valid HWND.
+    unsafe { GetWindow(hwnd, GW_OWNER) }.unwrap_or_default()
+}
+
+/// WM_ACTIVATE of the progress window or its question: remembers where the focus came from.
+fn note_activation(st: &State, wparam: WPARAM, lparam: LPARAM) {
+    let from = HWND(lparam.0 as _);
+    // Coming back from "Cancel this operation?" says nothing new.
+    if wparam.0 & 0xFFFF == WA_INACTIVE as usize || st.in_prompt.get() {
+        return;
+    }
+    if !registered(&PROGRESS, from) && !registered(&QUESTIONS, from) {
+        st.before.set(from); // null when it is a window of another program
+    }
+}
+
+/// In the background, `hwnd` (the progress window of `st` or its question) gives the
+/// activation back to the window that had it before, else to the main window. Nothing
+/// happens when `hwnd` is not active.
+fn hand_back(hwnd: HWND, st: &State) {
+    if st.view.get() != View::Compact {
+        return;
+    }
+    // SAFETY: these calls accept any HWND, also one that is gone. SetActiveWindow only
+    // takes windows of this thread, and is not called for others.
+    unsafe {
+        if GetActiveWindow() != hwnd {
+            return;
+        }
+        let usable = |h: HWND| {
+            !h.is_invalid()
+                && GetWindowThreadProcessId(h, None) == GetCurrentThreadId()
+                && IsWindowVisible(h).as_bool()
+                && IsWindowEnabled(h).as_bool()
+        };
+        let mut main = hwnd;
+        while let Ok(owner) = GetWindow(main, GW_OWNER) {
+            main = owner;
+        }
+        if let Some(to) = [st.before.get(), main].into_iter().find(|&h| usable(h)) {
+            let _ = SetActiveWindow(to);
+        }
+    }
+}
+
+/// Draws the eye to the question `q` of a job in the background: its title flashes, and the
+/// taskbar button of the main window while another program is in front.
+fn flash(q: HWND, main: HWND) {
+    let info = |hwnd: HWND, flags, count| FLASHWINFO {
+        cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+        hwnd,
+        dwFlags: flags,
+        uCount: count,
+        dwTimeout: 0,
+    };
+    // SAFETY: valid HWNDs; the structures live for the calls.
+    unsafe {
+        let _ = FlashWindowEx(&info(q, FLASHW_CAPTION, 3));
+        if GetWindowThreadProcessId(GetForegroundWindow(), None) != GetCurrentThreadId() {
+            let _ = FlashWindowEx(&info(main, FLASHW_TRAY | FLASHW_TIMERNOFG, 0));
+        }
+    }
 }
 
 fn toggle_pause(dlg: HWND, st: &State) {
@@ -1073,6 +1455,10 @@ unsafe fn confirm_cancel(dlg: HWND, ptr: *const State) {
         }
         AfterPrompt::Free | AfterPrompt::Nothing => {}
     }
+    // `finish` may have destroyed the window: `st` is not used, the state is looked up.
+    if let Some(st) = progress_state(dlg) {
+        hand_back(dlg, st);
+    }
 }
 
 /// Frees a progress window's state.
@@ -1100,6 +1486,7 @@ unsafe fn free_state(ptr: *mut State) {
 fn close_question(dlg: HWND, st: &State) {
     let q = st.question.replace(HWND::default());
     if !q.is_invalid() {
+        hand_back(q, st);
         // SAFETY: valid HWNDs. The owner is enabled first so it gets the activation back.
         unsafe {
             let _ = EnableWindow(dlg, true);
@@ -1126,34 +1513,23 @@ fn finish(dlg: HWND, summary: Summary) {
         }
         return;
     }
+    // Out of the background too: the list needs the room.
+    set_view(dlg, st, View::Summary);
     let p = st.job.progress();
     update(dlg, st, &p);
-    for id in [
-        ID_FROM_L,
-        ID_FROM,
-        ID_TO_L,
-        ID_TO,
-        ID_FILE_PCT,
-        ID_TOTAL_PCT,
-        ID_STATS,
-    ] {
-        show_item(dlg, id, false);
-    }
-    for bar in [st.file_bar.get(), st.total_bar.get()] {
-        // SAFETY: valid HWND (or null, which ShowWindow rejects).
-        unsafe {
-            let _ = ShowWindow(bar, SW_HIDE);
-        }
-    }
-    show_item(dlg, ID_PAUSE, false);
     put(
         dlg,
         st,
         ID_SUMMARY,
         &summary_text(st.kind, &summary, &hr_message),
     );
-    show_item(dlg, ID_SUMMARY, true);
     put(dlg, st, IDCANCEL.0, "Close");
+    // SAFETY: valid HWNDs. The button that had the focus may be hidden now.
+    unsafe {
+        if GetActiveWindow() == dlg {
+            let _ = SetFocus(Some(dialog::item_hwnd(dlg, IDCANCEL.0)));
+        }
+    }
     put(dlg, st, ID_TITLE, &end_title(st.kind, &p, &summary));
     if !st.shown.get() {
         show(dlg, st);
@@ -1232,6 +1608,10 @@ unsafe fn progress_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: L
             let id = (wparam.0 & 0xFFFF) as i32;
             if id == ID_PAUSE {
                 toggle_pause(dlg, st);
+                hand_back(dlg, st);
+                1
+            } else if id == ID_BACKGROUND {
+                toggle_background(dlg, st);
                 1
             } else if id == IDCANCEL.0 {
                 // SAFETY: ptr is live; only locals of this frame refer to it.
@@ -1240,6 +1620,21 @@ unsafe fn progress_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: L
             } else {
                 0
             }
+        }
+        WM_ACTIVATE => {
+            note_activation(st, wparam, lparam);
+            0
+        }
+        // Dragged by its title, or clicked beside the buttons.
+        WM_EXITSIZEMOVE if st.view.get() == View::Compact => {
+            let rc = window_rect(dlg);
+            st.compact_at.set(Some((rc.left, rc.top)));
+            hand_back(dlg, st);
+            1
+        }
+        WM_LBUTTONUP => {
+            hand_back(dlg, st);
+            1
         }
         WM_CLOSE => {
             // SAFETY: as above.
@@ -1263,6 +1658,9 @@ struct QState {
     job: JobHandle,
     kind: Kind,
     ask: Ask,
+    /// Opened without the focus (the job is in the background): the default button gets it
+    /// when the dialog is activated for the first time.
+    focus_due: Cell<bool>,
     dark: *const DarkMode,
     colors: DialogColors,
     bg_brush: HBRUSH,
@@ -1334,10 +1732,11 @@ fn ask(dlg: HWND, st: &State, what: Ask) {
     if !st.shown.get() {
         show(dlg, st);
     }
+    let quiet = st.view.get() == View::Compact;
     // SAFETY: valid HWND.
     unsafe {
         if IsIconic(dlg).as_bool() {
-            let _ = ShowWindow(dlg, SW_RESTORE);
+            let _ = ShowWindow(dlg, if quiet { SW_SHOWNOACTIVATE } else { SW_RESTORE });
         }
     }
     let template = match what {
@@ -1350,6 +1749,7 @@ fn ask(dlg: HWND, st: &State, what: Ask) {
         job: st.job.clone(),
         kind: st.kind,
         ask: what,
+        focus_due: Cell::new(quiet),
         dark: st.dark,
         colors,
         // SAFETY: CreateSolidBrush has no preconditions; freed in WM_NCDESTROY.
@@ -1372,12 +1772,20 @@ fn ask(dlg: HWND, st: &State, what: Ask) {
         Ok(q) => {
             st.question.set(q);
             center_over(q, dlg, 0);
+            // About to be disabled: it must not keep the keyboard.
+            hand_back(dlg, st);
             // SAFETY: valid HWNDs. Disabling the progress window makes the dialog modal
             // to it alone; the main window stays enabled.
             unsafe {
                 let _ = EnableWindow(dlg, false);
-                let _ = ShowWindow(q, SW_SHOW);
-                let _ = SetForegroundWindow(q);
+                if quiet {
+                    // A key meant for the panel must not answer the question.
+                    let _ = ShowWindow(q, SW_SHOWNOACTIVATE);
+                    flash(q, owner_of(dlg));
+                } else {
+                    let _ = ShowWindow(q, SW_SHOW);
+                    let _ = SetForegroundWindow(q);
+                }
             }
         }
         // Nobody can answer: stop the job rather than leave it waiting forever.
@@ -1385,10 +1793,18 @@ fn ask(dlg: HWND, st: &State, what: Ask) {
     }
 }
 
+/// The button that has the focus first.
+fn default_button(what: &Ask) -> i32 {
+    match what {
+        Ask::Conflict(_) => ID_C_SKIP,
+        Ask::Error(_) => ID_E_RETRY,
+    }
+}
+
 fn init_question(dlg: HWND, st: &QState) {
     let mut buttons: Vec<i32> = vec![IDCANCEL.0];
     set_item_text(dlg, IDCANCEL.0, "Cancel");
-    let default = match &st.ask {
+    match &st.ask {
         Ask::Conflict(c) => {
             set_item_text(dlg, ID_Q_HEAD, conflict_heading(c));
             set_item_text(dlg, ID_Q_TLABEL, "Target:");
@@ -1425,7 +1841,6 @@ fn init_question(dlg: HWND, st: &QState) {
                 set_item_text(dlg, id, text);
                 buttons.push(id);
             }
-            ID_C_SKIP
         }
         Ask::Error(e) => {
             let verb = match st.kind {
@@ -1458,9 +1873,8 @@ fn init_question(dlg: HWND, st: &QState) {
                 buttons.push(id);
             }
             show_item(dlg, ID_E_WINDOWS, e.windows_copy_allowed);
-            ID_E_RETRY
         }
-    };
+    }
     // SAFETY: the DarkMode lives in the main window, which outlives this dialog (owned by a
     // progress window, which is owned by the main window); the pointer is never null.
     let dark = unsafe { &*st.dark };
@@ -1474,7 +1888,9 @@ fn init_question(dlg: HWND, st: &QState) {
                 let _ = SetWindowTheme(h, w!("DarkMode_Explorer"), PCWSTR::null());
             }
         }
-        let _ = SetFocus(Some(dialog::item_hwnd(dlg, default)));
+        if !st.focus_due.get() {
+            let _ = SetFocus(Some(dialog::item_hwnd(dlg, default_button(&st.ask))));
+        }
     }
     dark.apply_to_window(dlg, st.colors.dark);
 }
@@ -1531,6 +1947,22 @@ unsafe fn question_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: L
             }
             return st.bg_brush.0 as isize;
         }
+        WM_ACTIVATE => {
+            let Some(st) = question_state(dlg) else {
+                return 0;
+            };
+            if let Some(p) = progress_state(st.owner) {
+                note_activation(p, wparam, lparam);
+            }
+            if wparam.0 & 0xFFFF == WA_INACTIVE as usize || !st.focus_due.replace(false) {
+                return 0;
+            }
+            // SAFETY: a child of this dialog.
+            unsafe {
+                let _ = SetFocus(Some(dialog::item_hwnd(dlg, default_button(&st.ask))));
+            }
+            return 1; // the default would focus the first button
+        }
         WM_COMMAND => (wparam.0 & 0xFFFF) as i32,
         // Alt+F4 or the close box: Cancel, like Esc.
         WM_CLOSE => IDCANCEL.0,
@@ -1569,6 +2001,7 @@ unsafe fn question_proc_unguarded(dlg: HWND, msg: u32, wparam: WPARAM, lparam: L
     };
     if let Some(p) = progress_state(owner) {
         p.question.set(HWND::default());
+        hand_back(dlg, p);
     }
     // SAFETY: valid HWNDs. The owner is enabled first so it gets the activation back.
     unsafe {
@@ -1747,6 +2180,86 @@ mod tests {
             title_text(Kind::Move, &progress(JobState::Cancelled)),
             "Move cancelled"
         );
+    }
+
+    #[test]
+    fn background_texts_are_short() {
+        let rate = Some(312.0 * 1048576.0);
+        let title = |state| compact_title(Kind::Copy, &progress(state));
+        assert_eq!(title(JobState::Running), "Copying 41%");
+        assert_eq!(title(JobState::Paused), "Copying 41% (paused)");
+        assert_eq!(title(JobState::Queued), "Waiting in queue");
+        let text = |state, rate| compact_text(&progress(state), rate);
+        assert_eq!(text(JobState::Running, rate), "41% · 312 MB/s");
+        assert_eq!(text(JobState::Running, None), "41%");
+        assert_eq!(text(JobState::Running, Some(0.0)), "41%");
+        assert_eq!(text(JobState::Paused, rate), "41% · paused");
+        assert_eq!(text(JobState::Queued, None), "Waiting in queue");
+        assert_eq!(text(JobState::Scanning, None), "Scanning...");
+    }
+
+    #[test]
+    fn every_view_fits_its_window() {
+        for view in [View::Full, View::Compact, View::Summary] {
+            let (w, h) = view_size(view);
+            let shown: Vec<[i16; 4]> = ALL_ITEMS.iter().filter_map(|&i| spot(view, i)).collect();
+            for (i, a) in shown.iter().enumerate() {
+                assert!(a[0] >= 0 && a[1] >= 0, "{view:?} {a:?}");
+                assert!(a[0] + a[2] <= w && a[1] + a[3] <= h, "{view:?} {a:?}");
+                for b in &shown[i + 1..] {
+                    let apart = a[0] + a[2] <= b[0]
+                        || b[0] + b[2] <= a[0]
+                        || a[1] + a[3] <= b[1]
+                        || b[1] + b[3] <= a[1];
+                    assert!(apart, "{view:?}: {a:?} over {b:?}");
+                }
+            }
+        }
+        // Cancel is always there; in the background so are the bar, the speed and Pause.
+        for view in [View::Full, View::Compact, View::Summary] {
+            assert!(spot(view, IDCANCEL.0).is_some());
+        }
+        let compact = ALL_ITEMS
+            .iter()
+            .filter(|&&i| spot(View::Compact, i).is_some());
+        assert_eq!(
+            compact.copied().collect::<Vec<_>>(),
+            [ID_STATS, ID_TOTAL_BAR, ID_BACKGROUND, ID_PAUSE, IDCANCEL.0]
+        );
+    }
+
+    #[test]
+    fn small_windows_stack_from_the_corner() {
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 700,
+            bottom: 250,
+        };
+        let size = (300, 100);
+        let mut taken = Vec::new();
+        for want in [(390, 140), (390, 30), (80, 140), (80, 30), (390, 140)] {
+            let (x, y) = stack_place(size, &taken, area, 10);
+            assert_eq!((x, y), want);
+            taken.push(RECT {
+                left: x,
+                top: y,
+                right: x + size.0,
+                bottom: y + size.1,
+            });
+        }
+        // A free place in the middle of the stack is used again.
+        taken.truncate(3);
+        taken.remove(0);
+        assert_eq!(stack_place(size, &taken, area, 10), (390, 140));
+        // A main window smaller than the small one: its top left corner stays in sight.
+        let tiny = RECT {
+            left: 50,
+            top: 60,
+            right: 100,
+            bottom: 90,
+        };
+        assert_eq!(stack_place(size, &[], tiny, 10), (50, 60));
     }
 
     #[test]
