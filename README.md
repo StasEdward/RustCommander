@@ -23,7 +23,12 @@ RAR archives, the files of SSH servers, and consoles.
 - **Copy and move (F5/F6) with an own engine.** A Total Commander style dialog: target with
   history, an "Only files of this type" mask, and "If the file exists" mode. OK starts the job,
   F2 puts it in a queue. Each job gets its own non-modal progress window with Pause/Resume and
-  Cancel, so the panels stay usable while it runs. Conflicts ask per file: Overwrite, Skip,
+  Cancel, so the panels stay usable while it runs. **Background** makes that window small: the
+  total progress and the speed, with Foreground, Pause and Cancel. It sits in the bottom right
+  corner of the main window (drag it anywhere) and leaves the focus in the panel, also when it
+  asks something; Foreground brings the full window back. If something failed, the window
+  becomes full by itself at the end and lists it. This works for every job with a progress
+  window: copy, move, packing, unpacking and servers. Conflicts ask per file: Overwrite, Skip,
   Overwrite all older, Rename, with an "all" variant for each. Errors can be retried or
   skipped. It is faster than Explorer's copy on many small files (see
   [docs/metrics.md](docs/metrics.md)).
