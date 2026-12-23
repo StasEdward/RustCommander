@@ -88,6 +88,22 @@ pub fn centered(over: RECT, size: (i32, i32), offset: i32, area: RECT) -> (i32, 
     )
 }
 
+/// The work area (without the taskbar) of the monitor `hwnd` is on.
+pub fn work_area(hwnd: HWND) -> RECT {
+    let mut monitor = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: any HWND is accepted; the out structure lives for the call.
+    unsafe {
+        let _ = GetMonitorInfoW(
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+            &mut monitor,
+        );
+    }
+    monitor.rcWork
+}
+
 /// Moves `hwnd` to the middle of `over`, shifted down and right by `offset` pixels and kept
 /// on the monitor of `over`. A minimized `over` has no place to go by: `hwnd` stays.
 pub fn center_over(hwnd: HWND, over: HWND, offset: i32) {
