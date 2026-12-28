@@ -109,14 +109,18 @@ RAR archives, the files of SSH servers, and consoles.
   and UTF-16), with size, date and depth filters. It runs on several threads, about as fast as
   `fd` on a full system drive in our measurements (see [docs/metrics.md](docs/metrics.md)).
   Results can be opened in a panel as a tab.
-- **Viewer** (F3): text and hex modes. It is memory-mapped, so large files open instantly, and
+- **Viewer** (F3): text, pictures and hex. It is memory-mapped, so large files open instantly, and
   it can open files that another program has open for writing. A file on a network share or
   a removable disk is read in the background: its window opens at once and fills in when the
   read ends, so a slow disk does not hold up the panels. The mouse selects (a double
   click selects a word), as do Shift+arrows; Ctrl+A selects all and Ctrl+C copies, in hex mode
   as hex digits. Markdown files (`.md`, up to 8 MB) open rendered: headings, emphasis, lists,
   code, links, quotes and tables, wrapped to the window, in the same monospace font; M shows
-  the raw text and back. It opens where the last one was, with the same size, also after a
+  the raw text and back. Pictures (PNG, JPEG, GIF, BMP, TIFF, icons, and whatever else
+  Windows has a codec for, such as WebP, HEIC and camera RAW) are fitted into the window,
+  turned as their EXIF data says; F or a double click shows the actual size, H the bytes. Of
+  an animation or a file of several pages the first picture is shown.
+  The viewer opens where the last one was, with the same size, also after a
   restart. F4 opens the file in an external editor, Notepad by default; Shift+F4 asks for a
   name and opens a new (or existing) file of that name in it.
 - **Folder compare and synchronization.** Shift+F2 colors the entries of both panels by how
@@ -386,7 +390,8 @@ Every other key goes to the program in the console, Ctrl+W included.
 
 | Key | Action |
 |---|---|
-| Tab, H | Text / hex |
+| Tab, H | Text (or picture) / hex |
+| F, double click | Picture: fit into the window / actual size; the mouse, the wheel (Shift: sideways), arrows, PgUp / PgDn, Home / End move it |
 | M | Markdown rendered / raw text (`.md` files) |
 | Shift+arrows, Shift+PgUp / PgDn / Home / End | Select |
 | Ctrl+A | Select all |
@@ -420,7 +425,7 @@ Done:
 - File operations and the Explorer context menu.
 - Directory watching.
 - Search.
-- Viewer (with selection and copying) and external editor.
+- Viewer (with selection and copying, Markdown and pictures) and external editor.
 - Quick filter and folder sizes.
 - Command line, menu bar, drive bar, button bar.
 - Files on SSH servers; consoles in the panels' tabs.

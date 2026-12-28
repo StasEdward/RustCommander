@@ -1,4 +1,4 @@
-//! F3 quick viewer: text or hex view of a file, memory-mapped where that is safe.
+//! F3 quick viewer: text, picture or hex view of a file, memory-mapped where that is safe.
 //!
 //! Safety of the mapping: reading a mapped page that cannot be fetched raises
 //! `EXCEPTION_IN_PAGE_ERROR`, which ends the whole process (copies running included).
@@ -22,9 +22,10 @@
 //!
 //! Keys: Esc or F3 closes, H (or Tab) switches text/hex, arrows, PgUp/PgDn, Home/End,
 //! mouse wheel. The mouse selects (a double click a word), as do Shift and the arrows;
-//! Ctrl+A selects all, Ctrl+C copies.
+//! Ctrl+A selects all, Ctrl+C copies. Pictures have keys of their own (`picture`).
 
 mod markdown;
+mod picture;
 mod select;
 
 use crate::darkmode::DarkMode;
@@ -33,6 +34,7 @@ use crate::util::{app_icons, scale, set_clipboard_text, wide};
 use crate::window;
 use markdown::Rendered;
 use memchr::memchr_iter;
+use picture::Picture;
 use sc_core::format::group_thousands;
 use sc_core::path::WPath;
 use sc_core::settings::FontSpec;
@@ -187,6 +189,9 @@ pub struct ViewerColors {
 
 /// What reading a file gives: its bytes, its size on disk, and how much of it they are.
 pub(crate) type Loaded = (Data, u64, Part);
+/// A file read for the viewer, and the picture in it if it is named as one: that, or why
+/// it cannot be shown.
+type Read = (Loaded, Option<Result<Picture, String>>);
 
 /// The file a viewer shows, and what its first bytes say about it.
 struct Doc {
@@ -199,6 +204,10 @@ struct Doc {
     text_start: usize,
     /// The file's Markdown, for a Markdown file.
     md: Option<Markdown>,
+    /// The picture in it: what text mode shows, if there is one.
+    picture: Option<Picture>,
+    /// Why a file named as a picture is not shown as one.
+    no_picture: Option<String>,
     /// The view it opens in: hex for a binary or a very large file.
     mode: Mode,
 }
@@ -213,8 +222,24 @@ impl Doc {
             encoding: Encoding::Utf8,
             text_start: 0,
             md: None,
+            picture: None,
+            no_picture: None,
             mode: Mode::Text,
         }
+    }
+
+    /// The file `path` as read, with the picture in it.
+    fn with_picture(path: &WPath, (loaded, picture): Read) -> Doc {
+        let mut doc = Doc::new(path, loaded);
+        match picture {
+            Some(Ok(p)) => {
+                doc.picture = Some(p);
+                doc.mode = Mode::Text;
+            }
+            Some(Err(e)) => doc.no_picture = Some(e),
+            None => {}
+        }
+        doc
     }
 
     /// The file `path` as read.
@@ -236,6 +261,8 @@ impl Doc {
             encoding,
             text_start,
             md,
+            picture: None,
+            no_picture: None,
             mode,
         }
     }
@@ -260,7 +287,7 @@ struct Slot {
 
 #[derive(Default)]
 struct SlotState {
-    result: Option<Result<Loaded, String>>,
+    result: Option<Result<Read, String>>,
     /// The window to tell (`WM_APP_LOADED`) once there is a result.
     window: Option<isize>,
 }
@@ -284,7 +311,7 @@ impl Slot {
     }
 
     /// The worker's: the result of the read, and word of it to a window that waits.
-    fn finish(&self, result: Result<Loaded, String>) {
+    fn finish(&self, result: Result<Read, String>) {
         let mut s = self.lock();
         s.result = Some(result);
         if let Some(window) = s.window {
@@ -295,7 +322,7 @@ impl Slot {
     }
 
     /// The result, if it comes within `patience`.
-    fn wait(&self, patience: Duration) -> Option<Result<Loaded, String>> {
+    fn wait(&self, patience: Duration) -> Option<Result<Read, String>> {
         let (mut s, _) = self
             .ready
             .wait_timeout_while(self.lock(), patience, |s| s.result.is_none())
@@ -312,7 +339,7 @@ impl Slot {
         }
     }
 
-    fn take(&self) -> Option<Result<Loaded, String>> {
+    fn take(&self) -> Option<Result<Read, String>> {
         self.lock().result.take()
     }
 
@@ -326,8 +353,8 @@ impl Slot {
     }
 }
 
-/// Reads `path` on a worker thread. Without a thread to be had it is read here, as it
-/// always was.
+/// Reads `path` on a worker thread, and decodes the picture in it. Without a thread to be
+/// had it is read here, as it always was.
 fn start_load(path: &WPath) -> Arc<Slot> {
     let slot = Arc::new(Slot::default());
     let (worker, p) = (slot.clone(), path.clone());
@@ -335,14 +362,19 @@ fn start_load(path: &WPath) -> Arc<Slot> {
         .name("viewer-load".into())
         .spawn(move || {
             let read = std::panic::AssertUnwindSafe(|| {
-                load_stoppable(&p, &safe_to_map, SNAPSHOT_LIMIT, &worker.stop)
+                let loaded = load_stoppable(&p, &safe_to_map, SNAPSHOT_LIMIT, &worker.stop)?;
+                if worker.stop.load(Ordering::Relaxed) {
+                    return Err("The viewer was closed.".to_string());
+                }
+                let picture = picture::decode(&p, &loaded);
+                Ok((loaded, picture))
             });
             let result = std::panic::catch_unwind(read)
                 .unwrap_or_else(|_| Err("The file could not be read.".to_string()));
             worker.finish(result);
         });
     if spawned.is_err() {
-        slot.finish(load(path));
+        slot.finish(load(path).map(|loaded| (loaded, None)));
     }
     slot
 }
@@ -400,6 +432,8 @@ struct Viewer {
     /// H to hex left this place of the file at this hex top: H back while the top is the
     /// same returns there exactly (hex rows round it down).
     left_place: Cell<Option<(usize, usize)>>,
+    /// How the picture is shown.
+    view: picture::View,
 }
 
 /// A Markdown file's text, and that laid out for the window.
@@ -495,6 +529,7 @@ impl Viewer {
             note: RefCell::new(String::new()),
             md_on: Cell::new(false),
             left_place: Cell::new(None),
+            view: Default::default(),
         }
     }
 
@@ -517,6 +552,12 @@ impl Viewer {
         self.left_place.set(None);
         self.note.borrow_mut().clear();
         let _ = self.doc.set(doc);
+    }
+
+    /// The picture, while it is what the window shows.
+    fn picture(&self) -> Option<&Picture> {
+        let picture = self.doc().picture.as_ref();
+        picture.filter(|_| self.mode.get() == Mode::Text)
     }
 
     /// What text mode shows, and hex mode (which always shows the file).
@@ -1251,7 +1292,7 @@ pub fn open(owner: HWND, path: &WPath, theme: &Theme, dark: &DarkMode) -> Result
     // rest opens empty, says so, and is filled in when the read ends (`WM_APP_LOADED`).
     let slot = start_load(path);
     let (doc, pending) = match slot.wait(QUICK_LOAD) {
-        Some(Ok(loaded)) => (Some(Doc::new(path, loaded)), Pending::No),
+        Some(Ok(read)) => (Some(Doc::with_picture(path, read)), Pending::No),
         Some(Err(e)) => return Err(e),
         None => (None, Pending::Loading(slot.clone())),
     };
@@ -1402,6 +1443,9 @@ fn page_rows(v: &Viewer, hwnd: HWND) -> usize {
 const SCROLL_MAX: i32 = 1 << 20;
 
 fn update_scrollbar(v: &Viewer, hwnd: HWND) {
+    if let Some(p) = v.picture() {
+        return picture::update_scrollbar(v, p, hwnd);
+    }
     let page_rows = page_rows(v, hwnd);
     v.top.set(v.clamp_top(v.top.get(), page_rows));
     // Rows (hex) or bytes (text) are mapped onto a fixed range, so any file size scrolls.
@@ -1464,12 +1508,16 @@ fn paint(v: &Viewer, hwnd: HWND) {
         SetTextColor(mem, c.text);
         let ch = v.char_h.get();
         let cw = v.char_w.get();
+        let picture = v.picture();
+        if let Some(p) = picture {
+            picture::paint(v, p, hwnd, mem);
+        }
         let rows = page_rows(v, hwnd);
         let cols = (w / cw).max(1) as usize + 1;
         let shown = v.shown();
         let text_rows = shown.rows();
         let mut at = Some(v.top.get());
-        for r in 0..rows {
+        for r in 0..if picture.is_some() { 0 } else { rows } {
             let y = ORIGIN.y + r as i32 * ch;
             match v.mode.get() {
                 Mode::Hex => {
@@ -1549,12 +1597,17 @@ fn paint(v: &Viewer, hwnd: HWND) {
         };
         let keys = if v.doc().md.is_some() {
             "M: md/text   H: text/hex"
+        } else if v.doc().picture.is_some() {
+            "H: picture/hex"
         } else {
             "H: text/hex"
         };
         let mut notes = String::new();
         if let Some(note) = part_note(v.doc().part) {
             notes.push_str(&format!("{note}   "));
+        }
+        if let Some(why) = &v.doc().no_picture {
+            notes.push_str(&format!("No picture: {why}   "));
         }
         if let Some((a, b)) = v.selected() {
             notes.push_str(&format!(
@@ -1568,6 +1621,12 @@ fn paint(v: &Viewer, hwnd: HWND) {
         }
         let status = if pending.is_some() {
             "Esc: close".to_string()
+        } else if let Some(p) = picture {
+            format!(
+                "{} bytes   {}   Esc: close",
+                group_thousands(v.doc().file_size),
+                picture::status(v, p, hwnd)
+            )
         } else {
             format!(
                 "{} bytes   {}   {}%   {}{}   Esc: close",
@@ -2051,6 +2110,10 @@ fn percent(end: usize, total: usize) -> u32 {
 fn on_key(v: &Viewer, hwnd: HWND, vk: VIRTUAL_KEY) -> bool {
     let page = page_rows(v, hwnd);
     let top = v.top.get();
+    if let Some(p) = v.picture() {
+        return picture::on_key(v, p, hwnd, vk)
+            .unwrap_or_else(|| on_plain_key(v, hwnd, vk, page, top));
+    }
     // SAFETY: no preconditions.
     let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(k.0)) } < 0;
     let (ctrl, shift) = (down(VK_CONTROL), down(VK_SHIFT));
@@ -2134,8 +2197,8 @@ fn on_loaded(v: &Viewer, hwnd: HWND) {
         return;
     };
     match result {
-        Ok(loaded) => {
-            v.show(Doc::new(&v.path, loaded));
+        Ok(read) => {
+            v.show(Doc::with_picture(&v.path, read));
             *v.pending.borrow_mut() = Pending::No;
             v.relayout(text_cols(v, hwnd));
         }
@@ -2224,6 +2287,11 @@ unsafe fn wnd_proc_unguarded(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         let Some(v) = state(hwnd) else {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         };
+        if let Some(p) = v.picture()
+            && let Some(done) = picture::on_message(v, p, hwnd, msg, wparam, lparam)
+        {
+            return done;
+        }
         match msg {
             WM_CREATE => {
                 make_font(v, hwnd);
@@ -2239,7 +2307,9 @@ unsafe fn wnd_proc_unguarded(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 // being resized, the Markdown is laid out again once the sizes stop coming:
                 // each width re-wraps the whole document.
                 if wparam.0 != SIZE_MINIMIZED as usize {
-                    if crate::util::relayout_now(v.relaid_at.get()) {
+                    let now = crate::util::relayout_now(v.relaid_at.get());
+                    v.view.settling.set(!now);
+                    if now {
                         v.relaid_at.set(Some(std::time::Instant::now()));
                         v.relayout(text_cols(v, hwnd));
                     } else {
@@ -2304,6 +2374,7 @@ unsafe fn wnd_proc_unguarded(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             }
             WM_TIMER if wparam.0 == TIMER_RELAYOUT => {
                 let _ = KillTimer(Some(hwnd), TIMER_RELAYOUT);
+                v.view.settling.set(false);
                 v.relaid_at.set(Some(std::time::Instant::now()));
                 v.relayout(text_cols(v, hwnd));
                 update_scrollbar(v, hwnd);
@@ -2516,9 +2587,9 @@ mod tests {
     fn a_read_that_takes_long_is_not_waited_for() {
         let slot = Slot::default();
         assert!(slot.wait(Duration::from_millis(5)).is_none());
-        slot.finish(Ok(read(b"late")));
+        slot.finish(Ok((read(b"late"), None)));
         let got = slot.take().expect("the result").expect("read");
-        assert_eq!(got.0.bytes(), b"late");
+        assert_eq!(got.0.0.bytes(), b"late");
         assert!(slot.take().is_none(), "taken once");
     }
 
@@ -2536,7 +2607,7 @@ mod tests {
     fn a_read_nobody_waits_for_stops() {
         let f = TempFile::new("stop", &vec![b'x'; 3 << 20]);
         let slot = Slot::default();
-        slot.finish(Ok(read(b"old")));
+        slot.finish(Ok((read(b"old"), None)));
         slot.abandon();
         assert!(slot.take().is_none(), "its result is dropped");
         assert!(load_stoppable(&f.w(), &|_| false, 1 << 30, &slot.stop).is_err());
@@ -2550,12 +2621,43 @@ mod tests {
     fn starting_a_load_reads_the_file() {
         let f = TempFile::new("start", b"0123456789");
         let slot = start_load(&f.w());
-        let (data, size, part) = slot
+        let ((data, size, part), picture) = slot
             .wait(Duration::from_secs(60))
             .expect("in time")
             .expect("read");
         assert_eq!(data.bytes(), b"0123456789");
         assert_eq!((size, part), (10, Part::Whole));
+        assert!(picture.is_none(), "not named as one");
+    }
+
+    #[test]
+    fn a_picture_is_shown_and_h_shows_its_bytes() {
+        let bytes = picture::sample();
+        let v = unread("photo.tif");
+        let loaded = read(&bytes);
+        let picture = picture::decode(&v.path, &loaded);
+        v.show(Doc::with_picture(&v.path, (loaded, picture)));
+        assert!(v.picture().is_some());
+        v.switch_mode(80);
+        assert!(v.picture().is_none());
+        assert_eq!((v.mode.get(), v.top.get()), (Mode::Hex, 0));
+        v.switch_mode(80);
+        assert!(v.picture().is_some(), "and back");
+    }
+
+    #[test]
+    fn a_broken_picture_opens_as_any_other_file() {
+        let show = |bytes: &[u8]| {
+            let v = unread("photo.png");
+            let loaded = read(bytes);
+            let picture = picture::decode(&v.path, &loaded);
+            v.show(Doc::with_picture(&v.path, (loaded, picture)));
+            assert!(v.picture().is_none());
+            assert!(v.doc().no_picture.is_some(), "the status line says why");
+            v.mode.get()
+        };
+        assert_eq!(show(b"<html>not found</html>"), Mode::Text);
+        assert_eq!(show(b"\x89PNG\0\x01\x02\xFF"), Mode::Hex);
     }
 
     /// The text of every row, as drawn.
