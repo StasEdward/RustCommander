@@ -8972,26 +8972,23 @@ fn editor_start_problem(
 }
 
 /// Opens a file with its associated program on a separate thread: ShellExecute can block
-/// (slow handlers, network paths) and must not freeze the UI.
+/// (slow handlers, network paths) and must not freeze the UI. Windows may show its own
+/// windows: for a file marked as downloaded from the internet it asks first, and where it
+/// may not ask (`ShellExecuteW` never does) it cancels the start without a word.
 fn shell_open(file: WPath, dir: WPath) {
     let _ = std::thread::Builder::new()
         .name("sc-shell-open".into())
         .spawn(move || {
             // Shell handlers expect an STA. If COM fails we still try: many handlers work.
             let _com = ComApartment::init_sta();
-            let file = file.to_shell_display_nul();
-            let dir = dir.to_shell_display_nul();
-            // SAFETY: NUL-terminated strings that outlive the call.
-            unsafe {
-                ShellExecuteW(
-                    None,
-                    w!("open"),
-                    PCWSTR(file.as_ptr()),
-                    PCWSTR::null(),
-                    PCWSTR(dir.as_ptr()),
-                    SW_SHOWNORMAL,
-                );
-            }
+            // Windows has told the user about an error itself.
+            let _ = shell_execute_wide(
+                &file.to_shell_display_nul(),
+                "",
+                Some(&dir),
+                true,
+                SW_SHOWNORMAL,
+            );
         });
 }
 
@@ -9033,7 +9030,33 @@ fn shell_execute_as(
     show_errors: bool,
     show: SHOW_WINDOW_CMD,
 ) -> Result<()> {
-    let file = wide(file);
+    shell_execute_wide(&wide(file), params, dir, show_errors, show)
+}
+
+/// `shell_execute_as` for a program the user named, found at the full path `file`: Windows
+/// shows nothing and the caller words the error, except for a file marked as downloaded
+/// from the internet. There Windows must be let ask, or it cancels the start without a
+/// word; it then shows any error too, so none is returned.
+fn shell_execute_or_ask(
+    file: &str,
+    params: &str,
+    dir: &WPath,
+    show: SHOW_WINDOW_CMD,
+) -> Result<()> {
+    let downloaded = programs::from_internet(file);
+    let started = shell_execute_as(file, params, Some(dir), downloaded, show);
+    if downloaded { Ok(()) } else { started }
+}
+
+/// `shell_execute_as` for a NUL-terminated `file`: a file's name need not be valid Unicode.
+fn shell_execute_wide(
+    file: &[u16],
+    params: &str,
+    dir: Option<&WPath>,
+    show_errors: bool,
+    show: SHOW_WINDOW_CMD,
+) -> Result<()> {
+    debug_assert_eq!(file.last(), Some(&0));
     let params = wide(params);
     let dir = dir.map(WPath::to_shell_display_nul);
     let mut mask = SEE_MASK_NOASYNC;
@@ -9071,7 +9094,7 @@ fn launch(program: String, args: String, line: String, dir: WPath, keep_open: bo
             let target = programs::locate(&program, Some(&dir))
                 .or_else(|| program.contains(':').then(|| program.clone()));
             if let Some(program) = target.filter(|_| !keep_open) {
-                match shell_execute(&program, &args, &dir, false) {
+                match shell_execute_or_ask(&program, &args, &dir, SW_SHOWNORMAL) {
                     Ok(()) => return,
                     Err(e) if NOT_FOUND.contains(&(e.code().0 as u32)) => {}
                     Err(e) if e.code().0 as u32 == CANCELLED => return,
